@@ -5,7 +5,7 @@ import WebKit
 
 extension App {
     // MARK: 快捷键隐藏
-    // 全局快捷键（默认 ⌃⌥P）：按一下藏起来，再按一下出来；点菜单栏爪印也能叫出来。藏着时 AI 干活也不出来，重开 App 恢复显示。
+    // 全局快捷键（默认 ⌃⌥P）：切换所有桌宠的可见性。重开 App 时沿用上次的选择。
     // 用 Carbon 的 RegisterEventHotKey：系统级快捷键，不需要「辅助功能」权限
     static let hotkeyChoices: [(id: String, label: String, key: UInt32)] = [("p", "⌃⌥P", UInt32(kVK_ANSI_P)), ("h", "⌃⌥H", UInt32(kVK_ANSI_H))]
     var hideHotkey: String { defaults.string(forKey: "hideHotkey") ?? "p" }
@@ -32,11 +32,12 @@ extension App {
 
     @objc func toggleHidden() { setUserHidden(!userHidden) }
     func setUserHidden(_ hidden: Bool) {
-        userHidden = hidden   // 透明度 / 鼠标 / 动画在 didSet 里处理，不 orderOut（见 applyHiddenState）
+        userHidden = hidden   // 隐藏时彻底销毁窗口与 WebKit 释放内存；恢复时按需重建（见 App.swift）
         if hidden { closeNotebook() }   // 藏起来：小本子也收起
         if !hidden {
             fullscreenOverride = true; hiddenForFullscreen = false   // 你主动叫她：全屏时也先出来
-            panel.orderFrontRegardless()
+            ensurePetWindow()
+            panel?.orderFrontRegardless()
             if layerMode == "normal" { orderBelowFrontWindow() }
         }
         syncCompanionWindows()   // 一次全藏 / 全叫出来（主桌宠先排好前后，额外那几只排在她后面）

@@ -4,10 +4,15 @@ import ServiceManagement
 import WebKit
 
 final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate {
-    var panel: NSPanel!
-    var web: WKWebView!
+    var panel: NSPanel?
+    var web: WKWebView?
     var timer: Timer?
+    var clickThroughTimer: Timer?
+    var runningTimer: Timer?
     var quotaTimer: Timer?
+    var occlusionObserver: NSObjectProtocol?
+    var launched = false
+    var petWindowGeneration: UInt64 = 0
     var followEventGeneration: UInt64 = 0
     var ready = false {
         didSet { if ready != oldValue { followEventGeneration &+= 1 } }
@@ -54,18 +59,47 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     var codexLiveAt = Date.distantPast       // 上次问服务的时间（不管成没成）
     var codexBusyAt: Date?   // Codex 最近一次干活的事件（不是 Stop）；Stop 后清掉。干活时额度查得勤一点
     var codexInFlight = false
+    var codexPendingFollowUp = false
+    var codexRequestGen: UInt64 = 0
+    var sub2Pending: [String: Sub2WeeklyQuota] = [:]
     var codexLast: (rateLimits: [String: Any], at: Date)?   // 最后一次问到的额度：问不到时接着显示它，并标上时间
     var codexNote = ""                       // 从没问到过时的原因，设置里那个开关下面显示
     var lastGptQuota = "还没读过"
-    var lastAgyNote = "还没查过"   // 最近一次找 Antigravity 服务的结果（反馈「额度不对」用）
+    var lastAgyNote = "还没查过"   // 最近一次查询 Antigravity 额度的结果（反馈「额度不对」用）
+    var menuQuotaReadings: [MenuQuotaWindow: MenuQuotaReading] = [:]
 
     // Gemini 额度 用的
-    var agySession: URLSession?
-    var agyPort: (pid: Int32, port: Int)?
+    enum AgySyncState: Equatable {
+        case idle, syncing, ok, binaryMissing, failed(String)
+    }
+    var agyLiveAt = Date.distantPast
+    var agyBusyAt: Date?
+    var agyInFlight = false
+    var agyPendingFollowUp = false
+    var agySyncState: AgySyncState = .idle
+    var agyLastResult = ""
+    var lastAgyRawQuota: [String: Any]?
+    var powertoolsQuotaFingerprint: PowertoolsQuotaCache.FileFingerprint?
+    var hasObservedPowertoolsTimeline = false
+    var powertoolsObservedTimeline: PowertoolsQuotaCache.FileStat?
+    var hasPowertoolsLastScope = false
+    var powertoolsLastScope: String?
 
     // 快捷键隐藏 用的
-    var userHidden = false {
-        didSet { if userHidden != oldValue { applyHiddenState(); syncCompanionWindows() } }   // 快捷键藏起来：和全屏时收着一样，只是透明；额外那几只一起藏
+    var userHidden = defaults.bool(forKey: "userHidden") {
+        didSet {
+            guard userHidden != oldValue else { return }
+            defaults.set(userHidden, forKey: "userHidden")
+            if userHidden {
+                teardownPetWindow()
+            } else {
+                ensurePetWindow()
+                applyHiddenState()
+            }
+            if launched { syncPetTimers() }
+            syncCompanionWindows()
+            refreshQuotaPopover()
+        }
     }
     var hotKeyRef: EventHotKeyRef?
     var hotKeyHandlerInstalled = false
@@ -73,6 +107,9 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate {
 
     // 菜单栏图标 用的
     var statusItem: NSStatusItem?
+    var quotaPopover: NSPopover?
+    var quotaPopoverController: NSViewController?
+    var quotaPopoverView: QuotaPopoverView?
 
     // 显示层级 用的
     var lastPose: [String: (pose: String, at: Date)] = [:]   // 各角色最近一次状态（判断 AI 在不在干活）
@@ -99,6 +136,7 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate {
             appLog(hiddenForFullscreen ? "全屏中，先藏起来（前台 \(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "-")）" : "退出全屏，出来了")
             applyHiddenState()
             syncCompanionWindows()   // 额外那几只跟着一起收 / 放
+            refreshQuotaPopover()
         }
     }
     var fullscreenCheckedAt = Date.distantPast
@@ -157,13 +195,12 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     let launchedAt = Date()
     var diagText = ""   // 接入工具的诊断（integrate.py diagnose），反馈窗口打开时跑一次
 
-    // MARK: 启动
+    // MARK: 启动与桌宠窗口按需生命周期（隐藏时彻底不加载 / 销毁 WebKit，只留纯原生菜单栏进程）
 
-    func applicationDidFinishLaunching(_ note: Notification) {
-        syncBundledResources()
-        markLaunched()
-        try? FileManager.default.createDirectory(at: eventsDir, withIntermediateDirectories: true)   // 钩子 / 插件的事件记录写在这里（见 App+Log）
-        appLog("启动 \(currentVersion)，macOS \(ProcessInfo.processInfo.operatingSystemVersionString)")
+    func ensurePetWindow() {
+        guard panel == nil || web == nil else { return }
+        if panel != nil || web != nil { teardownPetWindow() }
+        petWindowGeneration &+= 1
 
         let size = NSSize(width: Self.baseSize.width * petScale, height: Self.baseSize.height * petScale)
         var origin = NSPoint.zero
@@ -172,43 +209,135 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         } else if let screen = NSScreen.main?.visibleFrame {
             origin = NSPoint(x: screen.maxX - size.width - 40, y: screen.minY + 100)
         }
-        panel = PetPanel(contentRect: NSRect(origin: origin, size: size),
-                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = false
-        panel.level = layerMode == "normal" ? .normal : .floating
-        panel.hidesOnDeactivate = false
+        let p = PetPanel(contentRect: NSRect(origin: origin, size: size),
+                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = false
+        p.level = layerMode == "normal" ? .normal : .floating
+        p.hidesOnDeactivate = false
+        p.isReleasedWhenClosed = false
+        panel = p
         applyFullscreenBehavior()
 
         let container = NSView(frame: NSRect(origin: .zero, size: size))
         let petConfig = WKWebViewConfiguration()
         petConfig.userContentController.add(DevBridge(app: self, kind: .pet), name: "pet")   // 桌宠页面 → App（「新功能」卡片的「去看看」）
-        web = WKWebView(frame: container.bounds, configuration: petConfig)
-        web.setValue(false, forKey: "drawsBackground")
-        web.autoresizingMask = [.width, .height]
-        web.navigationDelegate = self
-        web.pageZoom = petScale
-        web.loadFileURL(root.appendingPathComponent("web/index.html"), allowingReadAccessTo: root)
-        container.addSubview(web)
+        let w = WKWebView(frame: container.bounds, configuration: petConfig)
+        w.setValue(false, forKey: "drawsBackground")
+        w.autoresizingMask = [.width, .height]
+        w.navigationDelegate = self
+        w.pageZoom = petScale
+        w.loadFileURL(root.appendingPathComponent("web/index.html"), allowingReadAccessTo: root)
+        web = w
+        container.addSubview(w)
 
         let drag = DragView(frame: container.bounds)
         drag.autoresizingMask = [.width, .height]
         // 点的位置换成网页坐标（CSS 像素：除掉人物大小的缩放，y 轴翻过来）
-        drag.onClick = { [weak self, weak drag] p in
+        drag.onClick = { [weak self, weak drag] pt in
             guard let self, let drag else { return }
-            let z = max(self.web.pageZoom, 0.01)
-            self.js(String(format: "handleClick('pat', %.1f, %.1f)", p.x / z, (drag.bounds.height - p.y) / z))
+            let z = max(self.web?.pageZoom ?? self.petScale, 0.01)
+            self.js(String(format: "handleClick('pat', %.1f, %.1f)", pt.x / z, (drag.bounds.height - pt.y) / z))
         }
-        drag.onMenu = { [weak self] e in self?.showMenu(e, in: drag) }
+        drag.onMenu = { [weak self, weak drag] e in
+            guard let self, let drag else { return }
+            self.showMenu(e, in: drag)
+        }
         drag.onDragStart = { [weak self] in self?.closeNotebook(); self?.undock() }   // 拖她：小本子收起
         drag.onDragEnd = { [weak self] in self?.checkDock() }
         drag.onShake = { [weak self] in self?.js("shaken()") }
-        drag.topRoom = { [weak self] in self.map { s in (s.hitRects.map(\.minY).min() ?? 0) * s.web.pageZoom } ?? 0 }   // 可点区域是画布坐标（左上角起），× 人物大小 = 窗口里的点
+        drag.topRoom = { [weak self] in self.map { s in (s.hitRects.map(\.minY).min() ?? 0) * (s.web?.pageZoom ?? s.petScale) } ?? 0 }   // 可点区域是画布坐标（左上角起），× 人物大小 = 窗口里的点
         container.addSubview(drag)
 
-        panel.contentView = container
-        panel.orderFrontRegardless()
+        p.contentView = container
+        applyHiddenState()
+        p.orderFrontRegardless()
+
+        // 看不见时停动画：窗口被完全挡住、屏幕休眠、锁屏（锁屏时会话失活）
+        occlusionObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didChangeOcclusionStateNotification, object: p, queue: .main
+        ) { [weak self] _ in self?.updatePageHidden() }
+    }
+
+    /// 彻底销毁主桌宠窗口、WKWebView 与伴生桌宠窗口，释放全部 WebKit 渲染 / GPU / 网络进程
+    func teardownPetWindow() {
+        scaleTimer?.invalidate()
+        scaleTimer = nil
+        pendingSwitch?.cancel()
+        pendingSwitch = nil
+        clickThroughTimer?.invalidate()
+        clickThroughTimer = nil
+        runningTimer?.invalidate()
+        runningTimer = nil
+        if let obs = occlusionObserver {
+            NotificationCenter.default.removeObserver(obs)
+            occlusionObserver = nil
+        }
+        closeNotebook(animated: false)
+        for c in Array(companions.values) + leavingCompanions { c.close() }
+        companions.removeAll()
+        leavingCompanions.removeAll()
+        pageGathering = false
+        eggAllowed = true
+        sentRunning = nil
+
+        if let w = web {
+            w.configuration.userContentController.removeScriptMessageHandler(forName: "pet")
+            w.navigationDelegate = nil
+            w.stopLoading()
+            w.removeFromSuperview()
+            web = nil
+        }
+        if let p = panel {
+            p.orderOut(nil)
+            p.contentView = nil
+            p.close()
+            panel = nil
+        }
+        ready = false
+        yielding = false
+        hitRects = []
+        hitRectsAt = .distantPast
+        hiddenForFullscreen = false
+        fullscreenOverride = false
+        shownFootPt = 0
+        petWindowGeneration &+= 1
+        followEventGeneration &+= 1
+    }
+
+    /// 按桌宠是否隐藏切换定时器：隐藏时停掉 0.05s 点击穿透与 5s 运行态推送，状态检测降频到 2s 仅监听额度轮次结束事件
+    func syncPetTimers() {
+        timer?.invalidate()
+        timer = nil
+        clickThroughTimer?.invalidate()
+        clickThroughTimer = nil
+        runningTimer?.invalidate()
+        runningTimer = nil
+
+        if userHidden {
+            timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in self?.pollHiddenQuotaEvents() }
+            return
+        }
+        timer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] _ in self?.pollStates() }
+        clickThroughTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+            self?.updateClickThrough()
+            self?.companions.values.forEach { $0.updateClickThrough() }
+        }
+        // 多桌宠：每 5 秒告诉主桌宠页面哪些有窗口的 AI 程序在跑（开关打开或正集合时才做）
+        runningTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.pushRunning() }
+    }
+
+    func applicationDidFinishLaunching(_ note: Notification) {
+        launched = true
+        syncBundledResources()
+        markLaunched()
+        try? FileManager.default.createDirectory(at: eventsDir, withIntermediateDirectories: true)   // 钩子 / 插件的事件记录写在这里（见 App+Log）
+        appLog("启动 \(currentVersion)，macOS \(ProcessInfo.processInfo.operatingSystemVersionString)\(userHidden ? "（隐藏桌宠轻量模式）" : "")")
+
+        if !userHidden {
+            ensurePetWindow()
+        }
         setupStatusItem()
         registerHotKey()
 
@@ -218,21 +347,31 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(spaceChanged(_:)),
             name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
-        // 看不见时停动画：窗口被完全挡住、屏幕休眠、锁屏（锁屏时会话失活）
-        NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: panel, queue: .main) { [weak self] _ in self?.updatePageHidden() }
         let ws = NSWorkspace.shared.notificationCenter
         for (name, asleep) in [(NSWorkspace.screensDidSleepNotification, true), (NSWorkspace.screensDidWakeNotification, false),
                                (NSWorkspace.sessionDidResignActiveNotification, true), (NSWorkspace.sessionDidBecomeActiveNotification, false)] {
-            ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in self?.screensAsleep = asleep; self?.updatePageHidden() }
+            ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                guard let self else { return }
+                self.screensAsleep = asleep
+                self.updatePageHidden()
+                if !asleep {
+                    self.purgeExpiredQuotaDisplay()
+                    self.refreshAntigravityQuota(.now)
+                    self.refreshCodexQuota(.now)
+                }
+            }
         }
-        timer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] _ in self?.pollStates() }
-        Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
-            self?.updateClickThrough()
-            self?.companions.values.forEach { $0.updateClickThrough() }
+        syncPetTimers()
+        quotaTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.updateStatusBarButton()
+            self.purgeExpiredQuotaDisplay()
+            self.refreshCodexQuota(.tick)
+            self.refreshAntigravityQuota(.tick)
+            if self.quotaPopover?.isShown == true { self.refreshQuotaPopover() }
         }
-        // 多桌宠：每 5 秒告诉主桌宠页面哪些有窗口的 AI 程序在跑（开关打开或正集合时才做）
-        Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.pushRunning() }
-        quotaTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in self?.refreshCodexQuota(.tick); self?.refreshAntigravityQuota() }
+        refreshCodexQuota(.now)
+        refreshAntigravityQuota(.now)
         Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.watchClaudeConfig() }
         // 检查更新：启动后 20 秒、之后每 3 小时，电脑从睡眠中醒来时也查一次（很多人的电脑一直不关机，只是合盖）
         Timer.scheduledTimer(withTimeInterval: 3 * 3600, repeats: true) { [weak self] _ in self?.checkForUpdate(manual: false) }
@@ -244,6 +383,6 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate {
 
     // MARK: 工具
 
-    func js(_ code: String) { web.evaluateJavaScript(code, completionHandler: nil) }
+    func js(_ code: String) { web?.evaluateJavaScript(code, completionHandler: nil) }
 
 }

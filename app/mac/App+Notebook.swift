@@ -54,14 +54,14 @@ extension App {
     // MARK: 窗口
 
     @objc func openOwnNotebook() {
-        guard let id = currentId else { return }
+        guard let id = currentId, let panel else { return }
         openNotebook(character: id, near: panel.frame, owner: "main")
     }
 
     /// owner：谁的右键打开的（"main" 或额外那只的 id）；她走了就收起
     func openNotebook(character: String, near: NSRect, owner: String) {
         closeNotebook(animated: false)
-        guard ready else { return }
+        guard ready, let panel else { return }
         let config = WKWebViewConfiguration()
         config.userContentController.add(DevBridge(app: self, kind: .notebook), name: "notebook")
         let p = NotebookPanel(contentRect: NSRect(x: near.maxX, y: near.minY, width: 408, height: 720),
@@ -89,8 +89,15 @@ extension App {
     func handleNotebook(_ body: Any) {
         guard let d = body as? [String: Any], let nv = notebookWeb, let ch = notebookCharacter else { return }
         if d["ready"] as? Bool == true {
-            web.evaluateJavaScript("JSON.stringify(notebookFor(\(quote(ch))))") { [weak self, weak nv] r, _ in
-                guard let self, let nv, nv === self.notebookWeb, let json = r as? String else { self?.closeNotebook(animated: false); return }
+            guard let web else { closeNotebook(animated: false); return }
+            let targetWeb = web
+            let gen = petWindowGeneration
+            web.evaluateJavaScript("JSON.stringify(notebookFor(\(quote(ch))))") { [weak self, weak nv, weak targetWeb] r, _ in
+                guard let self, let nv, nv === self.notebookWeb else { return }
+                guard let targetWeb, self.petWindowGeneration == gen, self.web === targetWeb, let json = r as? String else {
+                    self.closeNotebook(animated: false)
+                    return
+                }
                 nv.evaluateJavaScript("render(\(json))", completionHandler: nil)
             }
         }

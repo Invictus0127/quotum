@@ -151,14 +151,29 @@ extension App {
 
     func pushSettings() {
         guard settingsWeb != nil || charactersWeb != nil else { return }
+        let sendState = { [weak self] in
+            guard let self,
+                  let data = try? JSONSerialization.data(withJSONObject: self.settingsState()),
+                  let text = String(data: data, encoding: .utf8) else { return }
+            for v in [self.settingsWeb, self.charactersWeb].compactMap({ $0 }) {
+                v.evaluateJavaScript("setState(\(text))", completionHandler: nil)
+            }
+        }
+        guard let web, ready else {
+            if currentId == nil, let saved = defaults.string(forKey: "character"), characterIds.contains(saved) {
+                currentId = saved
+            }
+            sendState()
+            return
+        }
         // 当前角色以桌宠页面里正在演的为准（启动时外壳会先从 UserDefaults 恢复上次的角色，见 didFinish）
-        web.evaluateJavaScript("charId") { [weak self] r, _ in
-            guard let self else { return }
+        let gen = petWindowGeneration
+        let targetWeb = web
+        web.evaluateJavaScript("charId") { [weak self, weak targetWeb] r, _ in
+            guard let self, let targetWeb, self.petWindowGeneration == gen, self.web === targetWeb else { return }
             // 只在还不知道当前角色时（刚启动、没存过上次的角色）问页面；换角色有 0.33 秒过渡，过渡中页面里还是旧角色
             if self.currentId == nil, let id = r as? String, self.characterIds.contains(id) { self.currentId = id }
-            guard let data = try? JSONSerialization.data(withJSONObject: self.settingsState()),
-                  let text = String(data: data, encoding: .utf8) else { return }
-            for v in [self.settingsWeb, self.charactersWeb].compactMap({ $0 }) { v.evaluateJavaScript("setState(\(text))", completionHandler: nil) }
+            sendState()
         }
     }
 

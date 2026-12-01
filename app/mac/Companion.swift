@@ -55,7 +55,7 @@ final class Companion: NSObject, WKNavigationDelegate {
         quota = pet["quota"] as? Bool ?? false
         label = pet["label"] as? String ?? ""
         pageSize = app.pageSize; pageFoot = app.pageFoot; shownFootPt = app.shownFootPt
-        let size = app.panel.frame.size   // 和主桌宠一样大（共用人物大小、文字大小）
+        let size = app.panel?.frame.size ?? NSSize(width: App.baseSize.width * app.petScale, height: App.baseSize.height * app.petScale)   // 和主桌宠一样大（共用人物大小、文字大小）
         panel = PetPanel(contentRect: NSRect(origin: app.companionOrigin(key: key, size: size), size: size),
                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         let config = WKWebViewConfiguration()
@@ -70,9 +70,9 @@ final class Companion: NSObject, WKNavigationDelegate {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
-        panel.level = app.panel.level
+        panel.level = app.panel?.level ?? (app.layerMode == "normal" ? .normal : .floating)
         panel.hidesOnDeactivate = false
-        panel.collectionBehavior = app.panel.collectionBehavior
+        panel.collectionBehavior = app.panel?.collectionBehavior ?? [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         web.setValue(false, forKey: "drawsBackground")
         web.autoresizingMask = [.width, .height]
         web.navigationDelegate = self
@@ -100,7 +100,7 @@ final class Companion: NSObject, WKNavigationDelegate {
         panel.alphaValue = hidden ? 0 : 1
         panel.ignoresMouseEvents = hidden
         panel.orderFrontRegardless()
-        if panel.level != .floating { panel.order(.below, relativeTo: app.panel.windowNumber) }
+        if panel.level != .floating, let mainPanel = app.panel { panel.order(.below, relativeTo: mainPanel.windowNumber) }
         observers.append(NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: panel, queue: .main) { [weak self] _ in
             self?.updatePageHidden()
         })
@@ -200,8 +200,11 @@ final class Companion: NSObject, WKNavigationDelegate {
         observers.forEach { NotificationCenter.default.removeObserver($0) }
         observers = []
         web.stopLoading()
+        web.navigationDelegate = nil
         web.configuration.userContentController.removeScriptMessageHandler(forName: "pet")
+        web.removeFromSuperview()
         panel.orderOut(nil)
+        panel.contentView = nil
         panel.close()
         app.companionClosed(self)
     }
@@ -287,6 +290,10 @@ final class Companion: NSObject, WKNavigationDelegate {
     /// 全屏隐藏、快捷键隐藏、显示层级跟着主桌宠（App.syncCompanionWindows 调）：透明度和鼠标、层级都照主桌宠的来
     func syncWithMain() {
         guard !closed else { return }
+        guard let mainPanel = app.panel else {
+            close()
+            return
+        }
         let hidden = app.userHidden || app.hiddenForFullscreen
         let alpha: CGFloat = hidden ? 0 : 1
         if panel.alphaValue != alpha {
@@ -294,14 +301,14 @@ final class Companion: NSObject, WKNavigationDelegate {
             if hidden { panel.ignoresMouseEvents = true }
             else {   // 放回来：和主桌宠一样回到前面（不 orderOut，原因见 App.applyHiddenState）
                 panel.orderFrontRegardless()
-                if app.panel.level != .floating { panel.order(.below, relativeTo: app.panel.windowNumber) }
+                if mainPanel.level != .floating { panel.order(.below, relativeTo: mainPanel.windowNumber) }
             }
             updatePageHidden()
         }
-        if panel.level != app.panel.level {
-            panel.level = app.panel.level
+        if panel.level != mainPanel.level {
+            panel.level = mainPanel.level
             // 浮上来：到最前面；降成普通窗口：排在主桌宠后面（主桌宠已经挪到前台窗口后面了）
-            if panel.level == .floating { panel.orderFrontRegardless() } else { panel.order(.below, relativeTo: app.panel.windowNumber) }
+            if panel.level == .floating { panel.orderFrontRegardless() } else { panel.order(.below, relativeTo: mainPanel.windowNumber) }
         }
     }
 

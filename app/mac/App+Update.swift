@@ -223,6 +223,7 @@ extension App {
             devJS("setAppInfo(\(data)); boot(\(manifestJSON))")
             return
         }
+        guard webView === web, !userHidden else { return }
         ready = true
         js("restoreFriendship(\(savedFriendshipJSON()))")   // 在 init（loadCharacters 里）之前：init 发给设置页的友谊行就是并好的
         js("restoreNotebook(\(savedNotebookJSON()))")       // 小本子同上（init 完页面看要不要补算）
@@ -244,8 +245,10 @@ extension App {
         updatePageHidden()
         stamps = [:]
         pollStates()
-        refreshCodexQuota(.now)
-        refreshAntigravityQuota()
+        // 启动时已发起首次额度查询；页面就绪时仅重放已有快照，避免无节流重复查询
+        for code in quotaCode.values.sorted(by: { $0.seq < $1.seq }).map(\.code) { js(code) }
+        refreshCodexQuota(.tick)
+        refreshAntigravityQuota(.tick)
         refreshPlugins(tellPet: true)   // 插件旧了：等她闲下来提醒一句
         if companionsForwarding { startForwarding() }
         if followApps, let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,

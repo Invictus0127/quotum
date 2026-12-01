@@ -1,0 +1,377 @@
+import Darwin
+import Foundation
+
+// MARK: Gemini（Antigravity）本地 CLI 额度来源
+// 调用本机 `agy --print /usage --output-format json` 查询实时额度：
+// 不建会话、不发模型请求、0 token 消耗、不碰登录凭据、不需要辅助功能权限。
+enum AgyQuotaSource {
+    struct RunResult {
+        let data: Data
+        let exitCode: Int32?
+        let error: String?
+    }
+
+    static let maxOutputBytes = 1_048_576
+    private static let queue = DispatchQueue(label: "crosspet.agy.quota")
+    private static let negativeCacheTTL: TimeInterval = 60
+
+    private static var cachedBinary: String?
+    private static var missingUntil = Date.distantPast
+    private static var activeQuery = false
+
+    static var isBusy: Bool {
+        queue.sync { activeQuery }
+    }
+
+    /// 供测试重置缓存状态
+    static func resetCacheForTesting() {
+        queue.sync {
+            cachedBinary = nil
+            missingUntil = .distantPast
+        }
+    }
+
+    /// 在受控单所有权串行生命周期中运行外部进程：
+    /// - 用 `DispatchSourceRead` + `O_NONBLOCK` 独占读端 fd，读取与关闭均在 `queue` 上串行执行（无并发 close / ObjC 异常）
+    /// - 父进程 `run()` 后立即关闭写端；子进程退出后若子孙仍持有写端，短暂排空后主动取消读源
+    /// - 仅在 `run()` 成功后安装超时 watchdog：先 SIGTERM，2s 宽限后 SIGKILL
+    /// - 严格等到「读端已关闭 (`readClosed`) 且进程已确认退出 (`exited`)」后才触发 `onCleanup` 释放并发锁
+    /// - `done` 与 `onCleanup` 的外部回调均在 `queue` 之外异步派发，且 `done` 至多触发一次
+    static func runBounded(executable: String,
+                           arguments: [String],
+                           timeout: TimeInterval,
+                           maxBytes: Int = maxOutputBytes,
+                           onCleanup: (() -> Void)? = nil,
+                           done: @escaping (RunResult) -> Void) {
+        var fds: [Int32] = [-1, -1]
+        guard Darwin.pipe(&fds) == 0 else {
+            queue.async { onCleanup?() }
+            DispatchQueue.global(qos: .utility).async {
+                done(RunResult(data: Data(), exitCode: nil, error: "无法创建管道"))
+            }
+            return
+        }
+        let readFD = fds[0]
+        let writeFD = fds[1]
+        _ = fcntl(readFD, F_SETFD, FD_CLOEXEC)
+        let currentFlags = fcntl(readFD, F_GETFL)
+        guard currentFlags >= 0, fcntl(readFD, F_SETFL, currentFlags | O_NONBLOCK) == 0 else {
+            _ = Darwin.close(readFD)
+            _ = Darwin.close(writeFD)
+            queue.async { onCleanup?() }
+            DispatchQueue.global(qos: .utility).async {
+                done(RunResult(data: Data(), exitCode: nil, error: "无法配置非阻塞管道"))
+            }
+            return
+        }
+
+        let writeHandle = FileHandle(fileDescriptor: writeFD, closeOnDealloc: true)
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: executable)
+        p.arguments = arguments
+        p.standardInput = FileHandle.nullDevice
+        p.standardOutput = writeHandle
+        p.standardError = FileHandle.nullDevice
+
+        let readSource = DispatchSource.makeReadSource(fileDescriptor: readFD, queue: queue)
+
+        var buffer = Data()
+        var exited = false
+        var eofReached = false
+        var readCancelled = false
+        var readClosed = false
+        var oversized = false
+        var timedOut = false
+        var notified = false
+        var cleanedUp = false
+        var exitCode: Int32?
+        var launchedPID: pid_t = 0
+        var timeoutWork: DispatchWorkItem?
+        var killWork: DispatchWorkItem?
+        var reapPollWork: DispatchWorkItem?
+        var drainWork: DispatchWorkItem?
+
+        func cancelRead() {
+            guard !readCancelled else { return }
+            readCancelled = true
+            readSource.cancel()
+        }
+
+        func emitOnce(_ result: RunResult) {
+            guard !notified else { return }
+            notified = true
+            DispatchQueue.global(qos: .utility).async {
+                done(result)
+            }
+        }
+
+        func maybeFinishCleanup() {
+            guard !cleanedUp, exited, readClosed else { return }
+            cleanedUp = true
+            timeoutWork?.cancel()
+            killWork?.cancel()
+            reapPollWork?.cancel()
+            drainWork?.cancel()
+            onCleanup?()
+        }
+
+        func pollReapedAfterKill(remainingChecks: Int) {
+            guard !exited else { maybeFinishCleanup(); return }
+            let stillAlive = launchedPID > 0 && (Darwin.kill(launchedPID, 0) == 0 || errno == EPERM)
+            if !stillAlive && !p.isRunning {
+                exited = true
+                maybeFinishCleanup()
+                return
+            }
+            guard remainingChecks > 0 else {
+                // 极端情况下内核尚未投递 terminationHandler，但仍不伪造成功；仅在进程已非运行态时兜底收尾
+                if !p.isRunning {
+                    exited = true
+                    maybeFinishCleanup()
+                }
+                return
+            }
+            let pw = DispatchWorkItem { pollReapedAfterKill(remainingChecks: remainingChecks - 1) }
+            reapPollWork = pw
+            queue.asyncAfter(deadline: .now() + 0.1, execute: pw)
+        }
+
+        func forceKillIfNeeded() {
+            guard !exited else { maybeFinishCleanup(); return }
+            if launchedPID > 0 {
+                let kr = Darwin.kill(launchedPID, SIGKILL)
+                if kr != 0 && errno == ESRCH && !p.isRunning {
+                    exited = true
+                    maybeFinishCleanup()
+                    return
+                }
+            }
+            // 不立即释放锁：等待 terminationHandler 确认退出（辅以短轮询防止极少数未投递情况）
+            pollReapedAfterKill(remainingChecks: 20)
+        }
+
+        func beginTermination(reason: String) {
+            cancelRead()
+            emitOnce(RunResult(data: Data(), exitCode: nil, error: reason))
+            if !exited {
+                p.terminate()
+                let kw = DispatchWorkItem { forceKillIfNeeded() }
+                killWork = kw
+                queue.asyncAfter(deadline: .now() + 2.0, execute: kw)
+            } else {
+                maybeFinishCleanup()
+            }
+        }
+
+        func maybeFinishNormally() {
+            guard exited else { return }
+            if timedOut || oversized {
+                maybeFinishCleanup()
+                return
+            }
+            if eofReached {
+                let finalData = buffer
+                let code = exitCode
+                cancelRead()
+                emitOnce(RunResult(data: finalData, exitCode: code, error: nil))
+                maybeFinishCleanup()
+            } else if drainWork == nil {
+                // 若子孙进程继承了写端，父进程退出后短暂排空即取消读源，避免永久等 EOF
+                let dw = DispatchWorkItem {
+                    guard !timedOut, !oversized, !cleanedUp else { return }
+                    let finalData = buffer
+                    let code = exitCode
+                    cancelRead()
+                    emitOnce(RunResult(data: finalData, exitCode: code, error: nil))
+                    maybeFinishCleanup()
+                }
+                drainWork = dw
+                queue.asyncAfter(deadline: .now() + 0.25, execute: dw)
+            }
+        }
+
+        readSource.setCancelHandler {
+            _ = Darwin.close(readFD)
+            readClosed = true
+            maybeFinishCleanup()
+        }
+
+        readSource.setEventHandler {
+            guard !readCancelled, !timedOut, !oversized else { return }
+            var temp = [UInt8](repeating: 0, count: 16 * 1024)
+            while true {
+                let n = Darwin.read(readFD, &temp, temp.count)
+                if n > 0 {
+                    if buffer.count + n > maxBytes {
+                        oversized = true
+                        beginTermination(reason: "额度输出超出上限")
+                        return
+                    }
+                    buffer.append(contentsOf: temp[0..<n])
+                } else if n == 0 {
+                    eofReached = true
+                    cancelRead()
+                    maybeFinishNormally()
+                    return
+                } else {
+                    if errno == EINTR { continue }
+                    if errno == EAGAIN || errno == EWOULDBLOCK { return }
+                    eofReached = true
+                    cancelRead()
+                    maybeFinishNormally()
+                    return
+                }
+            }
+        }
+
+        p.terminationHandler = { proc in
+            let code = proc.terminationStatus
+            queue.async {
+                exited = true
+                exitCode = code
+                maybeFinishNormally()
+                maybeFinishCleanup()
+            }
+        }
+
+        queue.async {
+            readSource.resume()
+            do {
+                try p.run()
+                launchedPID = p.processIdentifier
+            } catch {
+                try? writeHandle.close()
+                exited = true
+                cancelRead()
+                emitOnce(RunResult(data: Data(), exitCode: nil, error: "无法启动命令行"))
+                maybeFinishCleanup()
+                return
+            }
+            // 关闭父进程持有的写端，确保子进程退出后管道正常收到 EOF
+            try? writeHandle.close()
+
+            let tw = DispatchWorkItem {
+                guard !exited, !oversized, !cleanedUp else { return }
+                timedOut = true
+                beginTermination(reason: "同步超时")
+            }
+            timeoutWork = tw
+            queue.asyncAfter(deadline: .now() + timeout, execute: tw)
+        }
+    }
+
+    /// 查找本地 `agy` 可执行文件：绝对路径覆盖 → 缓存 → 常见位置 → 受限超时登录 shell
+    static func findBinary(completion: @escaping (String?) -> Void) {
+        let fm = FileManager.default
+        if let rawOverride = ProcessInfo.processInfo.environment["CROSSPET_AGY_BIN"] {
+            let trimmed = rawOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+            let valid = trimmed.hasPrefix("/") && fm.isExecutableFile(atPath: trimmed)
+            completion(valid ? trimmed : nil)
+            return
+        }
+
+        let cachedState: (path: String?, negCached: Bool) = queue.sync {
+            if let c = cachedBinary, fm.isExecutableFile(atPath: c) { return (c, false) }
+            cachedBinary = nil
+            return (nil, Date() < missingUntil)
+        }
+        if let path = cachedState.path {
+            completion(path)
+            return
+        }
+        if cachedState.negCached {
+            completion(nil)
+            return
+        }
+
+        let home = fm.homeDirectoryForCurrentUser.path
+        let candidates = [
+            "/Applications/Gemini.app/Contents/Helpers/agy",
+            "/Applications/Antigravity.app/Contents/Helpers/agy",
+            "/Applications/Antigravity 中文版.app/Contents/Helpers/agy",
+            "\(home)/Applications/Gemini.app/Contents/Helpers/agy",
+            "\(home)/Applications/Antigravity.app/Contents/Helpers/agy",
+            "\(home)/Applications/Antigravity 中文版.app/Contents/Helpers/agy",
+            "\(home)/.local/bin/agy",
+            "/opt/homebrew/bin/agy",
+            "/usr/local/bin/agy",
+        ]
+        if let found = candidates.first(where: { fm.isExecutableFile(atPath: $0) }) {
+            queue.sync { cachedBinary = found; missingUntil = .distantPast }
+            completion(found)
+            return
+        }
+
+        // 受总超时和输出上限保护的登录 shell 查找
+        runBounded(executable: "/bin/zsh", arguments: ["-lc", "command -v agy"], timeout: 3.0, maxBytes: 64 * 1024) { res in
+            let path = String(decoding: res.data, as: UTF8.self)
+                .split(separator: "\n")
+                .last
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+            if res.error == nil, res.exitCode == 0, path.hasPrefix("/"), fm.isExecutableFile(atPath: path) {
+                queue.sync { cachedBinary = path; missingUntil = .distantPast }
+                completion(path)
+            } else {
+                queue.sync { missingUntil = Date().addingTimeInterval(negativeCacheTTL) }
+                completion(nil)
+            }
+        }
+    }
+
+    /// 串行查询一次实时额度。仅当读端已关且进程已退出后才释放 `activeQuery` 并异步触发 `onIdle`。
+    static func queryLive(binary: String,
+                          timeout: TimeInterval = 25,
+                          maxBytes: Int = maxOutputBytes,
+                          onIdle: (() -> Void)? = nil,
+                          done: @escaping (Any?, String?, Int) -> Void) {
+        let started = Date()
+        let acquired: Bool = queue.sync {
+            guard !activeQuery else { return false }
+            activeQuery = true
+            return true
+        }
+        guard acquired else {
+            DispatchQueue.global(qos: .utility).async {
+                done(nil, "上次同步仍在收尾", 0)
+            }
+            return
+        }
+
+        let cliTimeoutSecs = max(1, Int(timeout.rounded(.down)) - 3)
+        runBounded(
+            executable: binary,
+            arguments: ["--print", "/usage", "--output-format", "json", "--print-timeout", "\(cliTimeoutSecs)s"],
+            timeout: timeout,
+            maxBytes: maxBytes,
+            onCleanup: {
+                activeQuery = false
+                if let onIdle {
+                    DispatchQueue.global(qos: .utility).async { onIdle() }
+                }
+            }
+        ) { res in
+            let ms = Int(Date().timeIntervalSince(started) * 1000)
+            if let err = res.error {
+                done(nil, err, ms)
+                return
+            }
+            guard res.exitCode == 0 else {
+                done(nil, "额度同步失败", ms)
+                return
+            }
+            guard let obj = extractJSON(from: res.data) else {
+                done(nil, "未返回有效额度数据", ms)
+                return
+            }
+            done(obj, nil, ms)
+        }
+    }
+
+    /// 容错提取 stdout 中的 JSON 对象（忽略可能夹杂的提示行）
+    static func extractJSON(from data: Data) -> Any? {
+        if let obj = try? JSONSerialization.jsonObject(with: data) { return obj }
+        let text = String(decoding: data, as: UTF8.self)
+        guard let start = text.firstIndex(of: "{"), let end = text.lastIndex(of: "}"), start < end else { return nil }
+        return try? JSONSerialization.jsonObject(with: Data(text[start...end].utf8))
+    }
+}

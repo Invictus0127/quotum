@@ -29,7 +29,14 @@ extension App {
         w.contentView!.addSubview(v)
         feedbackWindow = w
         feedbackWeb = v
-        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self] _ in
+        var closeObserver: NSObjectProtocol?
+        closeObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self, weak v, weak w] _ in
+            if let obs = closeObserver { NotificationCenter.default.removeObserver(obs); closeObserver = nil }
+            v?.configuration.userContentController.removeScriptMessageHandler(forName: "feedback")
+            v?.navigationDelegate = nil
+            v?.stopLoading()
+            v?.removeFromSuperview()
+            w?.contentView = nil
             self?.feedbackWeb = nil
             self?.feedbackWindow = nil
         }
@@ -95,16 +102,21 @@ extension App {
         for id in want {
             switch id {
             case "window":
-                let f = panel.frame
-                let onScreen = NSScreen.screens.contains { $0.visibleFrame.intersects(f.insetBy(dx: 40, dy: 40)) }
-                out[id] = "位置 \(Int(f.minX)),\(Int(f.minY)) \(Int(f.width))×\(Int(f.height))\(onScreen ? "" : "（不在任何屏幕里）")；显示中 \(panel.isVisible ? "是" : "否")，透明度 \(panel.alphaValue)；"
-                    + "层级 \(layerMode)（现在\(panel.level == .floating ? "置顶" : "普通")）；贴边 \(dock ?? "无")\(dock != nil ? (dockOut ? "·跑出来了" : "·缩着") : "")；大小 \(Int(petScale * 100))%"
+                if let panel {
+                    let f = panel.frame
+                    let onScreen = NSScreen.screens.contains { $0.visibleFrame.intersects(f.insetBy(dx: 40, dy: 40)) }
+                    out[id] = "位置 \(Int(f.minX)),\(Int(f.minY)) \(Int(f.width))×\(Int(f.height))\(onScreen ? "" : "（不在任何屏幕里）")；显示中 \(panel.isVisible ? "是" : "否")，透明度 \(panel.alphaValue)；"
+                        + "层级 \(layerMode)（现在\(panel.level == .floating ? "置顶" : "普通")）；贴边 \(dock ?? "无")\(dock != nil ? (dockOut ? "·跑出来了" : "·缩着") : "")；大小 \(Int(petScale * 100))%"
+                } else {
+                    out[id] = "桌宠当前已隐藏（未加载窗口与网页进程）；层级 \(layerMode)；大小 \(Int(petScale * 100))%"
+                }
             case "displays": out[id] = displaysSummary()
             case "dpi": out[id] = displaysSummary() + "\n人物大小 \(Int(petScale * 100))%，文字大小 \(Int(textScale * 100))%"
             case "front":
                 let front = NSWorkspace.shared.frontmostApplication
+                let visibleNote = panel.map { $0.occlusionState.contains(.visible) ? "是" : "否" } ?? "未加载（已隐藏）"
                 out[id] = "前台 \(front?.localizedName ?? "-")（\(front?.bundleIdentifier ?? "-")）\(front?.bundleIdentifier == "com.apple.finder" ? "，可能是桌面" : "")；"
-                    + "没被别的窗口挡住 \(panel.occlusionState.contains(.visible) ? "是" : "否")"
+                    + "没被别的窗口挡住 \(visibleNote)"
             case "hidden":
                 out[id] = "因全屏收着 \(hiddenForFullscreen ? "是" : "否")，快捷键藏着 \(userHidden ? "是" : "否")，从菜单退出的标记 \(fm.fileExists(atPath: userQuitFlag.path) ? "有" : "无")，全屏时被叫出来 \(fullscreenOverride ? "是" : "否")"
             case "crashes":
@@ -130,7 +142,7 @@ extension App {
                     + "峰谷换装 \(peakSkins.isEmpty ? "无" : "\(peakSkins)")，省电 \(powerSave ? "开" : "关")，彩蛋 \(eggsEnabled ? "开" : "关")，额度合并 \(quotaAggregate ? "开" : "关")，额度样式 \(quotaStyle)，重置提醒 \(codexResets ? "开" : "关")"
             case "characters": out[id] = characterFolders()
             case "quota:gpt": out[id] = "最近一次 \(lastGptQuota)\(codexNote.isEmpty ? "" : "；" + codexNote)\n额度文件 \(file(stateDir.appendingPathComponent("gpt-quota.json")))"
-            case "quota:gemini": out[id] = "找服务 \(lastAgyNote)\n额度文件 \(file(stateDir.appendingPathComponent("gemini-quota.json")))"
+            case "quota:gemini": out[id] = "CLI 额度状态 \(lastAgyNote.isEmpty ? "正常" : lastAgyNote)\n额度文件 \(file(stateDir.appendingPathComponent("gemini-quota.json")))"
             case "quota:deepseek": out[id] = "插件自检 \(file(stateDir.appendingPathComponent("deepseek-plugin.json")))\n余额文件 \(file(stateDir.appendingPathComponent("deepseek-quota.json")))"
             case "perf":
                 let ps = Process(); ps.executableURL = URL(fileURLWithPath: "/bin/ps"); ps.arguments = ["-o", "%cpu=,rss=", "-p", "\(ProcessInfo.processInfo.processIdentifier)"]
@@ -139,12 +151,20 @@ extension App {
                 out[id] = "CrossPet 进程 CPU% / 内存KB：\(usage)（网页进程由系统共用，不单独统计）；省电 \(powerSave ? "开" : "关")；屏幕刷新率 \(NSScreen.screens.map { "\($0.maximumFramesPerSecond)Hz" }.joined(separator: "、"))；"
                     + "GPT 额度 \(defaults.bool(forKey: "gptQuota") ? "开" : "关")，Gemini 额度 \(defaults.bool(forKey: "agyQuota") ? "开" : "关")，DeepSeek 余额 \(dsQuotaEnabled ? "开" : "关")"
             case "page":
+                guard let web else {
+                    out["page"] = "桌宠已隐藏（未加载网页）"
+                    continue
+                }
                 group.enter()
                 var answered = false
                 let finish = { (text: String) in if !answered { answered = true; out["page"] = text; group.leave() } }
                 web.evaluateJavaScript("JSON.stringify(diagnoseDisplay())") { r, _ in finish(r as? String ?? "网页没有回应") }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2) { finish("网页没有回应") }
             case "pets":
+                guard let web else {
+                    out["pets"] = "桌宠已隐藏（未加载网页）"
+                    continue
+                }
                 // 多桌宠：网页算出的名单 + 外壳实际开着的窗口（对不上时 FeedbackPlan.formatPets 标出来）
                 group.enter()
                 var answered = false
@@ -212,7 +232,7 @@ extension App {
             if i > 0 {
                 where_ = f.minX >= main.frame.maxX - 1 ? "右侧" : f.maxX <= main.frame.minX + 1 ? "左侧" : f.minY >= main.frame.maxY - 1 ? "上方" : f.maxY <= main.frame.minY + 1 ? "下方" : "重叠"
             }
-            let here = panel.screen == s ? "（桌宠在这）" : ""
+            let here = panel?.screen == s ? "（桌宠在这）" : ""
             return "\(Int(f.width))×\(Int(f.height))@\(Int(s.backingScaleFactor))x \(where_)\(here)"
         }
         var flags = ["层级 \(layerMode)", hideInFullscreen ? "全屏隐藏" : "全屏不隐藏"]

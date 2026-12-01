@@ -6,14 +6,54 @@ import WebKit
 extension App {
     // MARK: 状态与额度
 
+    /// 隐藏桌宠轻量模式：不加载网页时仅低频检查 agy-powertools 缓存变更与 gpt / gemini 状态文件，实时刷新菜单栏额度。
+    func pollHiddenQuotaEvents() {
+        guard userHidden else { return }
+        syncAntigravityFromPowertoolsCache(onlyIfFileChanged: true)
+        let targets: [(id: String, enabled: Bool)] = [
+            ("gpt", defaults.bool(forKey: "gptQuota")),
+            ("gemini", defaults.bool(forKey: "agyQuota"))
+        ]
+        let fm = FileManager.default
+        for (id, enabled) in targets where enabled {
+            let url = stateDir.appendingPathComponent("\(id)-state.json")
+            let key = "\(id)-state"
+            guard let attrs = try? fm.attributesOfItem(atPath: url.path),
+                  let stamp = attrs[.modificationDate] as? Date, stamp != stamps[key] else { continue }
+            stamps[key] = stamp
+            if Date().timeIntervalSince(stamp) > 600 { continue }
+            guard let data = try? Data(contentsOf: url),
+                  let parsed = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { continue }
+            let eventName = parsed["event"] as? String
+            let poseName = parsed["pose"] as? String
+            if id == "gpt" {
+                if eventName == "Stop" {
+                    codexBusyAt = nil
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.refreshCodexQuota(.turnEnd) }
+                } else {
+                    codexBusyAt = stamp
+                }
+            } else if id == "gemini" {
+                if eventName == "Stop" || poseName == "idle" {
+                    agyBusyAt = nil
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.refreshAntigravityQuota(.turnEnd) }
+                } else {
+                    agyBusyAt = stamp
+                }
+            }
+        }
+    }
+
     /// 读 /tmp/crosspet/<id>-state.json 和 <id>-quota.json，有变化就交给画面。
     func pollStates() {
         guard ready else { return }
+        syncAntigravityFromPowertoolsCache(onlyIfFileChanged: true)
         var latestActive: (id: String?, ts: Double) = (nil, 0)
         // current：多模型宿主（WorkBuddy）里没有对应角色的模型，由当前角色来演；它只有状态，没有额度
         for id in characterIds + ["current"] {
             // sessions：同一个 AI 好几个对话同时干活时，每个对话各自的状态（演「手忙脚乱」用）
             for kind in ["state", "quota", "sessions"] where !(id == "current" && kind == "quota") && !(id == "deepseek" && kind == "quota" && !dsQuotaEnabled) {
+                if id == "gpt", kind == "quota", defaults.string(forKey: "sub2QuotaHost") != nil { continue }
                 let url = stateDir.appendingPathComponent("\(id)-\(kind).json")
                 let key = "\(id)-\(kind)"
                 guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
@@ -44,12 +84,22 @@ extension App {
                     js("applyCharState(\(quote(id)), \(text))")
                     if id != "current" { noteCharState(id, text, stamp) }
                 } else { quotaJS(id, "setQuota(\(quote(id)), \(text))") }
-                // Codex 回完一轮：额度记录刚写进会话，马上读一次（不然要等每分钟一次的定时刷新）
+                // Codex 回完一轮：额度记录刚写进会话，马上读一次（不然要等定时刷新）
                 if kind == "state", id == "gpt" {
-                    if text.contains("\"event\": \"Stop\"") || text.contains("\"event\":\"Stop\"") {
+                    let eventName = parsed?["event"] as? String
+                    if eventName == "Stop" {
                         codexBusyAt = nil
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.refreshCodexQuota(.turnEnd) }
                     } else { codexBusyAt = stamp }   // 在干活：定时查额度改成 1 分钟一次（codexTickDue）
+                }
+                // Antigravity 回完一轮：立刻刷新 Gemini 实时额度
+                if kind == "state", id == "gemini" {
+                    let eventName = parsed?["event"] as? String
+                    let poseName = parsed?["pose"] as? String
+                    if eventName == "Stop" || poseName == "idle" {
+                        agyBusyAt = nil
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.refreshAntigravityQuota(.turnEnd) }
+                    } else { agyBusyAt = stamp }
                 }
             }
         }
@@ -90,11 +140,14 @@ extension App {
                                     "followApps": apps, "followEvents": events, "characters": characterIds, "multiPets": multiPetsOn,
                                     "currentPose": mine?.pose as Any? ?? NSNull(),
                                     "currentAge": mine.map { Date().timeIntervalSince($0.at) } as Any? ?? NSNull()]
-        guard let data = try? JSONSerialization.data(withJSONObject: input), let json = String(data: data, encoding: .utf8) else { return }
-        web.evaluateJavaScript("FollowPolicy.eventSkip(\(json)) || 'ok'") { [weak self] result, _ in
+        guard let web, !userHidden, let data = try? JSONSerialization.data(withJSONObject: input), let json = String(data: data, encoding: .utf8) else { return }
+        let petGen = petWindowGeneration
+        let targetWeb = web
+        web.evaluateJavaScript("FollowPolicy.eventSkip(\(json)) || 'ok'") { [weak self, weak targetWeb] result, _ in
             // 和 Windows 一致：更新的事件、页面或选择已经到来时，旧答复不能再覆盖它。
-            guard let self else { return }
-            guard self.followEventGeneration == generation, self.ready, !self.web.isLoading,
+            guard let self, let targetWeb else { return }
+            guard self.followEventGeneration == generation, self.petWindowGeneration == petGen, !self.userHidden,
+                  self.ready, let w = self.web, w === targetWeb, !w.isLoading,
                   !self.pauseRealEvents, self.currentId == currentAt,
                   NSWorkspace.shared.frontmostApplication?.bundleIdentifier == front,
                   self.followApps == apps, self.followEvents == events else { self.notePet(id, nil, "skipped", "answer-stale"); return }

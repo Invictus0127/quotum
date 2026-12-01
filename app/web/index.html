@@ -110,6 +110,37 @@ html.no-name #caption { display: none; }
 #quota:empty { display: none; }
 #quota div { white-space: nowrap; }
 #quota.low { color: #c0392b; background: rgba(255,236,236,.92); }
+#quota.quota-pill:not(:empty) {
+  display: inline-flex; align-items: center; box-sizing: border-box;
+  margin-top: 0; padding: .31em .78em; border-radius: 2em;
+  border: 1px solid rgba(115, 89, 161, .23);
+  background: linear-gradient(170deg, #fffafd, #f0eafa);
+  box-shadow: inset 0 1px 0 #fff, 0 2px 4px rgba(64, 44, 88, .12);
+  color: #655575; font-size: calc(13px * var(--k)); line-height: 1.18;
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.quota-pill .window { display: inline-flex; align-items: baseline; gap: .30em; font-weight: 500; }
+.quota-pill .window + .window { margin-left: .56em; padding-left: .56em; border-left: 1px solid rgba(128, 104, 158, .32); }
+.quota-pill strong { font-size: 1.08em; font-weight: 650; color: #46315f; }
+.quota-pill .mid strong { color: #8b560e; }
+.quota-pill .low strong { color: #a33652; }
+@media (prefers-color-scheme: dark) {
+  #quota.quota-pill:not(:empty) {
+    background: linear-gradient(170deg, #383045, #2c2538); color: #d6c8e3;
+    border-color: #62536f; box-shadow: 0 2px 4px rgba(18, 11, 25, .2);
+  }
+  .quota-pill strong { color: #faf4ff; }
+  .quota-pill .mid strong { color: #ffd498; }
+  .quota-pill .low strong { color: #ffacc3; }
+}
+#quota.quota-pill.codex {
+  background: linear-gradient(170deg, #fcfdff, #e9eff7); border-color: #b9c6d7; color: #50647c;
+}
+.quota-pill.codex .ok strong { color: #304663; }
+@media (prefers-color-scheme: dark) {
+  #quota.quota-pill.codex { background: linear-gradient(170deg, #303b49, #252f3d); border-color: #54647a; color: #d0dbe8; }
+  .quota-pill.codex .ok strong { color: #f3f7ff; }
+}
 #quota .notice { color: #6b4a3a; font-weight: 600; }   /* 重置提醒那一行：不跟着额度紧张变红 */
 /* 额度条样式（quota-bars.js）：每个额度一行——名字、条、剩余百分比、重置时间；条按剩余分三档变色 */
 #quota.bars:not(:empty) { display: grid; grid-template-columns: auto 1fr auto auto; align-items: center; text-align: left; min-width: calc(170px * var(--k)); }
@@ -801,9 +832,13 @@ function renderQuota() {
     appendPeakBar(el)
     return
   }
-  const q = quota[charId]
+  const q = charId === 'gemini' ? QuotaBars.geminiModelQuota(quota[charId]) : quota[charId]
   const bars = quotaStyle === 'bars' && QuotaBars.of(q, Date.now() / 1000)
   if (bars) {
+    if (charId === 'gemini' || charId === 'gpt') {
+      QuotaBars.renderPill(el, bars, charId)
+      return
+    }
     QuotaBars.render(el, bars)
     el.className = 'bars'   // 不加 low：快用完的那一行自己变红，整块不变红底
     appendResetNotice(el)
@@ -2343,6 +2378,10 @@ function handleClick(kind, x, y) {
     }
   }
   if (egg) { catchEgg(); return }
+  if (kind === 'pat' && x != null && y != null && charId === 'gpt' && quota.gpt?.note) {
+    const target = document.elementFromPoint(x * fit + fitX, y * fit + fitY)
+    if (target?.closest('#quota.quota-pill')) { say(quota.gpt.note); return }
+  }
   lastActive = Date.now()
   // 摸头记给友谊：主桌宠自己记；额外那只告诉外壳，外壳转给主桌宠页面 notePat(角色)
   if (kind === 'pat') { if (role === 'main') notePat(mainCharacter()); else toShell({ patted: true }) }

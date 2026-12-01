@@ -44,12 +44,16 @@ extension App {
     }
     // 看不见的时候（窗口被完全挡住、锁屏、屏幕休眠）让网页把动画全停了
     func updatePageHidden() {
-        guard ready else { return }
-        js("setPageHidden(\(screensAsleep || userHidden || hiddenForFullscreen || !panel.occlusionState.contains(.visible)))")
-        companions.values.forEach { $0.updatePageHidden() }   // 额外那几只各按自己被没被挡住
-        // 藏着 / 屏幕休眠时定时的不查：从那种状态回来时补一次（自带 5 分钟 / 1 分钟间隔，不会多问）
-        let away = screensAsleep || userHidden
-        if wasAway && !away { refreshCodexQuota(.tick) }
+        if ready, let panel {
+            js("setPageHidden(\(screensAsleep || userHidden || hiddenForFullscreen || !panel.occlusionState.contains(.visible)))")
+            companions.values.forEach { $0.updatePageHidden() }   // 额外那几只各按自己被没被挡住
+        }
+        // 屏幕休眠恢复时补一次额度刷新（隐藏桌宠模式下菜单栏仍持续同步，无需依赖桌宠可见）
+        let away = screensAsleep
+        if wasAway && !away {
+            refreshCodexQuota(.tick)
+            refreshAntigravityQuota(.tick)
+        }
         wasAway = away
     }
 
@@ -60,7 +64,7 @@ extension App {
         js("setTucked(null)")
     }
     func checkDock() {
-        guard edgeDockEnabled, let screen = panel.screen ?? NSScreen.main,
+        guard edgeDockEnabled, let panel, let screen = panel.screen ?? NSScreen.main,
               let side = Self.dockSide(frame: panel.frame, screen: screen, pageWidth: pageSize.width) else { return }
         setDock(side)
     }
@@ -124,7 +128,7 @@ extension App {
         if busy != dockOut { dockOut = busy; dockHover = false; applyDock() }
     }
     func applyDock() {
-        guard let side = dock, let screen = panel.screen ?? NSScreen.main else { return }
+        guard let panel, let side = dock, let screen = panel.screen ?? NSScreen.main else { return }
         hitRects = []; hitRectsAt = .distantPast   // 换了样子，可点区域重新量（旧的范围会让她误以为鼠标在身上，来回闪）
         let vf = screen.visibleFrame
         let f = Self.dockClampY(panel.frame, vf)
@@ -148,7 +152,7 @@ extension App {
     }
     /// 缩进去（或换成探出来那张），按切口位置对齐屏幕边缘。有贴边立绘时切口就是窗口边，窗口不用再动
     func tuck(_ side: String, _ vf: NSRect) {
-        guard dock == side, !dockOut else { return }
+        guard let panel, dock == side, !dockOut else { return }
         dockTucked = true
         var f = panel.frame
         // 鼠标移上来：换成探出来更多的那张（edge_*_peek），切口照样对齐屏幕边缘（不能光把窗口往外挪，切口会露在屏幕中间）
@@ -156,24 +160,28 @@ extension App {
         js("setTucked(\(quote(side)), \(peek))")
         let key = side + (peek ? "-peek" : "") + currentIdKey
         let place = { [weak self] (cut: Double) in
-            guard let self, self.dock == side, !self.dockOut, self.dockHover == peek else { return }
+            guard let self, let panel = self.panel, self.dock == side, !self.dockOut, self.dockHover == peek else { return }
             let zoom = f.width / self.pageSize.width
             f.origin.x = Self.tuckX(side, cut: cut, zoom: zoom, vf)
-            if abs(f.origin.x - self.panel.frame.origin.x) > 1 { self.slide(to: f) }
+            if abs(f.origin.x - panel.frame.origin.x) > 1 { self.slide(to: f) }
         }
         if let cut = dockCut[key] { place(cut); return }
         // 换成贴边立绘后再量切口（图要先载入），量过的记下来
+        let gen = petWindowGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
-            guard let self, self.dock == side, !self.dockOut, self.dockHover == peek else { return }
-            self.web.evaluateJavaScript("dockCut(\(self.quote(side)))") { [weak self] r, _ in
-                guard let cut = (r as? NSNumber)?.doubleValue else { return }
-                self?.dockCut[key] = cut
+            guard let self, self.petWindowGeneration == gen, !self.userHidden, let web = self.web, self.dock == side, !self.dockOut, self.dockHover == peek else { return }
+            let targetWeb = web
+            web.evaluateJavaScript("dockCut(\(self.quote(side)))") { [weak self, weak targetWeb] r, _ in
+                guard let self, let targetWeb, self.petWindowGeneration == gen, !self.userHidden, self.web === targetWeb,
+                      let cut = (r as? NSNumber)?.doubleValue else { return }
+                self.dockCut[key] = cut
                 place(cut)
             }
         }
     }
     var currentIdKey: String { currentId ?? "" }
     func slide(to frame: NSRect) {
+        guard let panel else { return }
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.35
             ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)

@@ -130,6 +130,7 @@ extension App {
                 saved = r
             }
         }
+        guard let panel else { return .zero }
         let vf = (panel.screen ?? NSScreen.main)?.visibleFrame ?? panel.frame
         return Self.companionPick(main: panel.frame, others: others, saved: saved, total: companionTarget, size: size, visible: vf).origin
     }
@@ -196,6 +197,10 @@ extension App {
     /// 按完整列表对齐窗口（按 id）：没有窗口的开；已经不在列表里、也没收到过 companionLeave 的（开关关掉时的 []、页面重载后的完整列表）
     /// 直接关掉，不留残窗；收到过 companionLeave 的已经挪到 leavingCompanions，在说 bye
     func syncCompanions(_ list: [[String: Any]]) {
+        guard !userHidden, panel != nil else {
+            for c in Array(companions.values) + leavingCompanions { c.close() }
+            return
+        }
         var seen = Set<String>()
         companionTarget = max(list.count, companionExpected)
         for pet in list {
@@ -241,7 +246,7 @@ extension App {
     /// 主桌宠页面的网页进程崩了：额外那几只没人管了（不会再收到列表、状态），全部关掉，重新载入主桌宠页面，
     /// 载入完（didStartProvisionalNavigation / didFinish）照常对齐。开关关着、也没有额外窗口时和以前一样什么都不做
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        guard webView === web, multiPetsOn || !companions.isEmpty || !leavingCompanions.isEmpty else { return }
+        guard let web, webView === web, multiPetsOn || !companions.isEmpty || !leavingCompanions.isEmpty else { return }
         appLog("桌宠页面的网页进程退出了，关掉额外的桌宠、重新载入")
         for c in Array(companions.values) + leavingCompanions { c.close() }
         pageGathering = false
@@ -250,19 +255,23 @@ extension App {
     }
 
     @objc func gatherCompanions() {
-        guard ready else { return }
-        web.evaluateJavaScript("gather()") { [weak self] r, _ in
-            guard let self, r as? Bool == true else { return }
+        guard ready, !userHidden, let web else { return }
+        let gen = petWindowGeneration
+        let targetWeb = web
+        web.evaluateJavaScript("gather()") { [weak self, weak targetWeb] r, _ in
+            guard let self, let targetWeb, !self.userHidden, self.petWindowGeneration == gen, self.web === targetWeb, r as? Bool == true else { return }
             let was = self.companionsForwarding
             self.pageGathering = true
             if !was { self.startForwarding() }
         }
     }
-    /// 右键「叫她出来 ▸ 某个角色」：只叫她一个来陪着（页面 callCompanion），和集合一样开始转发
+    /// 右键「叫她出来 ▸ 某个角色」：只叫她一个来陪着（不用两个 AI 同时干活）
     @objc func callCompanion(_ sender: NSMenuItem) {
-        guard ready, let id = sender.representedObject as? String else { return }
-        web.evaluateJavaScript("callCompanion(\(quote(id)))") { [weak self] r, _ in
-            guard let self, r as? Bool == true else { return }
+        guard ready, !userHidden, let web, let id = sender.representedObject as? String else { return }
+        let gen = petWindowGeneration
+        let targetWeb = web
+        web.evaluateJavaScript("callCompanion(\(quote(id)))") { [weak self, weak targetWeb] r, _ in
+            guard let self, let targetWeb, !self.userHidden, self.petWindowGeneration == gen, self.web === targetWeb, r as? Bool == true else { return }
             let was = self.companionsForwarding
             self.pageGathering = true
             if !was { self.startForwarding() }
@@ -469,9 +478,11 @@ extension App {
         guard multiPetsOn else { switchTo(id, why: why, via: via); return }
         let standing = Array(Set(companions.values.map { $0.character })).sorted()
         let input: [String: Any] = ["foregroundId": id, "current": currentId as Any? ?? NSNull(), "mainPet": mainPet, "standing": standing]
-        guard let data = try? JSONSerialization.data(withJSONObject: input), let json = String(data: data, encoding: .utf8) else { return }
-        web.evaluateJavaScript("FollowPolicy.foregroundTarget(Object.assign(\(json), { mainClaimed: mainClaimed() }))") { [weak self] r, _ in
-            guard let self, r as? String == id, id != self.currentId, self.characterIds.contains(id), still() else { return }
+        guard let web, !userHidden, let data = try? JSONSerialization.data(withJSONObject: input), let json = String(data: data, encoding: .utf8) else { return }
+        let gen = petWindowGeneration
+        let targetWeb = web
+        web.evaluateJavaScript("FollowPolicy.foregroundTarget(Object.assign(\(json), { mainClaimed: mainClaimed() }))") { [weak self, weak targetWeb] r, _ in
+            guard let self, let targetWeb, !self.userHidden, self.petWindowGeneration == gen, self.web === targetWeb, r as? String == id, id != self.currentId, self.characterIds.contains(id), still() else { return }
             self.switchTo(id, why: why, via: via)
         }
     }

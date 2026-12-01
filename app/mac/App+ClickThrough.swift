@@ -8,6 +8,10 @@ extension App {
     // 窗口比桌宠大（给动作、气泡留的空间）：鼠标不在桌宠本体、气泡、名牌、额度上时让窗口不接鼠标，点击落到后面的窗口
 
     func updateClickThrough() {
+        guard let panel else {
+            setYield(false)
+            return
+        }
         if userHidden || hiddenForFullscreen {   // 收着：透明的窗口不能接鼠标（下面会按命中区域反复切换，这里先拦住）
             if !panel.ignoresMouseEvents { panel.ignoresMouseEvents = true }
             setYield(false)
@@ -19,10 +23,15 @@ extension App {
         // 贴着边时量得勤一点：探出来 / 缩回去要马上跟着鼠标
         if Date().timeIntervalSince(hitRectsAt) > (dock != nil ? 0.08 : 0.25) {
             hitRectsAt = Date()
-            web.evaluateJavaScript("hitRects()") { [weak self] r, _ in
-                guard let text = r as? String, let data = text.data(using: .utf8),
-                      let list = try? JSONSerialization.jsonObject(with: data) as? [[Double]] else { return }
-                self?.hitRects = list.filter { $0.count == 4 }.map { CGRect(x: $0[0], y: $0[1], width: $0[2], height: $0[3]) }
+            if let web {
+                let gen = petWindowGeneration
+                let targetWeb = web
+                web.evaluateJavaScript("hitRects()") { [weak self, weak targetWeb] r, _ in
+                    guard let self, let targetWeb, !self.userHidden, self.petWindowGeneration == gen, self.web === targetWeb,
+                          let text = r as? String, let data = text.data(using: .utf8),
+                          let list = try? JSONSerialization.jsonObject(with: data) as? [[Double]] else { return }
+                    self.hitRects = list.filter { $0.count == 4 }.map { CGRect(x: $0[0], y: $0[1], width: $0[2], height: $0[3]) }
+                }
             }
         }
         let zoom = f.width / pageSize.width   // 网页像素 → 屏幕点（画布可能因为文字大小比 260 宽）
@@ -51,7 +60,8 @@ extension App {
 
     /// 降到普通层级后还排在所有普通窗口最前面、压在你正在用的窗口上：挪到前台程序最前面那个窗口的后面
     func orderBelowFrontWindow() {
-        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier, pid != ProcessInfo.processInfo.processIdentifier,
+        guard let panel,
+              let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier, pid != ProcessInfo.processInfo.processIdentifier,
               let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
               let front = list.first(where: { ($0[kCGWindowOwnerPID as String] as? Int32) == pid && ($0[kCGWindowLayer as String] as? Int) == 0 }),
               let number = front[kCGWindowNumber as String] as? Int else { return }
@@ -60,7 +70,8 @@ extension App {
 
     /// 桌宠中间那块有没有被别的普通窗口挡住（只看窗口位置和层级，不需要录屏权限）
     func isCovered() -> Bool {
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenAboveWindow, .excludeDesktopElements],
+        guard let panel,
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenAboveWindow, .excludeDesktopElements],
                                                     CGWindowID(panel.windowNumber)) as? [[String: Any]] else { return false }
         let screenTop = NSScreen.screens.first?.frame.maxY ?? 0
         let f = panel.frame
@@ -80,10 +91,9 @@ extension App {
         applyLayer()
     }
 
-    /// 收起来 / 放回来（全屏时收着、快捷键藏起来）：只改透明度和鼠标，窗口始终在所有桌面里。
-    /// 不 orderOut：退出全屏程序的那一刻窗口如果是摘下来的，「所有桌面都显示」就失效了，
-    /// 之后再放回来也只在退出全屏的那个桌面有她（isOnActiveSpace 为 false，别的桌面上右键也没反应）
+    /// 全屏时收起 / 放回只改透明度和鼠标（保留空间属性）；手动隐藏（userHidden）由 App.teardownPetWindow 彻底释放窗口与 WebKit
     func applyHiddenState() {
+        guard let panel else { return }
         let hidden = userHidden || hiddenForFullscreen
         panel.alphaValue = hidden ? 0 : 1
         if hidden { panel.ignoresMouseEvents = true }
@@ -92,6 +102,7 @@ extension App {
 
     /// 一直允许出现在全屏程序的空间里：AI 程序（Codex、Claude……）全屏时要照常显示，别的程序全屏时由 checkFullscreen 藏起来
     func applyFullscreenBehavior() {
+        guard let panel else { return }
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         checkFullscreen()
     }
@@ -102,6 +113,7 @@ extension App {
     func checkFullscreen() {
         fullscreenCheckedAt = Date()
         if userHidden { return }   // 你用快捷键藏起来的：全屏规则不管她
+        guard let panel else { return }
         // 全屏的是 AI 程序（专心和 AI 干活）：照常显示；看视频、演示、玩游戏才藏
         let full = hideInFullscreen && !fullscreenOverride && !frontIsAI && frontIsFullscreen()
         guard full != hiddenForFullscreen else { return }
@@ -116,7 +128,7 @@ extension App {
     }
     func frontIsFullscreen() -> Bool {
         guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
-              let screen = panel.screen ?? NSScreen.main, let primary = NSScreen.screens.first,
+              let screen = panel?.screen ?? NSScreen.main, let primary = NSScreen.screens.first,
               let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]]
         else { return false }
         // NSScreen 是左下角原点，窗口列表是主屏左上角原点

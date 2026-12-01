@@ -18,6 +18,31 @@
   }
 
   const pctOf = left => Math.max(0, Math.min(100, Math.round((+left || 0) * 100)))
+  function geminiModelQuota(q) {
+    if (!q) return null
+    const bars = []
+    for (const [source, label] of [['Gemini 本周', '每周剩余'], ['Gemini 5小时', '5 小时剩余']]) {
+      const bucket = q.bars?.find(b => b.group === 'Gemini' && b.label === source)
+      if (bucket && Number.isFinite(bucket.left)) bars.push({ label, left: bucket.left })
+    }
+    if (bars.length) {
+      const text = bars.map(b => b.label + ' ' + pctOf(b.left) + '%').join(' ｜ ')
+      const out = { bars, text, low: bars.some(b => b.left <= 0.1) }
+      if (q.stale) out.stale = true
+      if (q.note) out.note = q.note
+      return out
+    }
+    // 已有结构化 bars 但不含 Gemini 桶时不再回退旧 text（避免读出已过期的 Gemini 文本）
+    if (Array.isArray(q.bars) && q.bars.length) return null
+    // 旧版只给文字，可能只有一个未注明周期的 Gemini 剩余值。
+    const rows = fromText(q).rows.filter(r => r.kind === 'bar' && /^Gemini(?: (?:本周|5小时))?$/.test(r.label))
+    if (!rows.length) return null
+    const text = rows.map(r => r.label + ' 剩余 ' + r.pct + '%').join(' ｜ ')
+    const out = { text, low: rows.some(r => r.pct <= 10) }
+    if (q.stale) out.stale = true
+    if (q.note) out.note = q.note
+    return out
+  }
   function barRow(b, label, nowSec) {
     if (b.reset && b.reset <= nowSec) return { kind: 'bar', label, pct: 100, level: 'ok', when: null }   // 过了重置时间、还没新数据：算满
     const pct = pctOf(b.left)
@@ -57,6 +82,7 @@
     const r = Array.isArray(q.bars) && q.bars.length ? { rows: fromBars(q.bars, nowSec), note: null } : fromText(q)
     if (!r.rows.some(x => x.kind === 'bar')) return null   // 一根条都没有（只有余额）：整块照旧按文字样式画
     if (q.note) r.note = q.note
+    if (q.stale) r.stale = true
     return r
   }
 
@@ -78,7 +104,26 @@
     if (result.note) el.append(div('qnote', result.note))
   }
 
-  const api = { level, shortWhen, of, render }
+  function renderPill(el, result, id) {
+    const labels = { '本周剩余': '本周', '每周剩余': '本周', 'Gemini 本周': '本周', '5 小时剩余': '5 小时', 'Gemini 5小时': '5 小时', Gemini: '剩余' }
+    const rows = id === 'gpt'
+      ? result.rows.filter(row => row.kind === 'bar' && (row.label === '本周' || row.label === '本周剩余' || row.label === '每周剩余'))
+      : result.rows
+    el.className = id === 'gpt' ? 'quota-pill codex' : 'quota-pill'
+    el.replaceChildren(...rows.map(row => {
+      const item = document.createElement('span')
+      item.className = 'window ' + row.level
+      const period = labels[row.label] || row.label
+      const value = document.createElement('strong')
+      value.textContent = row.pct + '%'
+      item.title = (period === '剩余' ? period : period + '剩余') + ' ' + value.textContent
+      if (result.note) item.title += ' · ' + result.note
+      item.append(result.stale ? '上次' : period, value)
+      return item
+    }))
+  }
+
+  const api = { level, shortWhen, of, render, geminiModelQuota, renderPill }
   root.QuotaBars = api
   if (typeof module !== 'undefined') module.exports = api
 })(typeof window !== 'undefined' ? window : globalThis)

@@ -32,22 +32,28 @@ extension App {
         // 只靠它和每秒一次的检查，她会在全屏动画上露一秒多（闪一下）
         defer { syncCompanionWindows() }   // 多桌宠：额外那几只的层级、全屏 / 快捷键隐藏跟着主桌宠（每 0.3 秒对一次）
         if userHidden { return }   // 你用快捷键藏起来了：什么都别把她翻出来
+        guard let panel else { return }
         if Date().timeIntervalSince(fullscreenCheckedAt) >= 0.25 { checkFullscreen() }
         if hiddenForFullscreen { return }   // 全屏时收着：别被换层级的逻辑翻出来
         let top = layerMode == "always" || (layerMode == "ai" && aiActive)
         let level: NSWindow.Level = top ? .floating : .normal
         guard panel.level != level else { return }
         // 原本被别的窗口挡着、要浮上来：先藏起来，换完层级再淡入（没被挡住就直接换，免得闪一下）
-        guard top, isCovered() else {
+        guard top, isCovered(), let web else {
             panel.level = level
             if top { panel.orderFrontRegardless() } else { orderBelowFrontWindow() }
             return
         }
-        web.evaluateJavaScript("sink()") { [weak self] _, _ in
+        let gen = petWindowGeneration
+        let targetWeb = web
+        web.evaluateJavaScript("sink()") { [weak self, weak targetWeb] _, _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                guard let self, !self.userHidden, self.layerMode == "always" || (self.layerMode == "ai" && self.aiActive) else { self?.js("surface()"); return }
-                self.panel.level = .floating
-                self.panel.orderFrontRegardless()
+                guard let self, let targetWeb, self.petWindowGeneration == gen, self.web === targetWeb, let panel = self.panel, !self.userHidden, self.layerMode == "always" || (self.layerMode == "ai" && self.aiActive) else {
+                    if let self, let targetWeb, self.petWindowGeneration == gen, self.web === targetWeb { self.js("surface()") }
+                    return
+                }
+                panel.level = .floating
+                panel.orderFrontRegardless()
                 self.js("surface()")
             }
         }
