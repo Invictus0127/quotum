@@ -62,26 +62,34 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     var codexPendingFollowUp = false
     var codexRequestGen: UInt64 = 0
     var sub2Pending: [String: Sub2WeeklyQuota] = [:]
+    var sub2PendingFiveHour: [String: Sub2WeeklyQuota] = [:]
     var codexLast: (rateLimits: [String: Any], at: Date)?   // 最后一次问到的额度：问不到时接着显示它，并标上时间
     var codexNote = ""                       // 从没问到过时的原因，设置里那个开关下面显示
     var lastGptQuota = "还没读过"
     var lastAgyNote = "还没查过"   // 最近一次查询 Antigravity 额度的结果（反馈「额度不对」用）
     var menuQuotaReadings: [MenuQuotaWindow: MenuQuotaReading] = [:]
 
-    // Gemini 额度 用的
+    // Gemini / Antigravity 额度
     enum AgySyncState: Equatable {
-        case idle, syncing, ok, binaryMissing, failed(String)
+        case idle, syncing, ok, binaryMissing, accountUnknown, failed(String)
     }
-    var agyLiveAt = Date.distantPast
+    var agyLiveAt = Date.distantPast               // 最近一次发起 CLI 尝试的时刻（用于正常健康节流）
+    var agyLastSuccessAt = Date.distantPast        // 最近一次 CLI 成功返回的时刻
+    var agyNextRetryAt = Date.distantPast          // 超时/失败/缺桶后的有界重试时间门槛
+    var agyConsecutiveFailures = 0                 // 连续失败次数（成功后归零）
+    var agyRequestGen: UInt64 = 0                  // 开关切换/账号切换代次（丢弃旧代次在途回调）
     var agyBusyAt: Date?
     var agyInFlight = false
-    var agyPendingFollowUp = false
+    var agyPendingFollowUpWhy: AgyWhy?
+    var agyPendingFollowUp: Bool { agyPendingFollowUpWhy != nil }
     var agySyncState: AgySyncState = .idle
     var agyLastResult = ""
     var lastAgyRawQuota: [String: Any]?
+    var agyNotReportedWindows: Set<MenuQuotaWindow> = []
     var powertoolsQuotaFingerprint: PowertoolsQuotaCache.FileFingerprint?
-    var hasObservedPowertoolsTimeline = false
-    var powertoolsObservedTimeline: PowertoolsQuotaCache.FileStat?
+    var agyVerifiedIdentity: PowertoolsQuotaCache.AccountIdentity?
+    static let reopenNotification = Notification.Name("io.github.crosspet.reopen")
+    var agyIdentityBadSince: Date?                 // 已验证身份后时间线首次读坏/消失的时刻（去抖：agy-powertools 非原子写入会读到半截文件）
     var hasPowertoolsLastScope = false
     var powertoolsLastScope: String?
 
@@ -328,6 +336,12 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         runningTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.pushRunning() }
     }
 
+    /// 在访达 / 启动台里再次点开正在运行的 CrossPet：弹出额度面板
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        handleReopenRequest()
+        return false
+    }
+
     func applicationDidFinishLaunching(_ note: Notification) {
         launched = true
         syncBundledResources()
@@ -341,6 +355,10 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         setupStatusItem()
         registerHotKey()
 
+        DistributedNotificationCenter.default().addObserver(
+            forName: Self.reopenNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.handleReopenRequest()
+        }
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(appActivated(_:)),
             name: NSWorkspace.didActivateApplicationNotification, object: nil)
@@ -352,9 +370,12 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate {
                                (NSWorkspace.sessionDidResignActiveNotification, true), (NSWorkspace.sessionDidBecomeActiveNotification, false)] {
             ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 guard let self else { return }
+                // 屏幕唤醒与会话激活常前后脚同时到达：只在真正「睡→醒」切换时刷新一次，避免连续冷启动两次 CLI
+                let wasAsleep = self.screensAsleep
                 self.screensAsleep = asleep
                 self.updatePageHidden()
-                if !asleep {
+                if !asleep && wasAsleep {
+                    self.agyNextRetryAt = .distantPast
                     self.purgeExpiredQuotaDisplay()
                     self.refreshAntigravityQuota(.now)
                     self.refreshCodexQuota(.now)

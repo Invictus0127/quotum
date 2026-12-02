@@ -26,8 +26,8 @@ extension App {
         let gen = codexRequestGen
         if let host = defaults.string(forKey: "sub2QuotaHost") {
             DispatchQueue.global(qos: .utility).async { [weak self] in
-                let sample = Sub2WeeklyQuota.read(host: host)
-                DispatchQueue.main.async { self?.applySub2Quota(sample, host: host, gen: gen) }
+                let snapshot = Sub2WeeklyQuota.readWindows(host: host)
+                DispatchQueue.main.async { self?.applySub2Quota(snapshot, host: host, gen: gen) }
             }
             return
         }
@@ -43,44 +43,85 @@ extension App {
         }
     }
 
-    func applySub2Quota(_ incoming: Sub2WeeklyQuota?, host: String, gen: UInt64) {
+    func applySub2Quota(_ incoming: Sub2QuotaSnapshot?, host: String, gen: UInt64, now: Date = Date()) {
         codexInFlight = false
         defer { consumePendingCodexFollowUp() }
         guard codexRequestGen == gen,
               defaults.bool(forKey: "gptQuota"),
               defaults.string(forKey: "sub2QuotaHost") == host else { return }
-        let now = Date()
-        let cacheKey = "sub2WeeklyVerified." + host
-        var latest = defaults.string(forKey: cacheKey).flatMap(Sub2WeeklyQuota.init(row:))
-        if latest == nil, let legacy = defaults.string(forKey: "sub2WeeklyQuota." + host).flatMap(Sub2WeeklyQuota.init(row:)), legacy.used > 0 {
-            latest = legacy
-        }
-        var warning: String? = "暂未取得有效周额度"
-        if let incoming, incoming.sampledAt >= (latest?.sampledAt ?? .distantPast),
-           incoming.sampledAt <= now.addingTimeInterval(60), incoming.resetsAt > now {
-            let pending = sub2Pending[host]
-            if incoming.needsConfirmation(after: latest, pending: pending) {
-                if incoming.sampledAt > (pending?.sampledAt ?? .distantPast) {
-                    appLog("sub2 周额度待确认：已用 \(incoming.used)%，采样 \(Self.hm(incoming.sampledAt))")
-                    sub2Pending[host] = incoming
-                }
-                warning = "等上游确认额度"
-            } else {
-                sub2Pending[host] = nil
-                latest = incoming
-                defaults.set(incoming.cacheRow, forKey: cacheKey)
-                defaults.set(now, forKey: "sub2QuotaCheckedAt")
-                warning = nil
+
+        func reconcileWindow(
+            sample: Sub2WeeklyQuota?,
+            cacheKey: String,
+            legacyKey: String?,
+            pendingMap: inout [String: Sub2WeeklyQuota],
+            label: String
+        ) -> (latest: Sub2WeeklyQuota?, warning: String?) {
+            var latest = defaults.string(forKey: cacheKey).flatMap(Sub2WeeklyQuota.init(row:))
+            if latest == nil, let legacyKey,
+               let legacy = defaults.string(forKey: legacyKey).flatMap(Sub2WeeklyQuota.init(row:)),
+               legacy.used > 0 {
+                latest = legacy
             }
+            var warning: String? = "暂未取得有效\(label)额度"
+            if let sample, sample.sampledAt >= (latest?.sampledAt ?? .distantPast),
+               sample.sampledAt <= now.addingTimeInterval(60), sample.resetsAt > now {
+                let pending = pendingMap[host]
+                if sample.needsConfirmation(after: latest, pending: pending) {
+                    if sample.sampledAt > (pending?.sampledAt ?? .distantPast) {
+                        appLog("sub2 \(label)额度待确认：已用 \(sample.used)%，采样 \(Self.hm(sample.sampledAt))")
+                        pendingMap[host] = sample
+                    }
+                    warning = "等上游确认额度"
+                } else {
+                    pendingMap[host] = nil
+                    latest = sample
+                    defaults.set(sample.cacheRow, forKey: cacheKey)
+                    defaults.set(now, forKey: "sub2QuotaCheckedAt")
+                    warning = nil
+                }
+            }
+            return (latest, warning)
         }
-        let badge = Sub2WeeklyQuota.badge(latest, warning: warning, now: now)
-        let bar = (badge["bars"] as? [[String: Any]])?.first
-        let isStale = badge["stale"] as? Bool ?? false
-        updateMenuQuota(.codexWeekly,
-                        remaining: bar?["left"] as? Double,
-                        resetsAt: latest?.resetsAt,
-                        sampledAt: latest?.sampledAt ?? now,
-                        stale: isStale)
+
+        let fiveRes = reconcileWindow(
+            sample: incoming?.fiveHour,
+            cacheKey: "sub2FiveHourVerified." + host,
+            legacyKey: nil,
+            pendingMap: &sub2PendingFiveHour,
+            label: "5小时"
+        )
+        let weekRes = reconcileWindow(
+            sample: incoming?.weekly,
+            cacheKey: "sub2WeeklyVerified." + host,
+            legacyKey: "sub2WeeklyQuota." + host,
+            pendingMap: &sub2Pending,
+            label: "周"
+        )
+
+        func windowUpdate(_ window: MenuQuotaWindow, res: (latest: Sub2WeeklyQuota?, warning: String?)) -> (MenuQuotaWindow, Double?, Date?, Date, Bool) {
+            // 没有可用样本：保留已有读数（标「上次」），绝不清空成 --
+            guard let sample = res.latest else {
+                return (window, nil, nil, now, true)
+            }
+            // Sub2 只在有流量时更新样本：过了重置时刻由 updateMenuQuotas 统一回满为 100%（待确认），不再清空
+            let pct = Sub2WeeklyQuota.displayPercent(for: sample)
+            let stale = res.warning != nil || sample.resetsAt <= now || now.timeIntervalSince(sample.sampledAt) > 900
+            return (window, Double(pct) / 100.0, sample.resetsAt, sample.sampledAt, stale)
+        }
+
+        updateMenuQuotas([
+            windowUpdate(.codexFiveHour, res: fiveRes),
+            windowUpdate(.codexWeekly, res: weekRes)
+        ], now: now)
+
+        let badge = Sub2WeeklyQuota.badge(
+            fiveHour: fiveRes.latest,
+            weekly: weekRes.latest,
+            fiveWarning: fiveRes.warning,
+            weeklyWarning: weekRes.warning,
+            now: now
+        )
         codexNote = badge["note"] as? String ?? ""
         lastGptQuota = "\(Self.clock()) sub2 · \(badge["text"] as? String ?? "")"
         pushSettings()
@@ -109,15 +150,30 @@ extension App {
         if rateLimits == nil { appLog("GPT 额度查询失败：\(error ?? "原因不明")") }
         let tag = rateLimits != nil ? "Codex 服务，\(String(format: "%.1f", Double(ms) / 1000)) 秒" : "没问到：\(error ?? "原因不明")"
         lastGptQuota = "\(Self.clock()) （\(tag)）" + (codexLast.map { (rateLimits == nil ? "沿用 \(Self.hm($0.at)) 的数：" : "") + CodexQuotaSource.brief($0.rateLimits) } ?? "")
-        let weekly = ["primary", "secondary"].compactMap { codexLast?.rateLimits[$0] as? [String: Any] }
-            .first { ($0["windowDurationMins"] as? NSNumber)?.intValue == 10080 }
-        let remaining = (weekly?["usedPercent"] as? NSNumber).map { (100 - $0.doubleValue) / 100 }
-        let reset = (weekly?["resetsAt"] as? NSNumber).flatMap { $0.doubleValue > 0 ? Date(timeIntervalSince1970: $0.doubleValue) : nil }
-        updateMenuQuota(.codexWeekly,
-                        remaining: remaining,
-                        resetsAt: reset,
-                        sampledAt: codexLast?.at ?? now,
-                        stale: rateLimits == nil)
+        let pools = ["primary", "secondary"].compactMap { codexLast?.rateLimits[$0] as? [String: Any] }
+        let fiveHour = pools.first { ($0["windowDurationMins"] as? NSNumber)?.intValue == 300 }
+            ?? pools.first {
+                guard let m = ($0["windowDurationMins"] as? NSNumber)?.intValue else { return false }
+                return m > 0 && m < 1440
+            }
+        let weekly = pools.first { ($0["windowDurationMins"] as? NSNumber)?.intValue == 10080 }
+        let maxValidEpochSec = PowertoolsQuotaCache.maxValidEpochMs / 1000.0
+        func codexReading(_ w: [String: Any]?) -> (remaining: Double?, reset: Date?) {
+            let rem = (w?["usedPercent"] as? NSNumber).map { (100 - $0.doubleValue) / 100 }
+            let rst = (w?["resetsAt"] as? NSNumber).flatMap { n -> Date? in
+                let d = n.doubleValue
+                return (d.isFinite && d > 0 && d <= maxValidEpochSec) ? Date(timeIntervalSince1970: d) : nil
+            }
+            return (rem, rst)
+        }
+        let fiveVal = codexReading(fiveHour)
+        let weekVal = codexReading(weekly)
+        let sampledAt = codexLast?.at ?? now
+        updateMenuQuotas([
+            // 响应里缺某个窗口时按「沿用上次」处理，不清空
+            (.codexFiveHour, fiveVal.remaining, fiveVal.reset, sampledAt, rateLimits == nil || fiveVal.remaining == nil),
+            (.codexWeekly, weekVal.remaining, weekVal.reset, sampledAt, rateLimits == nil || weekVal.remaining == nil)
+        ], now: now)
         pushSettings()
         guard let last = codexLast else { quotaJS("gpt", "setCodexQuota(null)"); return }
         var p = CodexQuotaSource.payload(source: rateLimits != nil ? "live" : "stale", rateLimits: last.rateLimits, error: error, ms: ms)
@@ -132,169 +188,474 @@ extension App {
         refreshCodexQuota(.now)
     }
 
-    // MARK: Gemini 额度（可选，默认关）
-    // 通过本机 Antigravity CLI（agy --print /usage --output-format json）自动查询实时额度：
+    // MARK: Gemini / Antigravity 额度（可选，默认关）
+    // 优先零开销直读 `agy-powertools` 本地实时缓存；缺失窗口或临近到期时通过 `agy --print /usage --output-format json` 低频补齐。
     // 不对话、0 token 消耗、不碰账号凭据、不需要辅助功能权限，也无需手动点击按钮。
 
-    enum AgyWhy { case now, turnEnd, tick, menuOpen }
+    enum AgyWhy: String { case now, turnEnd, tick, menuOpen }
 
-    /// Gemini 定时刷新节奏：`agy` CLI 体积较大且会冷启动已配置的 MCP 服务，
-    /// 单独按 5 分钟（活跃）/ 15 分钟（空闲）节流，避免每分钟反复冷启动导致高负载。
+    static let agyAllWindows: [MenuQuotaWindow] = [.geminiFiveHour, .geminiWeekly, .claudeFiveHour, .claudeWeekly]
+
+    /// 正常健康状态下的定时刷新节奏：`agy` CLI 体积较大且会冷启动已配置的 MCP 服务，
+    /// 仅在确实需要兜底时按 5 分钟（活跃）/ 15 分钟（空闲）节流，避免频繁冷启动导致高负载。
     static func agyTickDue(since: TimeInterval, busyAgo: TimeInterval?) -> Bool {
         let busy = busyAgo.map { $0 < 600 } ?? false
         return since >= (busy ? 295 : 895)
     }
 
+    /// 超时或失败后的有界指数退避（30 秒 → 2 分钟 → 5 分钟 → 封顶 15 分钟），
+    /// 既能在单次冷启动超时后 30 秒迅速恢复 Claude，又绝不会在 CLI 异常时死循环轰炸进程。
+    static func agyRetryBackoff(failures: Int) -> TimeInterval {
+        switch failures {
+        case ...1: return 30
+        case 2: return 120
+        case 3: return 300
+        default: return 900
+        }
+    }
+
+    // MARK: 严格按账号隔离的已验证持久化缓存（跨重启保留上次确认的满额/有效读数，绝不跨账号复用）
+
+    private struct VerifiedAgyCacheEntry {
+        let email: String
+        let sinceMs: Double
+        let windows: [MenuQuotaWindow: MenuQuotaReading]
+    }
+
+    private static let agyCacheKeyMap: [(MenuQuotaWindow, String)] = [
+        (.geminiFiveHour, "geminiFiveHour"),
+        (.geminiWeekly, "geminiWeekly"),
+        (.claudeFiveHour, "claudeFiveHour"),
+        (.claudeWeekly, "claudeWeekly")
+    ]
+
+    private func agyVerifiedCacheDefaultsKey() -> String? {
+        guard let ns = PowertoolsQuotaCache.cacheNamespace() else { return nil }
+        var hash: UInt64 = 14695981039346656037
+        for b in ns.utf8 {
+            hash ^= UInt64(b)
+            hash &*= 1099511628211
+        }
+        return String(format: "agyVerifiedQuotaCache.v1.%016llx", hash)
+    }
+
+    /// 邮箱的加盐指纹（盐随机生成、只存本机）：持久化缓存只存指纹，不在偏好设置里留明文邮箱
+    func agyEmailDigest(_ email: String) -> String {
+        let salt: String
+        if let s = defaults.string(forKey: "agyCacheSalt"), !s.isEmpty {
+            salt = s
+        } else {
+            salt = UUID().uuidString
+            defaults.set(salt, forKey: "agyCacheSalt")
+        }
+        var hash: UInt64 = 14695981039346656037
+        for b in (salt + "|" + email).utf8 {
+            hash ^= UInt64(b)
+            hash &*= 1099511628211
+        }
+        return String(format: "%016llx", hash)
+    }
+
+    private func persistAgyVerifiedCache(identity: PowertoolsQuotaCache.AccountIdentity, now: Date) {
+        guard case .verified(let email, let sinceMs) = identity,
+              let key = agyVerifiedCacheDefaultsKey() else { return }
+        let digest = agyEmailDigest(email)
+        var winPayload: [String: [String: Any]] = [:]
+        for (window, wireKey) in Self.agyCacheKeyMap {
+            guard let r = menuQuotaReadings[window],
+                  window.isFresh(r, now: now),
+                  r.sampledAt <= now.addingTimeInterval(60),
+                  r.remaining.isFinite, (0.0...1.0).contains(r.remaining) else { continue }
+            var item: [String: Any] = [
+                "remaining": r.remaining,
+                "sampledAt": r.sampledAt.timeIntervalSince1970
+            ]
+            if let reset = r.resetsAt {
+                item["resetsAt"] = reset.timeIntervalSince1970
+            }
+            winPayload[wireKey] = item
+        }
+        if winPayload.isEmpty {
+            // 空结果必须同步清理当前身份的旧缓存，避免重启复活已被撤销或已过期的读数
+            if let existingData = defaults.data(forKey: key),
+               let existingRoot = (try? JSONSerialization.jsonObject(with: existingData)) as? [String: Any],
+               (existingRoot["emailDigest"] as? String) == digest || (existingRoot["email"] as? String) == email,
+               (existingRoot["sinceMs"] as? NSNumber)?.doubleValue == sinceMs {
+                defaults.removeObject(forKey: key)
+            }
+            return
+        }
+        let payload: [String: Any] = [
+            "version": 2,
+            "emailDigest": digest,
+            "sinceMs": sinceMs,
+            "windows": winPayload
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: payload) {
+            defaults.set(data, forKey: key)
+        }
+    }
+
+    private func loadAgyVerifiedCache(for identity: PowertoolsQuotaCache.AccountIdentity, now: Date) -> [MenuQuotaWindow: MenuQuotaReading] {
+        guard case .verified(let email, let sinceMs) = identity,
+              let key = agyVerifiedCacheDefaultsKey(),
+              let data = defaults.data(forKey: key),
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              (root["version"] as? NSNumber)?.intValue == 2,
+              (root["emailDigest"] as? String) == agyEmailDigest(email),
+              let cachedSince = (root["sinceMs"] as? NSNumber)?.doubleValue,
+              cachedSince == sinceMs,
+              let winPayload = root["windows"] as? [String: [String: Any]] else { return [:] }
+
+        let maxValidEpochSec = PowertoolsQuotaCache.maxValidEpochMs / 1000.0
+        var restored: [MenuQuotaWindow: MenuQuotaReading] = [:]
+        for (window, wireKey) in Self.agyCacheKeyMap {
+            guard let item = winPayload[wireKey],
+                  let remaining = (item["remaining"] as? NSNumber)?.doubleValue,
+                  remaining.isFinite, (0.0...1.0).contains(remaining),
+                  let sampledEpoch = (item["sampledAt"] as? NSNumber)?.doubleValue,
+                  sampledEpoch.isFinite, sampledEpoch >= 0, sampledEpoch <= maxValidEpochSec else { continue }
+            let sampledAt = Date(timeIntervalSince1970: sampledEpoch)
+            // 防止系统时间回拨造出未来样本
+            guard sampledAt <= now.addingTimeInterval(60) else { continue }
+            var resetsAt: Date? = nil
+            if let rawReset = item["resetsAt"] {
+                guard let resetNum = rawReset as? NSNumber,
+                      CFGetTypeID(resetNum) != CFBooleanGetTypeID() else { continue }
+                let resetEpoch = resetNum.doubleValue
+                guard resetEpoch.isFinite, resetEpoch >= 0, resetEpoch <= maxValidEpochSec else { continue }
+                resetsAt = Date(timeIntervalSince1970: resetEpoch)
+            }
+            // 重启恢复始终标记 stale = true（显示「上次确认」且保留原始采样时刻，不伪装成刚同步的实时值）
+            let reading = MenuQuotaReading(remaining: remaining, resetsAt: resetsAt, sampledAt: sampledAt, stale: true)
+            if window.isFresh(reading, now: now) {
+                restored[window] = reading
+            }
+        }
+        return restored
+    }
+
+    /// 独立对齐当前账号身份（不阻塞于 `agyInFlight`，也不因同账号 timeline 原子重写而误清数据）。
+    /// 返回 `(identity, identitySwitched)`：仅当确认发生真实账号切换、时间线失效或首次身份绑定时返回 `identitySwitched = true`。
+    /// 时间线读坏/消失多久才当真（agy-powertools 用 writeFileSync 非原子写入，偶尔会读到空文件或半截 JSON）
+    static let agyIdentityGrace: TimeInterval = 10
+
+    @discardableResult
+    func reconcileAntigravityIdentity(now: Date = Date()) -> (identity: PowertoolsQuotaCache.AccountIdentity, switched: Bool) {
+        let identity = PowertoolsQuotaCache.currentIdentity()
+        switch identity {
+        case .verified, .missing:
+            // 文件不存在是真实状态变化（非原子写入只会截断、不会删除），照常处理
+            agyIdentityBadSince = nil
+        case .invalid:
+            // 已有确认身份时，短暂读坏（空文件/半截 JSON）视为瞬时故障：保留身份与读数，不清空显示、不丢在途结果
+            if let kept = agyVerifiedIdentity {
+                if agyIdentityBadSince == nil || agyIdentityBadSince! > now { agyIdentityBadSince = now }
+                if now.timeIntervalSince(agyIdentityBadSince!) < Self.agyIdentityGrace {
+                    return (kept, false)
+                }
+            }
+        }
+        switch identity {
+        case .invalid:
+            let hadState = agyVerifiedIdentity != nil || hasPowertoolsLastScope || Self.agyAllWindows.contains { menuQuotaReadings[$0] != nil }
+            agyVerifiedIdentity = nil
+            hasPowertoolsLastScope = false
+            powertoolsLastScope = nil
+            agySyncState = .accountUnknown
+            if hadState {
+                agyRequestGen &+= 1
+                lastAgyRawQuota = nil
+                lastAgyNote = ""
+                agyLastResult = ""
+                agyNotReportedWindows.removeAll()
+                updateMenuQuotas(Self.agyAllWindows.map { ($0, nil, nil, now, false) }, now: now)
+                syncGeminiWebQuota(rawQuota: nil, now: now)
+                appLog("Antigravity 账号身份暂不可确认（时间线异常），已隐藏旧显示")
+            }
+            return (.invalid, hadState)
+
+        case .verified(let email, _):
+            if agyVerifiedIdentity == identity {
+                // 同一账号 + 同一激活 epoch：即使 account-timeline.json 被原子重写也绝不清数据
+                return (identity, false)
+            }
+            let wasDifferentVerified = agyVerifiedIdentity != nil
+            agyVerifiedIdentity = identity
+            hasPowertoolsLastScope = true
+            powertoolsLastScope = email
+            agyRequestGen &+= 1
+            agyConsecutiveFailures = 0
+            agyNextRetryAt = .distantPast
+            agyNotReportedWindows.removeAll()
+            lastAgyRawQuota = nil
+            lastAgyNote = ""
+            agyLastResult = ""
+            if agySyncState == .accountUnknown { agySyncState = .idle }
+
+            // 仅恢复严格匹配同一 (email, sinceMs) 且仍在有效期内的已验证缓存（标记 stale = true，保留原始 sampledAt）
+            let restored = loadAgyVerifiedCache(for: identity, now: now)
+            let atomicUpdates: [(MenuQuotaWindow, Double?, Date?, Date, Bool)] = Self.agyAllWindows.map { w in
+                if let r = restored[w] {
+                    return (w, r.remaining, r.resetsAt, r.sampledAt, true)
+                }
+                return (w, nil, nil, now, false)
+            }
+            updateMenuQuotas(atomicUpdates, now: now)
+            syncGeminiWebQuota(rawQuota: nil, now: now)
+            if wasDifferentVerified {
+                appLog("Antigravity 检测到账号切换（\(identity.anonymizedTag)），已原子切换状态")
+            } else if !restored.isEmpty {
+                appLog("Antigravity 已恢复同账号上次确认缓存（\(identity.anonymizedTag)，\(restored.count) 项）")
+            }
+            return (identity, wasDifferentVerified)
+
+        case .missing:
+            if agyVerifiedIdentity != nil {
+                // 原本有已验证时间线，现时间线文件被移除：视为身份变化，清旧显示并递增代次
+                agyVerifiedIdentity = nil
+                hasPowertoolsLastScope = false
+                powertoolsLastScope = nil
+                agyRequestGen &+= 1
+                agyConsecutiveFailures = 0
+                agyNextRetryAt = .distantPast
+                agyNotReportedWindows.removeAll()
+                lastAgyRawQuota = nil
+                lastAgyNote = ""
+                agyLastResult = ""
+                updateMenuQuotas(Self.agyAllWindows.map { ($0, nil, nil, now, false) }, now: now)
+                syncGeminiWebQuota(rawQuota: nil, now: now)
+                return (.missing, true)
+            }
+            return (.missing, false)
+        }
+    }
+
+    private func isConfirmedFullReading(_ window: MenuQuotaWindow, now: Date) -> Bool {
+        guard let r = menuQuotaReadings[window],
+              !r.stale,
+              r.resetsAt == nil,
+              r.remaining >= 1.0,
+              window.isFresh(r, now: now),
+              now.timeIntervalSince(r.sampledAt) < MenuQuotaReading.noResetProactiveRefreshAge else { return false }
+        return true
+    }
+
+    /// 是否存在任一 Antigravity 窗口缺数、已标旧（含重启恢复/超时沿用）或满额无倒计时已达 24 分钟提前续期线。
+    func antigravityNeedsRecovery(now: Date = Date()) -> Bool {
+        Self.agyAllWindows.contains { w in
+            guard let r = menuQuotaReadings[w], w.isFresh(r, now: now) else { return true }
+            if r.stale { return true }
+            if r.resetsAt == nil && r.remaining >= 1.0 && now.timeIntervalSince(r.sampledAt) >= MenuQuotaReading.noResetProactiveRefreshAge {
+                return true
+            }
+            return false
+        }
+    }
+
+    /// 严格时间单调保护：仅当新观测时刻不早于内存中仍在有效期内的现有读数时才允许覆盖（无论现有读数是否暂被标 stale）。
+    private func canReplaceExisting(_ window: MenuQuotaWindow, with incomingSampledAt: Date, now: Date) -> Bool {
+        guard let existing = menuQuotaReadings[window], window.isFresh(existing, now: now) else { return true }
+        return incomingSampledAt >= existing.sampledAt
+    }
+
     /// 优先零开销读取 `agy-powertools` 的本地实时缓存并逐窗口应用新鲜样本：
-    /// - 仅当同一账号下 4 个反重力窗口均已由缓存命中，或缺失窗口是「先前 CLI 明确确认的非 stale 满额 100%（无倒计时且未过 30 分钟有效期）」时返回 true 跳过 CLI；
-    /// - 账号时间线或快照账号 scope 发生变化时，立即同时清掉旧读数与 lastAgyRawQuota，绝不跨账号混拼或合回旧条目。
+    /// - 账号身份检查在最前面执行，不被 `agyInFlight` 阻塞，也不因同账号 timeline 原子重写而误清；
+    /// - 仅当同一账号下 4 个反重力窗口均已由新鲜样本覆盖，或缺失窗口是「当前已确认同账号且仍在 24 分钟提前续期阈值内的非 stale 满额 100%」时返回 true 跳过 CLI。
     @discardableResult
     func syncAntigravityFromPowertoolsCache(now: Date = Date(), onlyIfFileChanged: Bool = false) -> Bool {
-        guard defaults.bool(forKey: "agyQuota"), !agyInFlight else { return false }
-        let fp = PowertoolsQuotaCache.fingerprint()
-        let agyWindows: [MenuQuotaWindow] = [.geminiFiveHour, .geminiWeekly, .claudeFiveHour, .claudeWeekly]
+        guard defaults.bool(forKey: "agyQuota") else { return false }
+        let (identity, identitySwitched) = reconcileAntigravityIdentity(now: now)
+        if identity == .invalid { return false }
 
-        func isConfirmedFullReading(_ window: MenuQuotaWindow) -> Bool {
-            guard let r = menuQuotaReadings[window],
+        if agyInFlight {
+            if identitySwitched {
+                enqueueAgyFollowUp(.now)
+            }
+            return false
+        }
+
+        let fp = PowertoolsQuotaCache.fingerprint()
+        if onlyIfFileChanged {
+            guard let fp else { return false }
+            if !identitySwitched && fp == powertoolsQuotaFingerprint { return false }
+        }
+
+        guard let snap = PowertoolsQuotaCache.readSnapshot(now: now) else {
+            // 仅在真实切号后且无法读出新样本时主动补查一次；同账号下 samples 暂不可读或超时不做误清
+            if onlyIfFileChanged && identitySwitched {
+                refreshAntigravityQuota(.now, now: now)
+            }
+            return false
+        }
+
+        // 防两次文件读取之间发生切号竞态：快照归属身份必须与当前对齐身份完全一致，否则丢弃并重新对齐
+        if snap.identity != identity {
+            // 快照读取那一刻时间线恰好读坏（非原子写入）：本轮跳过即可，不当成切号、不冷启动 CLI
+            if case .verified = identity, snap.identity == .invalid {
+                return false
+            }
+            let (latestIdentity, _) = reconcileAntigravityIdentity(now: now)
+            if onlyIfFileChanged && latestIdentity != .invalid {
+                refreshAntigravityQuota(.now, now: now)
+            }
+            return false
+        }
+
+        // 已验证身份经 reconcileAntigravityIdentity 对齐后，内存必已属于当前 identity（已清旧或恢复本号缓存）；
+        // 无 timeline（legacy）模式则按单账号 scope 校验切换
+        var legacyScopeSwitched = false
+        let sameConfirmedScope: Bool
+        if case .verified = identity {
+            sameConfirmedScope = true
+        } else {
+            sameConfirmedScope = hasPowertoolsLastScope && snap.scope == powertoolsLastScope
+            if hasPowertoolsLastScope && snap.scope != powertoolsLastScope {
+                legacyScopeSwitched = true
+                agyRequestGen &+= 1
+                agyConsecutiveFailures = 0
+                agyNextRetryAt = .distantPast
+                agyNotReportedWindows.removeAll()
+                lastAgyRawQuota = nil
+                lastAgyNote = ""
+                agyLastResult = ""
+            }
+            hasPowertoolsLastScope = true
+            powertoolsLastScope = snap.scope
+        }
+
+        powertoolsQuotaFingerprint = fp
+
+        // 合并本轮快照：同账号下严格按观测时间单调覆盖，绝不让更老磁盘样本压回较新读数（无论旧读数是否标 stale）
+        var updates: [(window: MenuQuotaWindow, remaining: Double?, resetsAt: Date?, sampledAt: Date, stale: Bool)] = []
+        for window in Self.agyAllWindows {
+            if let incoming = snap.readings[window] {
+                if sameConfirmedScope && !canReplaceExisting(window, with: incoming.sampledAt, now: now) {
+                    continue
+                }
+                agyNotReportedWindows.remove(window)
+                updates.append((window, incoming.remaining, incoming.resetsAt, incoming.sampledAt, false))
+            } else if !sameConfirmedScope {
+                updates.append((window, nil, nil, now, false))
+            }
+        }
+
+        // 先计算合并后的覆盖度，再决定是否推进 agySyncState（绝不在 Claude 仍缺数时用 Gemini 命中把 .failed/.syncing 覆盖成 .ok）
+        var projected = menuQuotaReadings
+        for u in updates {
+            if let rem = u.remaining {
+                projected[u.window] = MenuQuotaReading(remaining: rem, resetsAt: u.resetsAt, sampledAt: u.sampledAt, stale: u.stale)
+            } else if !u.stale {
+                projected[u.window] = nil
+            }
+        }
+        let fullyCovered = Self.agyAllWindows.allSatisfy { w in
+            if snap.readings[w] != nil { return true }
+            guard sameConfirmedScope,
+                  let r = projected[w],
                   !r.stale,
                   r.resetsAt == nil,
                   r.remaining >= 1.0,
-                  window.isFresh(r, now: now),
+                  w.isFresh(r, now: now),
                   now.timeIntervalSince(r.sampledAt) < MenuQuotaReading.noResetProactiveRefreshAge else { return false }
             return true
         }
 
-        func clearAntigravityCachedState() {
-            lastAgyRawQuota = nil
+        if fullyCovered {
+            agySyncState = .ok
             lastAgyNote = ""
-            agyLastResult = ""
-            updateMenuQuotas(agyWindows.map { ($0, nil, nil, now, false) }, now: now)
+        } else if agySyncState == .accountUnknown {
+            agySyncState = .idle
         }
 
-        func applySnapshot(_ snap: PowertoolsQuotaCache.Snapshot, sameConfirmedScope: Bool) -> Bool {
-            if !sameConfirmedScope {
-                clearAntigravityCachedState()
-            }
-            hasPowertoolsLastScope = true
-            powertoolsLastScope = snap.scope
-
-            // 逐窗口立即应用所有新鲜有效样本（绝不因同组另一窗口缺失而丢弃已变化的读数）
-            var updates: [(window: MenuQuotaWindow, remaining: Double?, resetsAt: Date?, sampledAt: Date, stale: Bool)] = []
-            for window in agyWindows {
-                if let r = snap.readings[window] {
-                    updates.append((window, r.remaining, r.resetsAt, r.sampledAt, false))
+        if !updates.isEmpty {
+            updateMenuQuotas(updates, now: now)
+            if sameConfirmedScope,
+               let oldBars = lastAgyRawQuota?["bars"] as? [[String: Any]],
+               let newBars = snap.summary["bars"] as? [[String: Any]] {
+                let updatedLabels = Set(newBars.compactMap { $0["label"] as? String })
+                let kept = oldBars.filter { b in
+                    guard let label = b["label"] as? String else { return false }
+                    return !updatedLabels.contains(label)
                 }
+                var merged = snap.summary
+                merged["bars"] = newBars + kept
+                lastAgyRawQuota = merged
+            } else {
+                lastAgyRawQuota = snap.summary
             }
-            if !updates.isEmpty {
-                updateMenuQuotas(updates, now: now)
-                // 仅在已确认同一账号时保留非冲突池，首次未知归属或切账号一律不合回旧 bars
-                if sameConfirmedScope,
-                   let oldBars = lastAgyRawQuota?["bars"] as? [[String: Any]],
-                   let newBars = snap.summary["bars"] as? [[String: Any]] {
-                    let updatedLabels = Set(newBars.compactMap { $0["label"] as? String })
-                    let kept = oldBars.filter { b in
-                        guard let label = b["label"] as? String else { return false }
-                        return !updatedLabels.contains(label)
-                    }
-                    var merged = snap.summary
-                    merged["bars"] = newBars + kept
-                    lastAgyRawQuota = merged
-                } else {
-                    lastAgyRawQuota = snap.summary
-                }
-                agySyncState = .ok
-                lastAgyNote = ""
-                let logWindows: [MenuQuotaWindow] = [.geminiFiveHour, .geminiWeekly, .claudeWeekly]
-                let result = logWindows.map { $0.title(for: menuQuotaReadings[$0], now: now) }.joined(separator: "，")
-                if result != agyLastResult {
-                    agyLastResult = result
-                    appLog("Antigravity 额度：\(result)")
-                }
-                syncGeminiWebQuota(rawQuota: lastAgyRawQuota, now: now)
+            if case .verified = snap.identity {
+                persistAgyVerifiedCache(identity: snap.identity, now: now)
             }
-
-            // 只有全部 4 个窗口都被本次快照覆盖，或缺失窗口是已确认同一账号且仍在提前续期阈值内的满额 100%，才跳过 CLI；
-            // 绝不用本地缓存命中时间覆盖 agyLiveAt，避免一旦窗口临近过期或重置时被 CLI 节流白白拦住 5~15 分钟。
-            let fullyCovered = agyWindows.allSatisfy { w in
-                snap.readings[w] != nil || (sameConfirmedScope && isConfirmedFullReading(w))
+            let logWindows: [MenuQuotaWindow] = [.geminiFiveHour, .geminiWeekly, .claudeWeekly]
+            let result = logWindows.map { $0.title(for: menuQuotaReadings[$0], now: now) }.joined(separator: "，")
+            if result != agyLastResult {
+                agyLastResult = result
+                appLog("Antigravity 额度（缓存 \(identity.anonymizedTag)）：\(result)")
             }
-            return fullyCovered
+            syncGeminiWebQuota(rawQuota: lastAgyRawQuota, now: now)
         }
 
-        if onlyIfFileChanged {
-            guard let fp else { return false }
-            let timelineChanged = hasObservedPowertoolsTimeline && fp.timeline != powertoolsObservedTimeline
-            if !timelineChanged && fp == powertoolsQuotaFingerprint { return false }
-            if !hasObservedPowertoolsTimeline {
-                hasObservedPowertoolsTimeline = true
-                powertoolsObservedTimeline = fp.timeline
-            }
-            guard let snap = PowertoolsQuotaCache.readSnapshot(now: now) else {
-                // 解析失败不推进 powertoolsQuotaFingerprint，允许后续样本修复后重试；若时间线切换则清旧态并补同步
-                if timelineChanged {
-                    clearAntigravityCachedState()
-                    powertoolsObservedTimeline = fp.timeline
-                    hasPowertoolsLastScope = false
-                    powertoolsLastScope = nil
-                    refreshAntigravityQuota(.now)
-                }
-                return false
-            }
-            let sameConfirmedScope = !timelineChanged && hasPowertoolsLastScope && snap.scope == powertoolsLastScope
-            powertoolsQuotaFingerprint = fp
-            hasObservedPowertoolsTimeline = true
-            powertoolsObservedTimeline = fp.timeline
-            let fullyCovered = applySnapshot(snap, sameConfirmedScope: sameConfirmedScope)
-            if !sameConfirmedScope && !fullyCovered {
-                refreshAntigravityQuota(.now)
-            }
-            return fullyCovered
+        if onlyIfFileChanged && (identitySwitched || legacyScopeSwitched) && !fullyCovered {
+            refreshAntigravityQuota(.now, now: now)
         }
-
-        let timelineChanged = hasObservedPowertoolsTimeline && fp?.timeline != powertoolsObservedTimeline
-        guard let snap = PowertoolsQuotaCache.readSnapshot(now: now) else {
-            if timelineChanged {
-                clearAntigravityCachedState()
-                if let fp { powertoolsObservedTimeline = fp.timeline }
-                hasPowertoolsLastScope = false
-                powertoolsLastScope = nil
-            }
-            return false
-        }
-        let sameConfirmedScope = !timelineChanged && hasPowertoolsLastScope && snap.scope == powertoolsLastScope
-        powertoolsQuotaFingerprint = fp
-        if let fp {
-            hasObservedPowertoolsTimeline = true
-            powertoolsObservedTimeline = fp.timeline
-        }
-        return applySnapshot(snap, sameConfirmedScope: sameConfirmedScope)
+        return fullyCovered
     }
 
-    func refreshAntigravityQuota(_ why: AgyWhy = .now, timeout: TimeInterval = 25) {
+    private func enqueueAgyFollowUp(_ why: AgyWhy) {
+        // 保留原始触发原因（.now 优先级高于 .turnEnd），绝不把 .turnEnd 静默升级为无条件 .now 绕过重试退避预算
+        if agyPendingFollowUpWhy == .now { return }
+        agyPendingFollowUpWhy = why
+    }
+
+    func refreshAntigravityQuota(_ why: AgyWhy = .now, timeout: TimeInterval = 25, now: Date = Date()) {
         guard defaults.bool(forKey: "agyQuota") else { return }
         if why == .tick && screensAsleep { return }
         if agyInFlight || AgyQuotaSource.isBusy {
-            // 轮次刚结束或手动触发时若旧查询/清理还在进行，记一次补偿刷新；等进程完全退出回收后由 onIdle 触发，不丢失不死循环
-            if why == .turnEnd || why == .now { agyPendingFollowUp = true }
+            // 仅主动/切号/轮次结束合并记一次补偿刷新，等进程完全退出回收后由 onIdle 按原触发原因评估，不丢失也不绕过退避
+            if why == .turnEnd || why == .now { enqueueAgyFollowUp(why) }
             return
         }
-        if syncAntigravityFromPowertoolsCache() { return }
-        let since = Date().timeIntervalSince(agyLiveAt)
+        if syncAntigravityFromPowertoolsCache(now: now) { return }
+        // 请求发起前必须以「与内存已对齐的身份和代次」为准，避免两次读取间隙内存仍是 A 却以 B 发起请求
+        let (alignedIdentity, _) = reconcileAntigravityIdentity(now: now)
+        if alignedIdentity == .invalid { return }
+
+        // 防系统时间回拨导致重试门槛或节流时间戳卡死在未来
+        if agyNextRetryAt > now.addingTimeInterval(900) { agyNextRetryAt = now }
+        if agyLiveAt > now.addingTimeInterval(60) { agyLiveAt = .distantPast }
+
+        let since = max(0, now.timeIntervalSince(agyLiveAt))
+        let needsRecovery = antigravityNeedsRecovery(now: now)
+        let retryReady = now >= agyNextRetryAt
+
         let shouldAsk: Bool
         switch why {
-        case .now: shouldAsk = true
-        case .turnEnd: shouldAsk = since >= 180
-        case .menuOpen: shouldAsk = since >= 45
-        case .tick: shouldAsk = Self.agyTickDue(since: since, busyAgo: agyBusyAt.map { Date().timeIntervalSince($0) })
+        case .now:
+            shouldAsk = true
+        case .menuOpen:
+            shouldAsk = needsRecovery ? (retryReady && since >= 15) : (since >= 45)
+        case .turnEnd:
+            shouldAsk = needsRecovery ? (retryReady && since >= 30) : (since >= 180)
+        case .tick:
+            if needsRecovery {
+                // 缺数、沿用上次或满额满 24 分钟需要提前续期：按独立有界退避预算触发，不被 295/895s 健康节流阻拦
+                shouldAsk = retryReady
+            } else {
+                shouldAsk = Self.agyTickDue(since: since, busyAgo: agyBusyAt.map { now.timeIntervalSince($0) })
+            }
         }
         guard shouldAsk else { return }
-        agyLiveAt = Date()
+
+        agyLiveAt = now
         agyInFlight = true
         agySyncState = .syncing
-        let cliStartFingerprint = PowertoolsQuotaCache.fingerprint()
+        let gen = agyRequestGen
+        let cliStartedAt = now
+        let cliStartIdentity = alignedIdentity
         let cliStartHadScope = hasPowertoolsLastScope
         let cliStartScope = powertoolsLastScope
-        if quotaPopover?.isShown == true { refreshQuotaPopover() }
+        if quotaPopover?.isShown == true { refreshQuotaPopover(now: now) }
 
         AgyQuotaSource.findBinary { [weak self] binary in
             guard let self else { return }
@@ -303,8 +664,11 @@ extension App {
                     self.applyAntigravityQuota(nil,
                                                state: .binaryMissing,
                                                note: "未找到 Antigravity 命令行",
+                                               gen: gen,
+                                               why: why,
+                                               cliStartedAt: cliStartedAt,
                                                checkMidFlightSwitch: true,
-                                               startedFingerprint: cliStartFingerprint,
+                                               startedIdentity: cliStartIdentity,
                                                startedHadScope: cliStartHadScope,
                                                startedScope: cliStartScope)
                 }
@@ -323,8 +687,11 @@ extension App {
                         self.applyAntigravityQuota(parsed,
                                                    state: .ok,
                                                    note: "",
+                                                   gen: gen,
+                                                   why: why,
+                                                   cliStartedAt: cliStartedAt,
                                                    checkMidFlightSwitch: true,
-                                                   startedFingerprint: cliStartFingerprint,
+                                                   startedIdentity: cliStartIdentity,
                                                    startedHadScope: cliStartHadScope,
                                                    startedScope: cliStartScope)
                     } else {
@@ -332,8 +699,11 @@ extension App {
                         self.applyAntigravityQuota(nil,
                                                    state: .failed(reason),
                                                    note: reason,
+                                                   gen: gen,
+                                                   why: why,
+                                                   cliStartedAt: cliStartedAt,
                                                    checkMidFlightSwitch: true,
-                                                   startedFingerprint: cliStartFingerprint,
+                                                   startedIdentity: cliStartIdentity,
                                                    startedHadScope: cliStartHadScope,
                                                    startedScope: cliStartScope)
                     }
@@ -343,90 +713,195 @@ extension App {
     }
 
     private func consumePendingAgyFollowUp() {
-        guard agyPendingFollowUp, defaults.bool(forKey: "agyQuota"), !agyInFlight, !AgyQuotaSource.isBusy else { return }
-        agyPendingFollowUp = false
-        refreshAntigravityQuota(.now)
+        guard let pendingWhy = agyPendingFollowUpWhy,
+              defaults.bool(forKey: "agyQuota"),
+              !agyInFlight, !AgyQuotaSource.isBusy else { return }
+        agyPendingFollowUpWhy = nil
+        refreshAntigravityQuota(pendingWhy)
     }
 
-    private func applyAntigravityQuota(_ quota: [String: Any]?,
-                                       state: AgySyncState,
-                                       note: String,
-                                       preserveClaudeIfAbsent: Bool = false,
-                                       checkMidFlightSwitch: Bool = false,
-                                       startedFingerprint: PowertoolsQuotaCache.FileFingerprint? = nil,
-                                       startedHadScope: Bool = false,
-                                       startedScope: String? = nil) {
+    func applyAntigravityQuota(_ quota: [String: Any]?,
+                               state: AgySyncState,
+                               note: String,
+                               gen: UInt64? = nil,
+                               why: AgyWhy = .now,
+                               cliStartedAt: Date = Date(),
+                               checkMidFlightSwitch: Bool = false,
+                               startedIdentity: PowertoolsQuotaCache.AccountIdentity? = nil,
+                               startedHadScope: Bool = false,
+                               startedScope: String? = nil,
+                               now: Date = Date()) {
         agyInFlight = false
-        guard defaults.bool(forKey: "agyQuota") else {
-            agyPendingFollowUp = false
+        if let gen, gen != agyRequestGen {
+            if !AgyQuotaSource.isBusy { consumePendingAgyFollowUp() }
             return
         }
-        let now = Date()
+        guard defaults.bool(forKey: "agyQuota") else {
+            agyPendingFollowUpWhy = nil
+            return
+        }
+
+        // 经去抖对齐的身份：时间线瞬时读坏不会被误判为账号漂移
+        let currentIdentity = reconcileAntigravityIdentity(now: now).identity
+        let liveSnap: PowertoolsQuotaCache.Snapshot? = {
+            guard currentIdentity != .invalid,
+                  let snap = PowertoolsQuotaCache.readSnapshot(now: now) else { return nil }
+            if case .verified = currentIdentity, snap.identity == .invalid { return nil }
+            return snap
+        }()
+        let snapMatchesCurrentIdentity: Bool = {
+            guard let snap = liveSnap, snap.identity == currentIdentity else { return false }
+            if case .verified = currentIdentity { return true }
+            return !hasPowertoolsLastScope || snap.scope == powertoolsLastScope
+        }()
+
         if checkMidFlightSwitch {
-            let current = PowertoolsQuotaCache.fingerprint()
-            let cacheAvailabilityDrifted = (current == nil) != (startedFingerprint == nil)
-            let timelineDrifted = current?.timeline != startedFingerprint?.timeline
-            let scopeDrifted: Bool = {
-                guard current?.samples != startedFingerprint?.samples else { return false }
-                guard let snap = PowertoolsQuotaCache.readSnapshot(now: now) else { return startedHadScope }
-                return !startedHadScope || snap.scope != startedScope
-            }()
-            if cacheAvailabilityDrifted || timelineDrifted || scopeDrifted {
-                // CLI 执行期间缓存可用性、账号时间线或快照归属发生变化，丢弃旧返回并安排按新账号立刻重同步
-                let agyWindows: [MenuQuotaWindow] = [.geminiFiveHour, .geminiWeekly, .claudeFiveHour, .claudeWeekly]
-                agySyncState = .idle
-                lastAgyNote = ""
-                agyLastResult = ""
-                lastAgyRawQuota = nil
-                updateMenuQuotas(agyWindows.map { ($0, nil, nil, now, false) }, now: now)
-                hasPowertoolsLastScope = false
-                powertoolsLastScope = nil
-                agyPendingFollowUp = true
-                syncGeminiWebQuota(rawQuota: nil, now: now)
+            let expectedIdentity = startedIdentity ?? .missing
+            let alignedMemoryIdentity = agyVerifiedIdentity ?? .missing
+            var identityDrifted = (currentIdentity != expectedIdentity)
+                || (currentIdentity == .invalid)
+                || (alignedMemoryIdentity != currentIdentity)
+            if !identityDrifted, let snap = liveSnap, snap.identity != currentIdentity {
+                identityDrifted = true
+            }
+            if !identityDrifted, case .missing = currentIdentity {
+                // 无 timeline（legacy）模式下：若样本作用域发生跨号变化或新冒出具名账号，丢弃旧返回并重同步
+                if let snap = liveSnap {
+                    if startedHadScope ? (snap.scope != startedScope) : (snap.scope != nil) {
+                        identityDrifted = true
+                    }
+                }
+            }
+            if identityDrifted {
+                appLog("Antigravity CLI 返回因账号变化被丢弃（why=\(why.rawValue) \(expectedIdentity.anonymizedTag)->\(currentIdentity.anonymizedTag)）")
+                reconcileAntigravityIdentity(now: now)
+                if currentIdentity != .invalid {
+                    enqueueAgyFollowUp(.now)
+                }
                 if !AgyQuotaSource.isBusy {
                     consumePendingAgyFollowUp()
                 }
                 return
             }
         }
+
         agySyncState = state
         lastAgyNote = note
-        if let quota {
-            if preserveClaudeIfAbsent,
-               let oldBars = lastAgyRawQuota?["bars"] as? [[String: Any]],
-               let newBars = quota["bars"] as? [[String: Any]],
-               !newBars.contains(where: { ($0["group"] as? String) == "Claude/GPT" }) {
-                let keptOther = oldBars.filter { ($0["group"] as? String) != "Gemini" }
-                var merged = quota
-                merged["bars"] = newBars + keptOther
-                lastAgyRawQuota = merged
-            } else {
-                lastAgyRawQuota = quota
-            }
-        }
 
-        let bars = quota?["bars"] as? [[String: Any]] ?? []
         let allWindows: [(window: MenuQuotaWindow, group: String, label: String)] = [
             (.geminiFiveHour, "Gemini", "Gemini 5小时"),
             (.geminiWeekly, "Gemini", "Gemini 本周"),
             (.claudeFiveHour, "Claude/GPT", "Claude/GPT 5小时"),
             (.claudeWeekly, "Claude/GPT", "Claude/GPT 本周")
         ]
+
+        // 保守采用 CLI 发起时刻作为本次观测时间戳：既不偏晚压过在途期间写入的较新 Powertools 样本，也不伪造超前时钟
+        let cliObservedAt = min(cliStartedAt, now)
         var updates: [(window: MenuQuotaWindow, remaining: Double?, resetsAt: Date?, sampledAt: Date, stale: Bool)] = []
-        for entry in allWindows {
-            if preserveClaudeIfAbsent && entry.group == "Claude/GPT" {
-                continue
+        var newNotReported: Set<MenuQuotaWindow> = []
+        if let quota {
+            agyConsecutiveFailures = 0
+            agyLastSuccessAt = now
+            let bars = quota["bars"] as? [[String: Any]] ?? []
+            for entry in allWindows {
+                // 仅当同账号磁盘样本新鲜且观测时间不早于现有内存读数时，才具备替换资格
+                let usableDisk: MenuQuotaReading? = {
+                    guard snapMatchesCurrentIdentity,
+                          let d = liveSnap?.readings[entry.window],
+                          entry.window.isFresh(d, now: now),
+                          canReplaceExisting(entry.window, with: d.sampledAt, now: now) else { return nil }
+                    return d
+                }()
+                if let bar = bars.first(where: { $0["group"] as? String == entry.group && $0["label"] as? String == entry.label }) {
+                    let reset = (bar["reset"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) }
+                    if let reset, reset <= now {
+                        // 明确已过重置时刻：若有不早于内存的磁盘新一轮有效样本则采纳；否则额度已回满，按 100% 待确认显示（不再清空成 --）
+                        if let d = usableDisk {
+                            updates.append((entry.window, d.remaining, d.resetsAt, d.sampledAt, false))
+                        } else if canReplaceExisting(entry.window, with: cliObservedAt, now: now) {
+                            updates.append((entry.window, 1.0, nil, min(reset, now), true))
+                        }
+                    } else if let left = bar["left"] as? Double {
+                        // 磁盘与 CLI 均遵循严格时间单调：较新的同账号磁盘样本优先于较慢的 CLI，较慢的 CLI 亦不回退较新内存
+                        if let d = usableDisk, d.sampledAt > cliObservedAt {
+                            updates.append((entry.window, d.remaining, d.resetsAt, d.sampledAt, false))
+                            continue
+                        }
+                        if !canReplaceExisting(entry.window, with: cliObservedAt, now: now) {
+                            continue
+                        }
+                        updates.append((entry.window, left, reset, cliObservedAt, false))
+                    } else if let d = usableDisk {
+                        updates.append((entry.window, d.remaining, d.resetsAt, d.sampledAt, false))
+                    } else {
+                        newNotReported.insert(entry.window)
+                        updates.append((entry.window, nil, nil, now, true))
+                    }
+                } else if let d = usableDisk {
+                    // 部分 CLI 响应缺该窗口，但同账号磁盘已有不早于内存的新鲜样本 -> 直接采纳为 live，不误标缺报
+                    updates.append((entry.window, d.remaining, d.resetsAt, d.sampledAt, false))
+                } else {
+                    // 部分响应未返回该窗口：绝不硬删同账号仍在有效期内的历史值，仅标 stale 保留并记入未返回集合
+                    newNotReported.insert(entry.window)
+                    updates.append((entry.window, nil, nil, now, true))
+                }
             }
-            let bar = bars.first { $0["group"] as? String == entry.group && $0["label"] as? String == entry.label }
-            let reset = (bar?["reset"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) }
-            let validBar = reset.map { $0 > now } ?? true
-            let left = validBar ? (bar?["left"] as? Double) : nil
-            updates.append((entry.window, left, validBar ? reset : nil, now, quota == nil))
+            agyNotReportedWindows = newNotReported
+
+            // 合并 rawQuota 的 bars，保留部分响应中未覆盖的已有未过期条
+            if let oldBars = lastAgyRawQuota?["bars"] as? [[String: Any]], !bars.isEmpty {
+                let updatedLabels = Set(bars.compactMap { $0["label"] as? String })
+                let kept = oldBars.filter { b in
+                    guard let label = b["label"] as? String else { return false }
+                    return !updatedLabels.contains(label)
+                }
+                var merged = quota
+                merged["bars"] = bars + kept
+                lastAgyRawQuota = merged
+            } else if !bars.isEmpty || lastAgyRawQuota == nil {
+                lastAgyRawQuota = quota
+            }
+        } else {
+            agyConsecutiveFailures += 1
+            let backoff: TimeInterval = (state == .binaryMissing) ? 60 : Self.agyRetryBackoff(failures: agyConsecutiveFailures)
+            agyNextRetryAt = now.addingTimeInterval(backoff)
+            // 失败/超时时：仅当同账号磁盘样本不早于内存现有读数时才保持 live；否则保留现有较新读数并标 stale
+            for entry in allWindows {
+                if snapMatchesCurrentIdentity,
+                   let fresh = liveSnap?.readings[entry.window],
+                   entry.window.isFresh(fresh, now: now),
+                   canReplaceExisting(entry.window, with: fresh.sampledAt, now: now) {
+                    updates.append((entry.window, fresh.remaining, fresh.resetsAt, fresh.sampledAt, false))
+                } else {
+                    updates.append((entry.window, nil, nil, now, true))
+                }
+            }
         }
+
         updateMenuQuotas(updates, now: now)
 
-        let logWindows: [MenuQuotaWindow] = [.geminiFiveHour, .geminiWeekly, .claudeWeekly]
-        let result = quota == nil ? note : logWindows.map { $0.title(for: menuQuotaReadings[$0], now: now) }.joined(separator: "，")
+        if quota != nil {
+            // 按提交后的实际可用窗口决定下次重试时间：缺报按 5 分钟冷却，其他已过期清除/缺窗按 2 分钟冷却，避免每 30 秒 tick 连续冷启动
+            if !newNotReported.isEmpty {
+                agyNextRetryAt = now.addingTimeInterval(300)
+            } else if antigravityNeedsRecovery(now: now) {
+                agyNextRetryAt = now.addingTimeInterval(120)
+            } else {
+                agyNextRetryAt = .distantPast
+            }
+            if case .verified = currentIdentity {
+                persistAgyVerifiedCache(identity: currentIdentity, now: now)
+            }
+        }
+
+        let logWindows: [MenuQuotaWindow] = [.geminiFiveHour, .geminiWeekly, .claudeFiveHour, .claudeWeekly]
+        let result: String
+        if quota == nil {
+            let nextSec = max(0, Int(agyNextRetryAt.timeIntervalSince(now).rounded()))
+            result = "\(note)（why=\(why.rawValue) \(currentIdentity.anonymizedTag) 第 \(agyConsecutiveFailures) 次失败，\(nextSec)s 后重试）"
+        } else {
+            result = "（why=\(why.rawValue) \(currentIdentity.anonymizedTag)）" + logWindows.map { $0.title(for: menuQuotaReadings[$0], now: now) }.joined(separator: "，")
+        }
         if result != agyLastResult {
             agyLastResult = result
             appLog("Antigravity 额度：\(result)")
@@ -459,10 +934,16 @@ extension App {
         var freshBars: [[String: Any]] = []
         var anyStale = false
         var minLeft = 1.0
+        let maxValidEpochSec = PowertoolsQuotaCache.maxValidEpochMs / 1000.0
         for (window, group, label) in pairs {
             guard let reading = menuQuotaReadings[window], window.isFresh(reading, now: now) else { continue }
             var bar: [String: Any] = ["label": label, "group": group, "left": reading.remaining]
-            if let reset = reading.resetsAt { bar["reset"] = Int(reset.timeIntervalSince1970) }
+            if let reset = reading.resetsAt {
+                let sec = reset.timeIntervalSince1970
+                if sec.isFinite && sec >= 0 && sec <= maxValidEpochSec {
+                    bar["reset"] = Int(sec)
+                }
+            }
             freshBars.append(bar)
             if reading.stale { anyStale = true }
             minLeft = min(minLeft, reading.remaining)
@@ -503,14 +984,14 @@ extension App {
         }
     }
 
-    /// 定时清理已过重置时间的窗口读数：只要有任一 Antigravity 或 GPT 窗口过期，立即同步更新菜单栏、已打开弹层与桌宠网页。
+    /// 定时把已过重置时间的窗口转成「满额 100%、待确认」（额度到点就回满了），同步更新菜单栏、已打开弹层与桌宠网页，并触发后台补查。
     func purgeExpiredQuotaDisplay(now: Date = Date()) {
         var popoverNeedsRefresh = false
         if defaults.bool(forKey: "agyQuota") {
             var changed = false
             for window in [MenuQuotaWindow.geminiFiveHour, .geminiWeekly, .claudeFiveHour, .claudeWeekly] {
                 if let r = menuQuotaReadings[window], !window.isFresh(r, now: now) {
-                    menuQuotaReadings[window] = nil
+                    menuQuotaReadings[window] = r.rolledOver(now: now)
                     updateOpenQuotaRow(window, now: now)
                     changed = true
                 }
@@ -521,14 +1002,19 @@ extension App {
                 popoverNeedsRefresh = true
             }
         }
-        if defaults.bool(forKey: "gptQuota"),
-           let codex = menuQuotaReadings[.codexWeekly],
-           !MenuQuotaWindow.codexWeekly.isFresh(codex, now: now) {
-            menuQuotaReadings[.codexWeekly] = nil
-            updateOpenQuotaRow(.codexWeekly, now: now)
-            updateStatusBarButton(now: now)
-            quotaJS("gpt", defaults.string(forKey: "sub2QuotaHost") != nil ? "setQuota('gpt', null)" : "setCodexQuota(null)")
-            popoverNeedsRefresh = true
+        if defaults.bool(forKey: "gptQuota") {
+            var gptChanged = false
+            for window in [MenuQuotaWindow.codexFiveHour, .codexWeekly] {
+                if let r = menuQuotaReadings[window], !window.isFresh(r, now: now) {
+                    menuQuotaReadings[window] = r.rolledOver(now: now)
+                    updateOpenQuotaRow(window, now: now)
+                    gptChanged = true
+                }
+            }
+            if gptChanged {
+                updateStatusBarButton(now: now)
+                popoverNeedsRefresh = true
+            }
         }
         if popoverNeedsRefresh && quotaPopover?.isShown == true {
             refreshQuotaPopover(now: now)
@@ -647,7 +1133,12 @@ extension App {
             let order = ["5h": 0, "daily": 1, "weekly": 2]
             for c in cands.sorted(by: { (order[$0.win] ?? 3) < (order[$1.win] ?? 3) }) {
                 var bar: [String: Any] = ["label": "\(pool) \(c.window)", "left": c.left, "group": pool]
-                if let d = c.reset { bar["reset"] = Int(d.timeIntervalSince1970) }
+                if let d = c.reset {
+                    let sec = d.timeIntervalSince1970
+                    if sec.isFinite && sec >= 0 && sec <= PowertoolsQuotaCache.maxValidEpochMs / 1000.0 {
+                        bar["reset"] = Int(sec)
+                    }
+                }
                 bars.append(bar)
             }
         }

@@ -77,6 +77,30 @@ if let i = CommandLine.arguments.firstIndex(of: "--companion-seq-probe") {
     exit(0)
 }
 
+switch SingleInstanceLock.acquire() {
+case .acquired:
+    break
+case .alreadyRunning:
+    // 通知正在运行的那只弹出额度面板，避免双击 App 后「没反应」
+    DistributedNotificationCenter.default().postNotificationName(
+        App.reopenNotification, object: nil, userInfo: nil, deliverImmediately: true)
+    exit(0)
+case .failed(let code):
+    let msg = "CrossPet single-instance lock failed (errno=\(code))\n"
+    fputs(msg, stderr)
+    let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+    let line = "\(f.string(from: Date())) [\(ProcessInfo.processInfo.processIdentifier)] 单实例锁打开失败（errno=\(code)），中止启动\n"
+    let url = App.logURL
+    if let h = try? FileHandle(forWritingTo: url) {
+        _ = try? h.seekToEnd()
+        try? h.write(contentsOf: Data(line.utf8))
+        try? h.close()
+    } else {
+        try? Data(line.utf8).write(to: url)
+    }
+    exit(1)
+}
+
 let app = NSApplication.shared
 let delegate = App()
 app.delegate = delegate

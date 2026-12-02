@@ -6,6 +6,11 @@ struct StatusMenuTest {
     @MainActor
     static func main() {
         _ = NSApplication.shared
+        // 隔离单元测试日志，避免污染宿主机真实的 ~/Library/Logs/CrossPet.log
+        let testLogFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("crosspet-test-\(UUID().uuidString).log")
+        setenv("CROSSPET_LOG_FILE", testLogFile.path, 1)
+        defer { try? FileManager.default.removeItem(at: testLogFile) }
         func preferences(gemini: Bool, codex: Bool, hidden: Bool) {
             defaults.setVolatileDomain(["agyQuota": gemini, "gptQuota": codex, "userHidden": hidden],
                                        forName: UserDefaults.argumentDomain)
@@ -16,12 +21,13 @@ struct StatusMenuTest {
             app.buildStatusMenu(full: full).items.map(\.title)
         }
         let initial = titles()
-        precondition(initial.prefix(6) == [
+        precondition(initial.prefix(7) == [
             "剩余额度",
             "Gemini 5 小时　待同步",
             "Gemini 本周　待同步",
             "Claude 5 小时　待同步",
             "Claude 本周　待同步",
+            "GPT 5 小时　待同步",
             "GPT 本周　待同步"
         ])
         precondition(initial.contains("显示桌宠") && !initial.contains("隐藏桌宠"))
@@ -32,12 +38,14 @@ struct StatusMenuTest {
         app.updateMenuQuota(.geminiFiveHour, remaining: 1)
         app.updateMenuQuota(.claudeWeekly, remaining: 1)
         app.updateMenuQuota(.claudeFiveHour, remaining: 1)
+        app.updateMenuQuota(.codexFiveHour, remaining: 0.25)
         app.updateMenuQuota(.codexWeekly, remaining: 0.43)
         app.updateMenuQuota(.codexWeekly, remaining: nil, stale: true)
         let sampled = titles()
         precondition(sampled.contains("Gemini 本周　0%"))
         precondition(sampled.contains("Gemini 5 小时　100%"))
         precondition(sampled.contains("Claude 本周　100%"))
+        precondition(sampled.contains("GPT 5 小时　25%"))
         precondition(sampled.contains("GPT 本周　上次 43%"))
 
         // S2: statusBarItems / statusBarSummary 仅展示三家周额度，等距平铺无竖线，并渲染品牌图标图
@@ -56,24 +64,84 @@ struct StatusMenuTest {
         precondition(QuotaBrandIcons.iconImage(for: .claude, size: 0).size.width == 13)
         precondition(QuotaBrandIcons.iconImage(for: .gemini, size: -5).size.width == 13)
         precondition(QuotaBrandIcons.iconImage(for: .gpt, size: .nan).size.width == 13)
+        // 官方彩色矢量图标像素级渲染校验（深/浅色均非空、色彩通道与官方色相吻合、且均为非模板彩色图）
+        func renderBitmap(_ image: NSImage, appearance: NSAppearance.Name) -> NSBitmapImageRep {
+            let pxW = max(1, Int((image.size.width * 2).rounded()))
+            let pxH = max(1, Int((image.size.height * 2).rounded()))
+            let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: pxW,
+                pixelsHigh: pxH,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .calibratedRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+            )!
+            rep.size = image.size
+            NSAppearance(named: appearance)?.performAsCurrentDrawingAppearance {
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+                image.draw(in: NSRect(origin: .zero, size: image.size))
+                NSGraphicsContext.restoreGraphicsState()
+            }
+            return rep
+        }
+        func opaquePixels(_ rep: NSBitmapImageRep) -> [(r: CGFloat, g: CGFloat, b: CGFloat)] {
+            var list: [(CGFloat, CGFloat, CGFloat)] = []
+            for y in 0..<rep.pixelsHigh {
+                for x in 0..<rep.pixelsWide {
+                    guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), c.alphaComponent > 0.6 else { continue }
+                    list.append((c.redComponent, c.greenComponent, c.blueComponent))
+                }
+            }
+            return list
+        }
+        for appearance in [NSAppearance.Name.darkAqua, NSAppearance.Name.aqua] {
+            let gemImg = QuotaBrandIcons.iconImage(for: .gemini, size: 16)
+            precondition(!gemImg.isTemplate)
+            let gemPx = opaquePixels(renderBitmap(gemImg, appearance: appearance))
+            precondition(gemPx.count > 120)
+            // Google Gemini 官方四色：必须同时包含蓝主导像素与红/黄/绿主导像素（非单色）
+            precondition(gemPx.contains { $0.b > $0.r + 0.2 })
+            precondition(gemPx.contains { $0.r > $0.b + 0.2 })
+            precondition(gemPx.contains { $0.g > $0.b + 0.15 })
+
+            let claudeImg = QuotaBrandIcons.iconImage(for: .claude, size: 16)
+            precondition(!claudeImg.isTemplate)
+            let claudePx = opaquePixels(renderBitmap(claudeImg, appearance: appearance))
+            precondition(claudePx.count > 120)
+            precondition(claudePx.allSatisfy { $0.r > $0.g && $0.g > $0.b })
+
+            let gptImg = QuotaBrandIcons.iconImage(for: .gpt, size: 16)
+            precondition(!gptImg.isTemplate)
+            let gptPx = opaquePixels(renderBitmap(gptImg, appearance: appearance))
+            precondition(gptPx.count > 120)
+            precondition(gptPx.allSatisfy { $0.g > $0.r && $0.g > $0.b })
+
+            precondition(opaquePixels(renderBitmap(barImg!, appearance: appearance)).count > 300)
+        }
 
         let agyOnly = MenuQuotaWindow.statusBarSummary(readings: app.menuQuotaReadings, enabled: [.geminiWeekly, .claudeWeekly])
         precondition(agyOnly == "Gemini 0%  Claude 100%")
         let weekOnly = MenuQuotaWindow.statusBarSummary(readings: app.menuQuotaReadings, enabled: [.geminiWeekly])
         precondition(weekOnly == "Gemini 0%")
-        let fiveOnly = MenuQuotaWindow.statusBarSummary(readings: app.menuQuotaReadings, enabled: [.geminiFiveHour, .claudeFiveHour])
+        let fiveOnly = MenuQuotaWindow.statusBarSummary(readings: app.menuQuotaReadings, enabled: [.geminiFiveHour, .claudeFiveHour, .codexFiveHour])
         precondition(fiveOnly.isEmpty)
-        let codexOnly = MenuQuotaWindow.statusBarSummary(readings: app.menuQuotaReadings, enabled: [.codexWeekly])
+        let codexOnly = MenuQuotaWindow.statusBarSummary(readings: app.menuQuotaReadings, enabled: [.codexFiveHour, .codexWeekly])
         precondition(codexOnly == "GPT 43%")
 
-        // R1: 无 reset 的缓存受 noResetLifetime 约束，不会永不过期
+        // R1: 无 reset 的读数（满额未开始计时）不随时间失效，菜单栏一直显示，直到新读数覆盖或账号切换
         let t0 = Date(timeIntervalSince1970: 1_800_000_000)
         let noResetReading = MenuQuotaReading(remaining: 0.6, resetsAt: nil, sampledAt: t0, stale: false)
         precondition(MenuQuotaWindow.geminiFiveHour.isFresh(noResetReading, now: t0.addingTimeInterval(600)))
-        precondition(!MenuQuotaWindow.geminiFiveHour.isFresh(noResetReading, now: t0.addingTimeInterval(MenuQuotaReading.noResetLifetime)))
+        precondition(MenuQuotaWindow.geminiFiveHour.isFresh(noResetReading, now: t0.addingTimeInterval(86400 * 3)))
 
+        // 已过重置时刻的样本：额度已回满，按「上次 100%」继续显示，不掉回待同步
         app.updateMenuQuota(.codexWeekly, remaining: 0.43, resetsAt: .distantPast)
-        precondition(titles().contains("GPT 本周　待同步"))
+        precondition(titles().contains("GPT 本周　上次 100%"))
 
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .autoupdatingCurrent
@@ -90,8 +158,14 @@ struct StatusMenuTest {
             app.updateMenuQuota(window, remaining: 0.43, resetsAt: reset, sampledAt: now, stale: false, now: now)
             let retained = app.menuQuotaReadings[window]
             precondition(window.title(for: retained, now: now) == "\(window.rawValue)　43% · \(relative) 重置")
-            precondition(window.title(for: retained, now: reset) == "\(window.rawValue)　待同步")
-            precondition(MenuQuotaWindow.statusBarSummary(readings: [window: retained!], enabled: [window], now: reset).isEmpty)
+            precondition(window.title(for: retained, now: reset) == "\(window.rawValue)　上次 100%")
+            let expiredBar = MenuQuotaWindow.statusBarSummary(readings: [window: retained!], enabled: [window], now: reset)
+            if window == .geminiFiveHour {
+                precondition(expiredBar.isEmpty)
+            } else {
+                let expectedBrand = window == .codexWeekly ? "GPT 100%" : "Gemini 100%"
+                precondition(expiredBar == expectedBrand)
+            }
             precondition(titles().contains("\(window.rawValue)　43% · \(absolute) 重置"))
         }
         checkOpenMenuUpdates(app, reset: localDate(day: 26, hour: 0, minute: 5))
@@ -102,6 +176,7 @@ struct StatusMenuTest {
         checkAppTurnEndFollowUpAfterTimeout()
         checkHiddenLightweightLifecycle()
         checkPowertoolsCacheAndAgyTickThrottle()
+        checkPersistenceRetryIdentityAndLockScenarios()
 
         preferences(gemini: false, codex: true, hidden: false)
         app.updateMenuQuota(.geminiWeekly, remaining: 0.85)
@@ -221,13 +296,13 @@ struct StatusMenuTest {
         precondition(MenuQuotaWindow.statusBarSummary(readings: partialReadings,
                                                       enabled: [.geminiFiveHour, .geminiWeekly],
                                                       now: afterFiveExpired) == "Gemini 20%")
-        // 弹层不可再亮绿点「刚刚更新」，必须诚实标示「部分窗口待同步」
+        // 弹层不可再亮绿点「刚刚更新」：5 小时已过重置时刻，按满额待确认显示 -> 「部分沿用上次」
         view.update(windows: [.geminiFiveHour, .geminiWeekly],
                     readings: partialReadings,
                     petHidden: true,
                     agySyncState: .ok,
                     now: afterFiveExpired)
-        precondition(view.freshnessLabel.stringValue == "部分窗口待同步")
+        precondition(view.freshnessLabel.stringValue == "部分沿用上次")
         precondition(view.togglePetButton.title == "显示桌宠")
         view.togglePetButton.performClick(nil)
         precondition(toggled == 1)
@@ -266,11 +341,14 @@ struct StatusMenuTest {
         ]
         app.menuQuotaReadings = partialReadings
         app.purgeExpiredQuotaDisplay(now: afterFiveExpired)
-        precondition(app.menuQuotaReadings[.geminiFiveHour] == nil && app.menuQuotaReadings[.geminiWeekly] != nil)
+        // 过了重置时刻的 5 小时窗口回满为 100%（待确认），周额度与 Argon 池保持
+        let rolledFive = app.menuQuotaReadings[.geminiFiveHour]
+        precondition(rolledFive?.remaining == 1.0 && rolledFive?.stale == true && rolledFive?.resetsAt == nil)
+        precondition(app.menuQuotaReadings[.geminiWeekly]?.remaining == 0.20)
         let sent = app.quotaCode["gemini|setQuota"]?.code ?? ""
-        precondition(sent.contains("Gemini 本周") && sent.contains("Argon 本周") && !sent.contains("Gemini 5小时"))
+        precondition(sent.contains("Gemini 本周") && sent.contains("Argon 本周") && sent.contains("Gemini 5小时"))
 
-        // 当全部 Gemini 窗口都过期、仅剩 Argon 池时，text 与 bars 均不能残留过期 Gemini 文本
+        // 全部 Gemini 窗口都过了重置时刻：两者都按满额显示，Argon 池保留
         let afterWeekExpired = later.addingTimeInterval(1)
         app.lastAgyRawQuota = [
             "text": "Gemini 5小时 剩余 12% ｜ Argon 本周 剩余 46%",
@@ -282,7 +360,8 @@ struct StatusMenuTest {
         ]
         app.purgeExpiredQuotaDisplay(now: afterWeekExpired)
         let sentArgonOnly = app.quotaCode["gemini|setQuota"]?.code ?? ""
-        precondition(sentArgonOnly.contains("Argon 本周") && !sentArgonOnly.contains("Gemini"))
+        precondition(sentArgonOnly.contains("Argon 本周") && sentArgonOnly.contains("Gemini 本周"))
+        precondition(app.menuQuotaReadings[.geminiWeekly]?.remaining == 1.0)
         defaults.setVolatileDomain(["agyQuota": true, "gptQuota": true, "userHidden": true],
                                    forName: UserDefaults.argumentDomain)
     }
@@ -466,21 +545,35 @@ struct StatusMenuTest {
         precondition(!app.agyInFlight)
         precondition(AgyQuotaSource.isBusy)
 
-        // 宽限期内触发 .turnEnd：必须仅置 agyPendingFollowUp 而不叠加启动进程
+        // 宽限期内触发 .turnEnd：必须保留 .turnEnd 原因且在 onIdle 后仍受 30s 重试退避保护，绝不绕过预算立刻二次冷启动
         app.refreshAntigravityQuota(.turnEnd)
-        precondition(app.agyPendingFollowUp)
+        precondition(app.agyPendingFollowUpWhy == .turnEnd)
+        waitUntilIdle()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+        let callsAfterTurnEnd = Int((try? String(contentsOfFile: countFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)) ?? "0") ?? 0
+        precondition(callsAfterTurnEnd == 1, "passive .turnEnd after timeout must obey retry backoff, got \(callsAfterTurnEnd)")
+        precondition(!app.agyPendingFollowUp)
 
-        // 泵主线程直到 SIGKILL 完成退出 -> onIdle 触发补查 -> 第二次请求成功写入 82% / 44%
+        // 再模拟一次超时宽限期内收到显式 .now（例如切号/手动唤醒）：SIGKILL 回收后由 onIdle 恰好补查一次并落盘 82% / 44%
+        try! "0\n".write(toFile: countFile, atomically: true, encoding: .utf8)
+        app.refreshAntigravityQuota(.now, timeout: 1.2)
+        let timeoutDeadline2 = Date().addingTimeInterval(3.5)
+        while app.agyInFlight && Date() < timeoutDeadline2 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        }
+        precondition(!app.agyInFlight && AgyQuotaSource.isBusy)
+        app.refreshAntigravityQuota(.now)
+        precondition(app.agyPendingFollowUpWhy == .now)
+
         let followDeadline = Date().addingTimeInterval(6.0)
         while app.menuQuotaReadings[.geminiFiveHour] == nil && Date() < followDeadline {
             RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         }
         waitUntilIdle()
-        // 再短暂泵一下主队列确认没有多余的第三次调用
         RunLoop.main.run(until: Date().addingTimeInterval(0.2))
 
         let calls = Int((try? String(contentsOfFile: countFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)) ?? "0") ?? 0
-        precondition(calls == 2, "expected exactly 2 CLI calls (1 timeout + 1 follow-up), got \(calls)")
+        precondition(calls == 2, "expected exactly 2 CLI calls (1 timeout + 1 explicit .now follow-up), got \(calls)")
         precondition(!app.agyPendingFollowUp)
         precondition(MenuQuotaWindow.geminiFiveHour.percent(for: app.menuQuotaReadings[.geminiFiveHour]) == 82)
         precondition(MenuQuotaWindow.geminiWeekly.percent(for: app.menuQuotaReadings[.geminiWeekly]) == 44)
@@ -741,6 +834,582 @@ struct StatusMenuTest {
         precondition(PowertoolsQuotaCache.read(now: now, source: .disabled) == nil)
         precondition(PowertoolsQuotaCache.resolveSource(env: ["CROSSPET_POWERTOOLS_QUOTA_DIR": ""]) == .disabled)
 
+        defaults.setVolatileDomain(["agyQuota": true, "gptQuota": true, "userHidden": true],
+                                   forName: UserDefaults.argumentDomain)
+    }
+
+    /// 6 大线上回归验收场景（对照 6.2a 审查清单）：
+    /// 1. 同账号确认满额后 15s 重启且首次 CLI 超时：立即恢复「上次确认 100%」，超时不清零，30s 后退避自动补齐
+    /// 2. 从未确认 Claude 仅收到 Gemini：顶部固定保留 `Claude --` 绝不消失，GPT stale 不掩盖缺数
+    /// 3. 同账号 timeline 原子重写不清数、samples 半写不清数、真实切号 A->B（含在途）与 A->B->A 严格隔离
+    /// 4. 部分/空 bars CLI 响应不删旧 Claude、慢 CLI 不回退较新 Powertools、新消耗 3p 立即取代旧满额 100%
+    /// 5. 第 24 分钟真实调度器触发续查（绕过 295/895s 节流）、第 30 分钟到期后顶部固定显示 `Claude --`
+    /// 6. 开关快速关开拒绝旧代次回调 + `SingleInstanceLock` 阻塞双实例启动
+    @MainActor
+    static func checkPersistenceRetryIdentityAndLockScenarios() {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("crosspet-recovery-\(UUID().uuidString)", isDirectory: true)
+        try! FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        setenv("CROSSPET_POWERTOOLS_QUOTA_DIR", tmp.path, 1)
+        defer { unsetenv("CROSSPET_POWERTOOLS_QUOTA_DIR") }
+
+        let fakeBin = tmp.appendingPathComponent("fake-agy.sh")
+        let fakeCount = tmp.appendingPathComponent("fake-agy.count")
+        let script = """
+        #!/bin/sh
+        echo hit >> "\(fakeCount.path)"
+        echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":0.9,"reset_time":"2099-12-08T06:00:21Z"},{"window":"weekly","remaining_fraction":0.94,"reset_time":"2099-12-08T06:00:21Z"}]},{"name":"Claude and GPT models","buckets":[{"window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"},{"window":"weekly","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}'
+        """
+        try! script.write(to: fakeBin, atomically: true, encoding: .utf8)
+        try! FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeBin.path)
+        setenv("CROSSPET_AGY_BIN", fakeBin.path, 1)
+        defer { unsetenv("CROSSPET_AGY_BIN") }
+
+        let now = Date()
+        let nowMs = now.timeIntervalSince1970 * 1000.0
+        let accountA = "alpha@example.com"
+        let accountB = "beta@example.com"
+
+        func writeTimeline(_ entries: [[String: Any]]) {
+            let url = tmp.appendingPathComponent("account-timeline.json")
+            let data = try! JSONSerialization.data(withJSONObject: entries)
+            try! data.write(to: url, options: .atomic)
+        }
+
+        func writeSamples(_ entries: [[String: Any]]) {
+            let url = tmp.appendingPathComponent("quota-samples.json")
+            let data = try! JSONSerialization.data(withJSONObject: entries)
+            try! data.write(to: url, options: .atomic)
+        }
+
+        func geminiOnlySamples(email: String, fiveLeft: Double, weekLeft: Double, ageSec: Double = 10) -> [[String: Any]] {
+            let t = nowMs - ageSec * 1000.0
+            return [
+                ["id": "\(email)::gemini-5h", "active": true, "resetTimeMs": nowMs + 7200_000, "lastAt": t,
+                 "checkpoints": [["atMs": t, "fraction": fiveLeft]]],
+                ["id": "\(email)::gemini-weekly", "active": true, "resetTimeMs": nowMs + 172800_000, "lastAt": t,
+                 "checkpoints": [["atMs": t, "fraction": weekLeft]]]
+            ]
+        }
+
+        func fullCliSummary(g5: Double, gw: Double, c5: Double?, cw: Double?, nowRef: Date) -> [String: Any] {
+            let iso = ISO8601DateFormatter()
+            iso.formatOptions = [.withInternetDateTime]
+            var groups: [[String: Any]] = [
+                ["name": "Gemini Models", "buckets": [
+                    ["window": "5h", "remaining_fraction": g5, "reset_time": iso.string(from: nowRef.addingTimeInterval(7200))],
+                    ["window": "weekly", "remaining_fraction": gw, "reset_time": iso.string(from: nowRef.addingTimeInterval(172800))]
+                ]]
+            ]
+            var claudeBuckets: [[String: Any]] = []
+            if let c5 { claudeBuckets.append(["window": "5h", "remaining_fraction": c5, "reset_time": "1970-01-01T00:00:00Z"]) }
+            if let cw { claudeBuckets.append(["window": "weekly", "remaining_fraction": cw, "reset_time": "1970-01-01T00:00:00Z"]) }
+            if !claudeBuckets.isEmpty {
+                groups.append(["name": "Claude and GPT models", "buckets": claudeBuckets])
+            }
+            return App.antigravityParse(["status": "SUCCESS", "command": ["name": "usage", "data": ["groups": groups]]])!
+        }
+
+        defaults.setVolatileDomain(["agyQuota": true, "gptQuota": true, "userHidden": true],
+                                   forName: UserDefaults.argumentDomain)
+
+        // --- 场景 2：从未确认过 Claude，仅收到 Gemini -> 顶部固定保留 Claude --，不猜 100%，GPT stale 不掩盖缺数 ---
+        writeTimeline([["email": accountA, "sinceMs": 10_000]])
+        writeSamples(geminiOnlySamples(email: accountA, fiveLeft: 0.89, weekLeft: 0.94))
+        let freshApp = App()
+        let covered0 = freshApp.syncAntigravityFromPowertoolsCache(now: now)
+        precondition(!covered0)
+        precondition(freshApp.menuQuotaReadings[.claudeWeekly] == nil, "never infer Claude 100% when never confirmed")
+        let barWithMissingClaude = MenuQuotaWindow.statusBarSummary(
+            readings: freshApp.menuQuotaReadings,
+            enabled: [.geminiWeekly, .claudeWeekly, .codexWeekly],
+            now: now
+        )
+        precondition(barWithMissingClaude == "Gemini 94%  Claude --  GPT --", "brand icons must stay pinned as --")
+        let barImgMissing = QuotaBrandIcons.statusBarImage(
+            items: MenuQuotaWindow.statusBarItems(readings: freshApp.menuQuotaReadings, enabled: [.geminiWeekly, .claudeWeekly], now: now)
+        )
+        precondition(barImgMissing != nil && barImgMissing!.size.width > 50)
+
+        // B2 回归：agy-powertools 非原子写入时读到空/半截时间线，10 秒内不得清空显示或判为切号
+        let timelineURL = tmp.appendingPathComponent("account-timeline.json")
+        try! Data().write(to: timelineURL)
+        let (blipIdentity, blipSwitched) = freshApp.reconcileAntigravityIdentity(now: now.addingTimeInterval(1))
+        precondition(!blipSwitched && blipIdentity.verifiedEmail == accountA, "transient empty timeline must keep identity")
+        precondition(MenuQuotaWindow.geminiWeekly.percent(for: freshApp.menuQuotaReadings[.geminiWeekly], now: now) == 94,
+                     "transient empty timeline must not blank readings")
+        try! "[{\"email\":\"alpha@exa".write(to: timelineURL, atomically: false, encoding: .utf8)
+        _ = freshApp.syncAntigravityFromPowertoolsCache(now: now.addingTimeInterval(2))
+        precondition(freshApp.menuQuotaReadings[.geminiWeekly] != nil, "half-written timeline must not blank readings")
+        writeTimeline([["email": accountA, "sinceMs": 10_000]])
+        let (healed, healedSwitched) = freshApp.reconcileAntigravityIdentity(now: now.addingTimeInterval(3))
+        precondition(!healedSwitched && healed.verifiedEmail == accountA && freshApp.agyIdentityBadSince == nil)
+        // 单条坏条目被跳过，不整份判废
+        writeTimeline([["email": accountA, "sinceMs": 10_000], ["email": 42, "sinceMs": "bad"]])
+        precondition(PowertoolsQuotaCache.currentIdentity().verifiedEmail == accountA)
+        writeTimeline([["email": accountA, "sinceMs": 10_000]])
+
+        // GPT stale 与 Gemini fresh 同时存在但 Claude 缺数 -> 顶栏状态绝不能被「部分沿用上次」掩盖
+        let popView = QuotaPopoverView(onTogglePet: {}, onOpenSettings: {})
+        popView.update(
+            windows: [.geminiFiveHour, .geminiWeekly, .claudeFiveHour, .claudeWeekly, .codexWeekly],
+            readings: [
+                .geminiFiveHour: MenuQuotaReading(remaining: 0.89, resetsAt: now.addingTimeInterval(7200), sampledAt: now, stale: false),
+                .geminiWeekly: MenuQuotaReading(remaining: 0.94, resetsAt: now.addingTimeInterval(172800), sampledAt: now, stale: false),
+                .codexWeekly: MenuQuotaReading(remaining: 1.0, resetsAt: now.addingTimeInterval(172800), sampledAt: now.addingTimeInterval(-300), stale: true)
+            ],
+            petHidden: true,
+            agySyncState: .failed("同步超时"),
+            now: now
+        )
+        precondition(popView.freshnessLabel.stringValue == "部分同步超时，稍后重试")
+
+        // --- 场景 1：同账号确认满额后 15s 重启 + 首次 CLI 超时 + 30s 自动退避恢复 ---
+        let idA1 = PowertoolsQuotaCache.AccountIdentity.verified(email: accountA, sinceMs: 10_000)
+        let cliStartedA1 = now.addingTimeInterval(-6)
+        let cliFull = fullCliSummary(g5: 0.89, gw: 0.94, c5: 1.0, cw: 1.0, nowRef: now)
+        freshApp.applyAntigravityQuota(cliFull, state: .ok, note: "", gen: freshApp.agyRequestGen,
+                                       why: .now, cliStartedAt: cliStartedA1,
+                                       checkMidFlightSwitch: true, startedIdentity: idA1,
+                                       startedHadScope: true, startedScope: accountA, now: now)
+        precondition(MenuQuotaWindow.claudeWeekly.percent(for: freshApp.menuQuotaReadings[.claudeWeekly], now: now) == 100)
+        precondition(freshApp.menuQuotaReadings[.claudeWeekly]?.stale == false)
+
+        // 15 秒后新实例重启（Antigravity 运行中刷新了最新的 Gemini 磁盘样本，但仍无 Claude 样本）：
+        // 立即可见 Claude 100%（标 stale 且保留原保守观测时刻 cliStartedA1，不伪造新时间戳），Gemini 为实时 live
+        let tRestart = now.addingTimeInterval(15)
+        let tRestartMs = tRestart.timeIntervalSince1970 * 1000.0
+        writeSamples([
+            ["id": "\(accountA)::gemini-5h", "active": true, "resetTimeMs": tRestartMs + 7200_000, "lastAt": tRestartMs - 2_000,
+             "checkpoints": [["atMs": tRestartMs - 2_000, "fraction": 0.89]]],
+            ["id": "\(accountA)::gemini-weekly", "active": true, "resetTimeMs": tRestartMs + 172800_000, "lastAt": tRestartMs - 2_000,
+             "checkpoints": [["atMs": tRestartMs - 2_000, "fraction": 0.94]]]
+        ])
+        let restartedApp = App()
+        let restartCovered = restartedApp.syncAntigravityFromPowertoolsCache(now: tRestart)
+        precondition(!restartCovered, "restored stale Claude must still trigger verification CLI")
+        precondition(MenuQuotaWindow.claudeWeekly.percent(for: restartedApp.menuQuotaReadings[.claudeWeekly], now: tRestart) == 100)
+        precondition(restartedApp.menuQuotaReadings[.claudeWeekly]?.stale == true)
+        precondition(abs((restartedApp.menuQuotaReadings[.claudeWeekly]?.sampledAt.timeIntervalSince(cliStartedA1) ?? 999)) < 1.0)
+
+        // 模拟重启后首次 CLI 超时（25s 后）：Claude 100% 不被清空，Gemini 仍保鲜，并设 30s 退避
+        let tTimeout = tRestart.addingTimeInterval(25)
+        restartedApp.agyLiveAt = tRestart
+        restartedApp.applyAntigravityQuota(nil, state: .failed("同步超时"), note: "同步超时",
+                                           gen: restartedApp.agyRequestGen, why: .now,
+                                           cliStartedAt: tRestart, checkMidFlightSwitch: true,
+                                           startedIdentity: idA1, startedHadScope: true, startedScope: accountA, now: tTimeout)
+        precondition(MenuQuotaWindow.claudeWeekly.percent(for: restartedApp.menuQuotaReadings[.claudeWeekly], now: tTimeout) == 100,
+                     "single CLI timeout must never wipe restored Claude 100%")
+        precondition(restartedApp.menuQuotaReadings[.geminiWeekly]?.stale == false,
+                     "Gemini backed by fresh powertools cache stays live on CLI timeout")
+        precondition(restartedApp.agyConsecutiveFailures == 1)
+        precondition(abs(restartedApp.agyNextRetryAt.timeIntervalSince(tTimeout) - 30) < 0.5)
+        precondition(App.agyRetryBackoff(failures: 1) == 30)
+        precondition(App.agyRetryBackoff(failures: 2) == 120)
+        precondition(App.agyRetryBackoff(failures: 3) == 300)
+        precondition(App.agyRetryBackoff(failures: 5) == 900)
+
+        // --- 场景 3：同账号 timeline 原子重写、samples 半写、真实切号 A->B（含在途）、以及 A->B->A ---
+        // 3a: 同账号原子重写 timeline（mtime/inode 改变但 email+sinceMs 相同）-> 绝不误清 Claude
+        restartedApp.applyAntigravityQuota(cliFull, state: .ok, note: "", gen: restartedApp.agyRequestGen,
+                                           why: .tick, cliStartedAt: tTimeout.addingTimeInterval(30),
+                                           checkMidFlightSwitch: true, startedIdentity: idA1,
+                                           startedHadScope: true, startedScope: accountA, now: tTimeout.addingTimeInterval(35))
+        precondition(restartedApp.menuQuotaReadings[.claudeWeekly]?.stale == false)
+        writeTimeline([["email": accountA, "sinceMs": 10_000]]) // 新原子文件（新 inode / mtime）
+        let afterRewriteCovered = restartedApp.syncAntigravityFromPowertoolsCache(now: tTimeout.addingTimeInterval(36), onlyIfFileChanged: true)
+        precondition(afterRewriteCovered, "same-account timeline atomic rewrite must keep Claude 100% covered")
+        precondition(MenuQuotaWindow.claudeWeekly.percent(for: restartedApp.menuQuotaReadings[.claudeWeekly], now: tTimeout.addingTimeInterval(36)) == 100)
+
+        // 3b: quota-samples.json 写入中半截损坏 -> 同账号下绝不误清 Claude
+        try! "{half-written".write(to: tmp.appendingPathComponent("quota-samples.json"), atomically: true, encoding: .utf8)
+        _ = restartedApp.syncAntigravityFromPowertoolsCache(now: tTimeout.addingTimeInterval(37))
+        precondition(MenuQuotaWindow.claudeWeekly.percent(for: restartedApp.menuQuotaReadings[.claudeWeekly], now: tTimeout.addingTimeInterval(37)) == 100)
+        writeSamples(geminiOnlySamples(email: accountA, fiveLeft: 0.89, weekLeft: 0.94))
+
+        // 3c: CLI 在途期间发生真实切号 A->B -> 立刻清旧并丢弃 A 的迟到回调
+        let genBeforeSwitch = restartedApp.agyRequestGen
+        restartedApp.agyInFlight = true
+        writeTimeline([["email": accountA, "sinceMs": 10_000], ["email": accountB, "sinceMs": 20_000]])
+        _ = restartedApp.syncAntigravityFromPowertoolsCache(now: tTimeout.addingTimeInterval(40), onlyIfFileChanged: true)
+        precondition(restartedApp.menuQuotaReadings[.claudeWeekly] == nil, "switch A->B during agyInFlight must immediately clear A")
+        precondition(restartedApp.agyRequestGen != genBeforeSwitch)
+        // A 的旧回调到达时必须被丢弃，且触发针对新账号 B 的补偿刷新
+        restartedApp.applyAntigravityQuota(cliFull, state: .ok, note: "", gen: genBeforeSwitch,
+                                           why: .tick, cliStartedAt: tTimeout.addingTimeInterval(38),
+                                           checkMidFlightSwitch: true, startedIdentity: idA1,
+                                           startedHadScope: true, startedScope: accountA, now: tTimeout.addingTimeInterval(41))
+        precondition(restartedApp.menuQuotaReadings[.claudeWeekly] == nil, "late A callback must never leak into B")
+        let switchDeadline = Date().addingTimeInterval(5)
+        while (restartedApp.agyInFlight || AgyQuotaSource.isBusy) && Date() < switchDeadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        }
+        precondition(!restartedApp.agyInFlight && !AgyQuotaSource.isBusy)
+        try? FileManager.default.removeItem(at: fakeCount)
+
+        // 3d: A->B->A（A 的新 sinceMs 大于上一轮 A 样本的 lastAt）-> 既不复用旧持久化缓存，也绝不读取上一轮 A 的旧磁盘样本
+        let reenterSinceMs = (tTimeout.addingTimeInterval(44).timeIntervalSince1970 * 1000.0).rounded()
+        writeTimeline([
+            ["email": accountA, "sinceMs": 10_000],
+            ["email": accountB, "sinceMs": 20_000],
+            ["email": accountA, "sinceMs": reenterSinceMs]
+        ])
+        // 磁盘上仍留着上一轮 A（lastAt < reenterSinceMs）的样本 -> 必须被 sinceMs 下界过滤掉
+        precondition(PowertoolsQuotaCache.readSnapshot(now: tTimeout.addingTimeInterval(45)) == nil,
+                     "samples older than verified account sinceMs must be excluded on A->B->A")
+        let appBackToA = App()
+        _ = appBackToA.syncAntigravityFromPowertoolsCache(now: tTimeout.addingTimeInterval(45))
+        precondition(appBackToA.menuQuotaReadings[.claudeWeekly] == nil, "A->B->A with new activation epoch must not reuse old A cache")
+        precondition(appBackToA.menuQuotaReadings[.geminiWeekly] == nil, "A->B->A must not read pre-switch A samples")
+
+        // 3e: 异常超大 sinceMs（超出 Int64 范围）-> 必须判为 .invalid 且不触发 Int64 溢出崩溃
+        writeTimeline([["email": accountA, "sinceMs": 1e30]])
+        let badIdentity = PowertoolsQuotaCache.currentIdentity()
+        precondition(badIdentity == .invalid && badIdentity.anonymizedTag == "invalid")
+        writeTimeline([
+            ["email": accountA, "sinceMs": 10_000],
+            ["email": accountB, "sinceMs": 20_000],
+            ["email": accountA, "sinceMs": reenterSinceMs]
+        ])
+
+        // --- 场景 4：部分 CLI 响应不删旧 Claude、真实在途慢 CLI 不回退较新 Powertools、新消耗 3p 立即取代旧满额 ---
+        let idA2 = PowertoolsQuotaCache.AccountIdentity.verified(email: accountA, sinceMs: reenterSinceMs)
+        _ = appBackToA.reconcileAntigravityIdentity(now: tTimeout.addingTimeInterval(46))
+        appBackToA.applyAntigravityQuota(cliFull, state: .ok, note: "", gen: appBackToA.agyRequestGen,
+                                         why: .now, cliStartedAt: tTimeout.addingTimeInterval(45),
+                                         checkMidFlightSwitch: true, startedIdentity: idA2,
+                                         startedHadScope: true, startedScope: accountA, now: tTimeout.addingTimeInterval(46))
+        precondition(MenuQuotaWindow.claudeWeekly.percent(for: appBackToA.menuQuotaReadings[.claudeWeekly], now: tTimeout.addingTimeInterval(46)) == 100)
+
+        // 部分响应：只返回 Gemini，缺失 Claude -> 保留旧 Claude 100% 并标 stale + 记入 notReported，不硬删
+        let geminiOnlyCLI = fullCliSummary(g5: 0.88, gw: 0.93, c5: nil, cw: nil, nowRef: tTimeout.addingTimeInterval(50))
+        appBackToA.applyAntigravityQuota(geminiOnlyCLI, state: .ok, note: "", gen: appBackToA.agyRequestGen,
+                                         why: .tick, cliStartedAt: tTimeout.addingTimeInterval(49),
+                                         checkMidFlightSwitch: true, startedIdentity: idA2,
+                                         startedHadScope: true, startedScope: accountA, now: tTimeout.addingTimeInterval(50))
+        precondition(MenuQuotaWindow.claudeWeekly.percent(for: appBackToA.menuQuotaReadings[.claudeWeekly], now: tTimeout.addingTimeInterval(50)) == 100)
+        precondition(appBackToA.menuQuotaReadings[.claudeWeekly]?.stale == true)
+        precondition(appBackToA.agyNotReportedWindows.contains(.claudeWeekly))
+
+        // 真实在途慢 CLI 时序：CLI 在 tSlowStart 发起（agyInFlight == true），期间磁盘写入更新的 94%（lastAt = tSlowStart + 5s）；
+        // 在途轮询被 agyInFlight 跳过未先入内存，随后 tSlowStart + 10s 慢 CLI 返回旧 93% -> 提交时必须直接采纳 94% 且不倒退！
+        let tSlowStart = tTimeout.addingTimeInterval(52)
+        let tDiskNewer = tSlowStart.addingTimeInterval(5)
+        let tSlowReturn = tSlowStart.addingTimeInterval(10)
+        let newerPowertoolsMs = tDiskNewer.timeIntervalSince1970 * 1000.0
+        appBackToA.agyInFlight = true
+        writeSamples([
+            ["id": "\(accountA)::gemini-5h", "active": true, "resetTimeMs": newerPowertoolsMs + 7200_000, "lastAt": newerPowertoolsMs,
+             "checkpoints": [["atMs": newerPowertoolsMs, "fraction": 0.90]]],
+            ["id": "\(accountA)::gemini-weekly", "active": true, "resetTimeMs": newerPowertoolsMs + 172800_000, "lastAt": newerPowertoolsMs,
+             "checkpoints": [["atMs": newerPowertoolsMs, "fraction": 0.94]]]
+        ])
+        // 模拟在途 2s 轮询（返回 false，不入内存）
+        precondition(!appBackToA.syncAntigravityFromPowertoolsCache(now: tDiskNewer, onlyIfFileChanged: true))
+        let slowOlderCLI = fullCliSummary(g5: 0.88, gw: 0.93, c5: 1.0, cw: 1.0, nowRef: tSlowReturn)
+        appBackToA.applyAntigravityQuota(slowOlderCLI, state: .ok, note: "", gen: appBackToA.agyRequestGen,
+                                         why: .tick, cliStartedAt: tSlowStart,
+                                         checkMidFlightSwitch: true, startedIdentity: idA2,
+                                         startedHadScope: true, startedScope: accountA, now: tSlowReturn)
+        precondition(MenuQuotaWindow.geminiWeekly.percent(for: appBackToA.menuQuotaReadings[.geminiWeekly], now: tSlowReturn) == 94,
+                     "in-flight slower CLI must adopt fresher disk Powertools sample (94%) instead of regressing to 93%")
+        precondition(MenuQuotaWindow.claudeWeekly.percent(for: appBackToA.menuQuotaReadings[.claudeWeekly], now: tSlowReturn) == 100)
+        // 后续轮询也不应把 94% 拒绝或回退
+        precondition(appBackToA.syncAntigravityFromPowertoolsCache(now: tSlowReturn.addingTimeInterval(1)))
+        precondition(MenuQuotaWindow.geminiWeekly.percent(for: appBackToA.menuQuotaReadings[.geminiWeekly], now: tSlowReturn.addingTimeInterval(1)) == 94)
+
+        // 失败分支：磁盘只有更老快照时绝不可覆盖内存中较新的读数；且下一次缓存轮询也不能因读数已标 stale 而倒退回旧 94%
+        let tFailCheck = tSlowReturn.addingTimeInterval(2)
+        appBackToA.updateMenuQuota(.geminiWeekly, remaining: 0.95, resetsAt: tFailCheck.addingTimeInterval(172800), sampledAt: tFailCheck, stale: false, now: tFailCheck)
+        appBackToA.applyAntigravityQuota(nil, state: .failed("同步超时"), note: "同步超时", gen: appBackToA.agyRequestGen,
+                                         why: .tick, cliStartedAt: tFailCheck, checkMidFlightSwitch: true,
+                                         startedIdentity: idA2, startedHadScope: true, startedScope: accountA, now: tFailCheck.addingTimeInterval(1))
+        precondition(MenuQuotaWindow.geminiWeekly.percent(for: appBackToA.menuQuotaReadings[.geminiWeekly], now: tFailCheck.addingTimeInterval(1)) == 95,
+                     "failure fallback must not regress newer reading with older Powertools snapshot")
+        precondition(appBackToA.menuQuotaReadings[.geminiWeekly]?.stale == true)
+        _ = appBackToA.syncAntigravityFromPowertoolsCache(now: tFailCheck.addingTimeInterval(1.5))
+        precondition(MenuQuotaWindow.geminiWeekly.percent(for: appBackToA.menuQuotaReadings[.geminiWeekly], now: tFailCheck.addingTimeInterval(1.5)) == 95,
+                     "subsequent Powertools sync must not overwrite newer stale reading with older disk sample (94%)")
+
+        // 新消耗的 3p 样本（0.85）必须立即取代旧满额 100%；且当慢 CLI 仅返回 Gemini（缺报 Claude）但磁盘已有新 3p 时直接采纳 85% 而不误标缺报
+        let tConsumed = tFailCheck.addingTimeInterval(2)
+        let consumedMs = tConsumed.timeIntervalSince1970 * 1000.0
+        writeSamples([
+            ["id": "\(accountA)::gemini-5h", "active": true, "resetTimeMs": consumedMs + 7200_000, "lastAt": consumedMs,
+             "checkpoints": [["atMs": consumedMs, "fraction": 0.90]]],
+            ["id": "\(accountA)::gemini-weekly", "active": true, "resetTimeMs": consumedMs + 172800_000, "lastAt": consumedMs,
+             "checkpoints": [["atMs": consumedMs, "fraction": 0.94]]],
+            ["id": "\(accountA)::3p-5h", "active": true, "resetTimeMs": consumedMs + 7200_000, "lastAt": consumedMs,
+             "checkpoints": [["atMs": consumedMs, "fraction": 0.85]]],
+            ["id": "\(accountA)::3p-weekly", "active": true, "resetTimeMs": consumedMs + 172800_000, "lastAt": consumedMs,
+             "checkpoints": [["atMs": consumedMs, "fraction": 0.85]]]
+        ])
+        let partialMissingClaudeCLI = fullCliSummary(g5: 0.88, gw: 0.93, c5: nil, cw: nil, nowRef: tConsumed.addingTimeInterval(1))
+        appBackToA.applyAntigravityQuota(partialMissingClaudeCLI, state: .ok, note: "", gen: appBackToA.agyRequestGen,
+                                         why: .tick, cliStartedAt: tConsumed.addingTimeInterval(-2),
+                                         checkMidFlightSwitch: true, startedIdentity: idA2,
+                                         startedHadScope: true, startedScope: accountA, now: tConsumed.addingTimeInterval(1))
+        precondition(MenuQuotaWindow.claudeWeekly.percent(for: appBackToA.menuQuotaReadings[.claudeWeekly], now: tConsumed.addingTimeInterval(1)) == 85,
+                     "partial CLI omitting Claude must adopt fresh same-account 3p sample from disk")
+        precondition(!appBackToA.agyNotReportedWindows.contains(.claudeWeekly))
+        precondition(appBackToA.agyNextRetryAt == .distantPast)
+
+        // 4d: 内存仍对齐 A 但磁盘时间线已切到 B（模拟间隙切号）-> 以 B 身份到达的部分回调必须因内存身份不匹配被拒绝，绝不把 A 写入 B 的磁盘缓存
+        let idB2 = PowertoolsQuotaCache.AccountIdentity.verified(email: accountB, sinceMs: consumedMs + 500)
+        writeTimeline([
+            ["email": accountA, "sinceMs": reenterSinceMs],
+            ["email": accountB, "sinceMs": consumedMs + 500]
+        ])
+        let genWhileAlignedA = appBackToA.agyRequestGen
+        appBackToA.applyAntigravityQuota(partialMissingClaudeCLI, state: .ok, note: "", gen: genWhileAlignedA,
+                                         why: .tick, cliStartedAt: tConsumed.addingTimeInterval(1),
+                                         checkMidFlightSwitch: true, startedIdentity: idB2,
+                                         startedHadScope: true, startedScope: accountB, now: tConsumed.addingTimeInterval(2))
+        let bCheckApp = App()
+        _ = bCheckApp.reconcileAntigravityIdentity(now: tConsumed.addingTimeInterval(3))
+        precondition(bCheckApp.menuQuotaReadings[.claudeWeekly] == nil, "A memory must never be persisted under B identity across switch gap")
+        // 恢复回 A2 身份继续 4e 测试
+        writeTimeline([
+            ["email": accountA, "sinceMs": 10_000],
+            ["email": accountB, "sinceMs": 20_000],
+            ["email": accountA, "sinceMs": reenterSinceMs]
+        ])
+        _ = appBackToA.reconcileAntigravityIdentity(now: tConsumed.addingTimeInterval(3))
+        let deadlineGap = Date().addingTimeInterval(5)
+        while (appBackToA.agyInFlight || AgyQuotaSource.isBusy) && Date() < deadlineGap {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        }
+
+        // 4f: 超范围 resetTimeMs（1e30）与负值 resetTimeMs（含同输入对照组）、以及缓存中超范围 resetsAt 均必须被拒绝且不触发 Int 转换崩溃
+        writeSamples([
+            ["id": "\(accountA)::gemini-5h", "active": true, "resetTimeMs": 1e30, "lastAt": consumedMs,
+             "checkpoints": [["atMs": consumedMs, "fraction": 0.90]]]
+        ])
+        precondition(PowertoolsQuotaCache.readSnapshot(now: tConsumed.addingTimeInterval(4)) == nil,
+                     "out-of-range resetTimeMs must be rejected")
+        writeTimeline([["email": accountA, "sinceMs": 0]])
+        writeSamples([
+            ["id": "\(accountA)::gemini-5h", "active": true, "resetTimeMs": 0.0, "lastAt": 0.0,
+             "checkpoints": [["atMs": 0.0, "fraction": 0.90]]]
+        ])
+        precondition(PowertoolsQuotaCache.readSnapshot(now: Date(timeIntervalSince1970: -10)) != nil,
+                     "control case: resetTimeMs == 0 should be accepted when now < 0")
+        writeSamples([
+            ["id": "\(accountA)::gemini-5h", "active": true, "resetTimeMs": -5000.0, "lastAt": 0.0,
+             "checkpoints": [["atMs": 0.0, "fraction": 0.90]]]
+        ])
+        precondition(PowertoolsQuotaCache.readSnapshot(now: Date(timeIntervalSince1970: -10)) == nil,
+                     "negative resetTimeMs must be rejected even when now < 1970")
+        writeTimeline([
+            ["email": accountA, "sinceMs": 10_000],
+            ["email": accountB, "sinceMs": 20_000],
+            ["email": accountA, "sinceMs": reenterSinceMs]
+        ])
+
+        // 4g: 更老但已通过 sinceMs 的 3p 磁盘样本（reenterSinceMs < lastAt < 刚确认的满额 100% sampledAt）在部分 CLI 缺报时绝不可覆盖较新的 100%
+        let tOlder3p = tConsumed.addingTimeInterval(4)
+        let older3pMs = tOlder3p.addingTimeInterval(-3).timeIntervalSince1970 * 1000.0
+        precondition(older3pMs > reenterSinceMs)
+        writeSamples([
+            ["id": "\(accountA)::3p-weekly", "active": true, "resetTimeMs": older3pMs + 172800_000, "lastAt": older3pMs,
+             "checkpoints": [["atMs": older3pMs, "fraction": 0.65]]]
+        ])
+        precondition(PowertoolsQuotaCache.readSnapshot(now: tOlder3p)?.readings[.claudeWeekly] != nil,
+                     "disk 3p sample must pass sinceMs filter to actually exercise monotonic comparison")
+        appBackToA.updateMenuQuota(.claudeWeekly, remaining: 1.0, resetsAt: nil, sampledAt: tOlder3p, stale: false, now: tOlder3p)
+        appBackToA.applyAntigravityQuota(partialMissingClaudeCLI, state: .ok, note: "", gen: appBackToA.agyRequestGen,
+                                         why: .tick, cliStartedAt: tOlder3p.addingTimeInterval(-2),
+                                         checkMidFlightSwitch: true, startedIdentity: idA2,
+                                         startedHadScope: true, startedScope: accountA, now: tOlder3p.addingTimeInterval(1))
+        precondition(MenuQuotaWindow.claudeWeekly.percent(for: appBackToA.menuQuotaReadings[.claudeWeekly], now: tOlder3p.addingTimeInterval(1)) == 100,
+                     "older 3p disk sample must never override newer confirmed full 100% Claude reading")
+        precondition(appBackToA.menuQuotaReadings[.claudeWeekly]?.stale == true)
+
+        // 4h: 较新内存 95%（stale）在 CLI 返回较慢值或较老已过期窗口时，绝不可被磁盘更老（但通过 sinceMs）的 94% 覆盖或被慢 CLI 删除
+        appBackToA.updateMenuQuota(.geminiWeekly, remaining: 0.95, resetsAt: tOlder3p.addingTimeInterval(172800), sampledAt: tOlder3p, stale: true, now: tOlder3p)
+        writeSamples([
+            ["id": "\(accountA)::gemini-weekly", "active": true, "resetTimeMs": older3pMs + 172800_000, "lastAt": older3pMs,
+             "checkpoints": [["atMs": older3pMs, "fraction": 0.94]]]
+        ])
+        precondition(PowertoolsQuotaCache.readSnapshot(now: tOlder3p)?.readings[.geminiWeekly] != nil,
+                     "disk 94% sample must pass sinceMs filter to actually exercise monotonic comparison")
+        let slowOverDiskCLI = fullCliSummary(g5: 0.90, gw: 0.93, c5: 1.0, cw: 1.0, nowRef: tOlder3p.addingTimeInterval(1))
+        appBackToA.applyAntigravityQuota(slowOverDiskCLI, state: .ok, note: "", gen: appBackToA.agyRequestGen,
+                                         why: .tick, cliStartedAt: tOlder3p.addingTimeInterval(-60),
+                                         checkMidFlightSwitch: true, startedIdentity: idA2,
+                                         startedHadScope: true, startedScope: accountA, now: tOlder3p.addingTimeInterval(1))
+        precondition(MenuQuotaWindow.geminiWeekly.percent(for: appBackToA.menuQuotaReadings[.geminiWeekly], now: tOlder3p.addingTimeInterval(1)) == 95,
+                     "older disk 94% (even if newer than slow CLI) must not overwrite newer in-memory 95%")
+        let slowExpiredCLI = App.antigravityParse(["status": "SUCCESS", "command": ["name": "usage", "data": ["groups": [
+            ["name": "Gemini Models", "buckets": [
+                ["window": "weekly", "remaining_fraction": 0.1, "reset_time": "2020-01-01T00:00:00Z"]
+            ]]
+        ]]]])!
+        appBackToA.applyAntigravityQuota(slowExpiredCLI, state: .ok, note: "", gen: appBackToA.agyRequestGen,
+                                         why: .tick, cliStartedAt: tOlder3p.addingTimeInterval(-60),
+                                         checkMidFlightSwitch: true, startedIdentity: idA2,
+                                         startedHadScope: true, startedScope: accountA, now: tOlder3p.addingTimeInterval(1))
+        precondition(MenuQuotaWindow.geminiWeekly.percent(for: appBackToA.menuQuotaReadings[.geminiWeekly], now: tOlder3p.addingTimeInterval(1)) == 95,
+                     "slow CLI returning old expired reset must not delete newer in-memory 95%")
+        let badCacheKey: String = {
+            let nsPath = tmp.standardizedFileURL.path
+            var h: UInt64 = 14695981039346656037
+            for b in nsPath.utf8 { h ^= UInt64(b); h &*= 1099511628211 }
+            return String(format: "agyVerifiedQuotaCache.v1.%016llx", h)
+        }()
+        let badCachePayload: [String: Any] = [
+            "version": 2, "emailDigest": App().agyEmailDigest(accountA.lowercased()), "sinceMs": reenterSinceMs,
+            "windows": ["geminiWeekly": ["remaining": 0.8, "sampledAt": tConsumed.timeIntervalSince1970, "resetsAt": 1e30]]
+        ]
+        defaults.set(try! JSONSerialization.data(withJSONObject: badCachePayload), forKey: badCacheKey)
+        let badCacheApp = App()
+        _ = badCacheApp.reconcileAntigravityIdentity(now: tConsumed.addingTimeInterval(4))
+        precondition(badCacheApp.menuQuotaReadings[.geminiWeekly] == nil, "out-of-range cached resetsAt must be ignored without Int trap")
+
+        // 4e: CLI 返回全部窗口均已过期重置且无新磁盘样本 -> 必须清除持久化缓存（重启不复活）并设有限冷却（不每 30s 狂刷）
+        try? FileManager.default.removeItem(at: tmp.appendingPathComponent("quota-samples.json"))
+        let tRevoke = tConsumed.addingTimeInterval(10)
+        let expiredCLI = App.antigravityParse(["status": "SUCCESS", "command": ["name": "usage", "data": ["groups": [
+            ["name": "Gemini Models", "buckets": [
+                ["window": "5h", "remaining_fraction": 0.2, "reset_time": "2020-01-01T00:00:00Z"],
+                ["window": "weekly", "remaining_fraction": 0.2, "reset_time": "2020-01-01T00:00:00Z"]
+            ]],
+            ["name": "Claude and GPT models", "buckets": [
+                ["window": "5h", "remaining_fraction": 0.2, "reset_time": "2020-01-01T00:00:00Z"],
+                ["window": "weekly", "remaining_fraction": 0.2, "reset_time": "2020-01-01T00:00:00Z"]
+            ]]
+        ]]]])!
+        appBackToA.applyAntigravityQuota(expiredCLI, state: .ok, note: "", gen: appBackToA.agyRequestGen,
+                                         why: .tick, cliStartedAt: tRevoke.addingTimeInterval(-2),
+                                         checkMidFlightSwitch: true, startedIdentity: idA2,
+                                         startedHadScope: true, startedScope: accountA, now: tRevoke)
+        // 过了重置时刻：旧的 20% 绝不保留，按满额 100%（待确认）继续显示，且设有限冷却补查
+        precondition(appBackToA.menuQuotaReadings[.claudeWeekly]?.remaining == 1.0 && appBackToA.menuQuotaReadings[.claudeWeekly]?.stale == true)
+        precondition(appBackToA.agyNextRetryAt > tRevoke, "cleared expired windows must set bounded cooldown instead of .distantPast")
+        let afterRevokeApp = App()
+        _ = afterRevokeApp.reconcileAntigravityIdentity(now: tRevoke.addingTimeInterval(1))
+        precondition(afterRevokeApp.menuQuotaReadings[.claudeWeekly].map { $0.remaining == 1.0 } ?? true, "restart must never resurrect the pre-reset 20% reading")
+
+        // --- 场景 5：第 24 分钟真实调度器触发续查（绕过 295/895s 节流），同时 Claude 保持可见 ---
+        try? FileManager.default.removeItem(at: fakeCount)
+        let t24Base = Date()
+        let t24Ms = t24Base.timeIntervalSince1970 * 1000.0
+        writeTimeline([["email": accountA, "sinceMs": 40_000]])
+        writeSamples([
+            ["id": "\(accountA)::gemini-5h", "active": true, "resetTimeMs": t24Ms + 7200_000, "lastAt": t24Ms - 5_000,
+             "checkpoints": [["atMs": t24Ms - 5_000, "fraction": 0.90]]],
+            ["id": "\(accountA)::gemini-weekly", "active": true, "resetTimeMs": t24Ms + 172800_000, "lastAt": t24Ms - 5_000,
+             "checkpoints": [["atMs": t24Ms - 5_000, "fraction": 0.94]]]
+        ])
+        let schedApp = App()
+        _ = schedApp.syncAntigravityFromPowertoolsCache(now: t24Base)
+        let sampled24mAgo = t24Base.addingTimeInterval(-MenuQuotaReading.noResetProactiveRefreshAge - 10)
+        schedApp.updateMenuQuotas([
+            (.claudeFiveHour, 1.0, nil, sampled24mAgo, false),
+            (.claudeWeekly, 1.0, nil, sampled24mAgo, false)
+        ], now: t24Base)
+        // 故意把 agyLiveAt 设在仅 120 秒前（小于 295/895s 普通节流），验证 24 分钟提前续期不受健康节流阻挡
+        schedApp.agyLiveAt = t24Base.addingTimeInterval(-120)
+        schedApp.agyNextRetryAt = .distantPast
+        schedApp.refreshAntigravityQuota(.tick, now: t24Base)
+        precondition(schedApp.agyInFlight, "24-min proactive renewal must launch CLI on .tick even within 295/895s window")
+        let deadline = Date().addingTimeInterval(5)
+        while (schedApp.agyInFlight || AgyQuotaSource.isBusy) && Date() < deadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        }
+        precondition(!schedApp.agyInFlight && !AgyQuotaSource.isBusy)
+        let hits = (try? String(contentsOf: fakeCount, encoding: .utf8))?.split(separator: "\n").count ?? 0
+        precondition(hits == 1, "expected exactly 1 proactive renewal CLI call, got \(hits)")
+        precondition(MenuQuotaWindow.claudeWeekly.percent(for: schedApp.menuQuotaReadings[.claudeWeekly]) == 100)
+
+        // --- 场景 6：真实开关 OFF -> ON 拒绝旧代次回调 + SingleInstanceLock 互斥与失败分支校验 ---
+        // 先撤除高优先级 argumentDomain 中的 agyQuota 覆盖，再读取并保存持久域原值，避免清理时污染宿主机真实偏好
+        defaults.setVolatileDomain(["gptQuota": true, "userHidden": true], forName: UserDefaults.argumentDomain)
+        let savedAgyPref = defaults.object(forKey: "agyQuota")
+        defaults.set(true, forKey: "agyQuota")
+        defer {
+            if let savedAgyPref { defaults.set(savedAgyPref, forKey: "agyQuota") }
+            else { defaults.removeObject(forKey: "agyQuota") }
+        }
+        try? FileManager.default.removeItem(at: fakeCount)
+        let toggleApp = App()
+        let oldGen = toggleApp.agyRequestGen
+        toggleApp.toggleAntigravityQuota() // OFF
+        precondition(!defaults.bool(forKey: "agyQuota"), "first toggle must actually turn agyQuota OFF")
+        precondition(!toggleApp.agyInFlight)
+        toggleApp.toggleAntigravityQuota() // ON（gen 推进 + 实际拉起 1 次 CLI）
+        precondition(defaults.bool(forKey: "agyQuota"), "second toggle must actually turn agyQuota ON")
+        precondition(toggleApp.agyRequestGen >= oldGen + 2)
+        let deadline2 = Date().addingTimeInterval(5)
+        while (toggleApp.agyInFlight || AgyQuotaSource.isBusy) && Date() < deadline2 {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        }
+        let toggleHits = (try? String(contentsOf: fakeCount, encoding: .utf8))?.split(separator: "\n").count ?? 0
+        precondition(toggleHits == 1, "OFF->ON must spawn exactly 1 CLI, got \(toggleHits)")
+        toggleApp.updateMenuQuota(.claudeWeekly, remaining: 0.77, resetsAt: Date().addingTimeInterval(3600))
+        toggleApp.applyAntigravityQuota(cliFull, state: .ok, note: "", gen: oldGen, now: Date())
+        precondition(MenuQuotaWindow.claudeWeekly.percent(for: toggleApp.menuQuotaReadings[.claudeWeekly]) == 77,
+                     "stale callback from before toggle must be rejected by agyRequestGen")
+
+        // SingleInstanceLock：第二个持锁者返回 .alreadyRunning；非法不可创建路径返回 .failed（绝不放行）；释放后可再次获取
+        let lockFile = tmp.appendingPathComponent("instance.lock")
+        SingleInstanceLock.release()
+        precondition(SingleInstanceLock.acquire(at: lockFile) == .acquired)
+        let secondFD = Darwin.open(lockFile.path, O_RDWR)
+        precondition(secondFD >= 0)
+        precondition(!SingleInstanceLock.tryLockFD(secondFD), "second lock holder must fail while first holds flock")
+        Darwin.close(secondFD)
+        SingleInstanceLock.release()
+        // 把一个普通文件当作父目录来构造 open/mkdir 必败路径
+        let badLockPath = lockFile.appendingPathComponent("nested.lock")
+        let badResult = SingleInstanceLock.acquire(at: badLockPath)
+        if case .failed = badResult {} else {
+            preconditionFailure("lock open failure must return .failed instead of failing open, got \(badResult)")
+        }
+        let thirdFD = Darwin.open(lockFile.path, O_RDWR)
+        precondition(thirdFD >= 0 && SingleInstanceLock.tryLockFD(thirdFD))
+        SingleInstanceLock.unlockFD(thirdFD)
+        Darwin.close(thirdFD)
+
+        // GPT 5 小时 + 本周双窗同步（Sub2 + 本地 Codex + 单窗过期清理）
+        let gptTestHost = "127.0.0.1"
+        let tGpt = Date()
+        defaults.setVolatileDomain(["agyQuota": true, "gptQuota": true, "userHidden": true, "sub2QuotaHost": gptTestHost],
+                                   forName: UserDefaults.argumentDomain)
+        defer {
+            defaults.removeObject(forKey: "sub2FiveHourVerified." + gptTestHost)
+            defaults.removeObject(forKey: "sub2WeeklyVerified." + gptTestHost)
+        }
+        let gptApp = App()
+        let sub2Snap = Sub2QuotaSnapshot(
+            fiveHour: Sub2WeeklyQuota(row: "100|\(tGpt.timeIntervalSince1970 - 30)|\(tGpt.timeIntervalSince1970 + 3600)")!,
+            weekly: Sub2WeeklyQuota(row: "16|\(tGpt.timeIntervalSince1970 - 30)|\(tGpt.timeIntervalSince1970 + 500000)")!
+        )
+        gptApp.applySub2Quota(sub2Snap, host: gptTestHost, gen: gptApp.codexRequestGen, now: tGpt)
+        precondition(MenuQuotaWindow.codexFiveHour.percent(for: gptApp.menuQuotaReadings[.codexFiveHour], now: tGpt) == 0)
+        precondition(MenuQuotaWindow.codexWeekly.percent(for: gptApp.menuQuotaReadings[.codexWeekly], now: tGpt) == 84)
+        // 仅 5 小时过了重置时刻：5 小时回满为 100%，本周保留 84%
+        gptApp.purgeExpiredQuotaDisplay(now: tGpt.addingTimeInterval(3605))
+        precondition(MenuQuotaWindow.codexFiveHour.percent(for: gptApp.menuQuotaReadings[.codexFiveHour], now: tGpt.addingTimeInterval(3605)) == 100)
+        precondition(MenuQuotaWindow.codexWeekly.percent(for: gptApp.menuQuotaReadings[.codexWeekly], now: tGpt.addingTimeInterval(3605)) == 84)
+        // 本地 Codex 模式同步 5 小时（300m）与本周（10080m）
+        defaults.setVolatileDomain(["agyQuota": true, "gptQuota": true, "userHidden": true],
+                                   forName: UserDefaults.argumentDomain)
+        gptApp.applyCodex(rateLimits: [
+            "primary": ["windowDurationMins": 300, "usedPercent": 35, "resetsAt": tGpt.timeIntervalSince1970 + 7200],
+            "secondary": ["windowDurationMins": 10080, "usedPercent": 20, "resetsAt": tGpt.timeIntervalSince1970 + 500000]
+        ], error: nil, ms: 120)
+        precondition(MenuQuotaWindow.codexFiveHour.percent(for: gptApp.menuQuotaReadings[.codexFiveHour], now: tGpt) == 65)
+        precondition(MenuQuotaWindow.codexWeekly.percent(for: gptApp.menuQuotaReadings[.codexWeekly], now: tGpt) == 80)
+
+        // 清理测试命名空间写入的 defaults 缓存键
+        let nsPath = tmp.standardizedFileURL.path
+        var nsHash: UInt64 = 14695981039346656037
+        for b in nsPath.utf8 { nsHash ^= UInt64(b); nsHash &*= 1099511628211 }
+        defaults.removeObject(forKey: String(format: "agyVerifiedQuotaCache.v1.%016llx", nsHash))
         defaults.setVolatileDomain(["agyQuota": true, "gptQuota": true, "userHidden": true],
                                    forName: UserDefaults.argumentDomain)
     }

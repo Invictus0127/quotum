@@ -25,6 +25,16 @@ enum CodexQuotaSource {
         return cachedBinary
     }
 
+    /// 先 SIGTERM，2 秒后仍活着就 SIGKILL，避免忽略 SIGTERM 的子进程一直挂着
+    static func terminateWithFallback(_ p: Process) {
+        guard p.isRunning else { return }
+        let pid = p.processIdentifier
+        p.terminate()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
+            if p.isRunning { _ = kill(pid, SIGKILL) }
+        }
+    }
+
     /// GUI 程序的 PATH 不全（npm / nvm 装的找不到），问一次登录 shell
     static func loginShellWhich(_ name: String) -> String? {
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/zsh"); p.arguments = ["-lc", "command -v \(name)"]
@@ -32,7 +42,7 @@ enum CodexQuotaSource {
         guard (try? p.run()) != nil else { return nil }
         let deadline = Date().addingTimeInterval(5)
         while p.isRunning && Date() < deadline { usleep(50_000) }
-        if p.isRunning { p.terminate(); return nil }
+        if p.isRunning { terminateWithFallback(p); return nil }
         // .zprofile 可能往输出里打别的东西：取最后一行
         let s = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
             .split(separator: "\n").last.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
@@ -51,7 +61,7 @@ enum CodexQuotaSource {
             guard !finished else { return }
             finished = true
             outPipe.fileHandleForReading.readabilityHandler = nil
-            if p.isRunning { p.terminate() }
+            if p.isRunning { terminateWithFallback(p) }
             done(rl, err, Int(Date().timeIntervalSince(started) * 1000))
         }
         outPipe.fileHandleForReading.readabilityHandler = { h in

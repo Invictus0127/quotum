@@ -8,7 +8,8 @@ enum MenuQuotaProvider: Equatable {
 
 struct MenuQuotaBarItem: Equatable {
     let provider: MenuQuotaProvider
-    let percent: Int
+    /// `nil` 表示该品牌开关已开启但暂缺有效读数（顶部菜单栏固定保留品牌位并显示 `--`，绝不无声消失）
+    let percent: Int?
     let stale: Bool
 }
 
@@ -17,36 +18,44 @@ enum MenuQuotaWindow: String, CaseIterable {
     case geminiWeekly = "Gemini 本周"
     case claudeFiveHour = "Claude 5 小时"
     case claudeWeekly = "Claude 本周"
+    case codexFiveHour = "GPT 5 小时"
     case codexWeekly = "GPT 本周"
 
-    var preference: String { self == .codexWeekly ? "gptQuota" : "agyQuota" }
+    var preference: String { isAntigravity ? "agyQuota" : "gptQuota" }
 
     var provider: MenuQuotaProvider {
         switch self {
         case .geminiFiveHour, .geminiWeekly: return .gemini
         case .claudeFiveHour, .claudeWeekly: return .claude
-        case .codexWeekly: return .gpt
+        case .codexFiveHour, .codexWeekly: return .gpt
         }
     }
 
-    var isAntigravity: Bool { self != .codexWeekly }
+    var isAntigravity: Bool {
+        switch self {
+        case .geminiFiveHour, .geminiWeekly, .claudeFiveHour, .claudeWeekly: return true
+        case .codexFiveHour, .codexWeekly: return false
+        }
+    }
 
+    /// 读数是否仍在当前周期内。无倒计时读数（满额、尚未开始计时）不会因为时间流逝失效，
+    /// 只会被新读数覆盖或因账号切换被清空——菜单栏一旦拿到过数就一直显示，不再掉回 `--`。
     func isFresh(_ reading: MenuQuotaReading?, now: Date = Date()) -> Bool {
         guard let reading else { return false }
         if let reset = reading.resetsAt {
             return reset > now
         }
-        return now.timeIntervalSince(reading.sampledAt) < MenuQuotaReading.noResetLifetime
+        return true
     }
 
     func percent(for reading: MenuQuotaReading?, now: Date = Date()) -> Int? {
-        guard let reading, isFresh(reading, now: now),
+        guard let reading = reading?.rolledOver(now: now),
               reading.remaining.isFinite, (0...1).contains(reading.remaining) else { return nil }
         return max(0, min(100, Int((reading.remaining * 100).rounded())))
     }
 
     func resetDescription(for reading: MenuQuotaReading?, now: Date = Date()) -> String? {
-        guard let reading, isFresh(reading, now: now), let reset = reading.resetsAt else { return nil }
+        guard let reading = reading?.rolledOver(now: now), let reset = reading.resetsAt else { return nil }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .autoupdatingCurrent
         let fmt = DateFormatter()
@@ -64,7 +73,7 @@ enum MenuQuotaWindow: String, CaseIterable {
     }
 
     func title(for reading: MenuQuotaReading?, now: Date = Date()) -> String {
-        guard let reading, let percent = percent(for: reading, now: now) else {
+        guard let reading = reading?.rolledOver(now: now), let percent = percent(for: reading, now: now) else {
             return "\(rawValue)　待同步"
         }
         let value = "\(rawValue)　\(reading.stale ? "上次 " : "")\(percent)%"
@@ -75,6 +84,7 @@ enum MenuQuotaWindow: String, CaseIterable {
     }
 
     /// 顶部菜单栏周额度结构化条目：按 Gemini → Claude（反重力）→ GPT（Sub2/Codex）顺序输出。
+    /// 只要对应开关开启，始终保留该品牌图标位置；有效读数展示百分比，暂缺/过期/待确认时以 `nil` 渲染 `--`。
     static func statusBarItems(readings: [MenuQuotaWindow: MenuQuotaReading],
                                enabled: [MenuQuotaWindow],
                                now: Date = Date()) -> [MenuQuotaBarItem] {
@@ -85,15 +95,15 @@ enum MenuQuotaWindow: String, CaseIterable {
             (.codexWeekly, .gpt)
         ]
         for (window, provider) in weeklyOrder {
-            guard enabled.contains(window),
-                  let reading = readings[window],
-                  let pct = window.percent(for: reading, now: now) else { continue }
-            items.append(MenuQuotaBarItem(provider: provider, percent: pct, stale: reading.stale))
+            guard enabled.contains(window) else { continue }
+            let reading = readings[window]?.rolledOver(now: now)
+            let pct = window.percent(for: reading, now: now)
+            items.append(MenuQuotaBarItem(provider: provider, percent: pct, stale: pct != nil ? (reading?.stale ?? false) : false))
         }
         return items
     }
 
-    /// 菜单栏顶部纯文本摘要（用于无障碍朗读、Tooltip 与测试校验）：仅展示三家周额度，等距平铺无竖线。
+    /// 菜单栏顶部纯文本摘要（用于无障碍朗读、Tooltip 与测试校验）：仅展示已开启的周额度，等距平铺无竖线。
     static func statusBarSummary(readings: [MenuQuotaWindow: MenuQuotaReading],
                                  enabled: [MenuQuotaWindow],
                                  now: Date = Date()) -> String {
@@ -105,17 +115,23 @@ enum MenuQuotaWindow: String, CaseIterable {
             case .claude: label = "Claude"
             case .gpt: label = "GPT"
             }
-            return "\(label) \(item.percent)%"
+            let val = item.percent.map { "\($0)%" } ?? "--"
+            return "\(label) \(val)"
         }.joined(separator: "  ")
     }
 }
 
 struct MenuQuotaReading {
-    static let noResetLifetime: TimeInterval = 30 * 60
-    /// 满额无倒计时读数的提前静默续期阈值（到期前 6 分钟后台刷新，避免菜单栏图标闪烁消失）
+    /// 满额无倒计时读数的后台静默续期阈值（只触发后台补查，不影响显示）
     static let noResetProactiveRefreshAge: TimeInterval = 24 * 60
     let remaining: Double
     let resetsAt: Date?
     var sampledAt: Date = Date()
     var stale: Bool
+
+    /// 已过重置时刻的读数：额度已经回满，转成「100%、无倒计时、待确认」继续显示，而不是清空成 `--`。
+    func rolledOver(now: Date) -> MenuQuotaReading {
+        guard let reset = resetsAt, reset <= now else { return self }
+        return MenuQuotaReading(remaining: 1.0, resetsAt: nil, sampledAt: min(reset, now), stale: true)
+    }
 }

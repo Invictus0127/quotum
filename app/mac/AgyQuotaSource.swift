@@ -23,6 +23,26 @@ enum AgyQuotaSource {
         queue.sync { activeQuery }
     }
 
+    /// 递归列出某进程的全部子孙 pid（上限 256 个，防异常进程树）
+    static func descendantPIDs(of root: pid_t) -> [pid_t] {
+        var result: [pid_t] = []
+        var stack: [pid_t] = [root]
+        while let cur = stack.popLast(), result.count < 256 {
+            let needed = proc_listchildpids(cur, nil, 0)
+            guard needed > 0 else { continue }
+            var buf = [pid_t](repeating: 0, count: Int(needed) + 16)
+            let got = buf.withUnsafeMutableBytes { raw -> Int32 in
+                proc_listchildpids(cur, raw.baseAddress, Int32(raw.count))
+            }
+            guard got > 0 else { continue }
+            for child in buf.prefix(min(Int(got), buf.count)) where child > 0 && child != root && !result.contains(child) {
+                result.append(child)
+                stack.append(child)
+            }
+        }
+        return result
+    }
+
     /// 供测试重置缓存状态
     static func resetCacheForTesting() {
         queue.sync {
@@ -124,11 +144,21 @@ enum AgyQuotaSource {
                 return
             }
             guard remainingChecks > 0 else {
-                // 极端情况下内核尚未投递 terminationHandler，但仍不伪造成功；仅在进程已非运行态时兜底收尾
                 if !p.isRunning {
                     exited = true
                     maybeFinishCleanup()
+                    return
                 }
+                // 进程迟迟不被回收：再给 5 秒，之后强制释放并发锁，避免额度刷新永久停摆
+                let fw = DispatchWorkItem {
+                    guard !exited else { maybeFinishCleanup(); return }
+                    if launchedPID > 0 { _ = Darwin.kill(launchedPID, SIGKILL) }
+                    exited = true
+                    cancelRead()
+                    maybeFinishCleanup()
+                }
+                reapPollWork = fw
+                queue.asyncAfter(deadline: .now() + 5.0, execute: fw)
                 return
             }
             let pw = DispatchWorkItem { pollReapedAfterKill(remainingChecks: remainingChecks - 1) }
@@ -136,7 +166,20 @@ enum AgyQuotaSource {
             queue.asyncAfter(deadline: .now() + 0.1, execute: pw)
         }
 
+        // agy 会冷启动 MCP 服务等子进程：超时强杀时连同子孙一起清理，避免孤儿进程长期占用 CPU / 内存
+        var trackedDescendants: [pid_t] = []
+
+        func signalDescendants(_ sig: Int32) {
+            if launchedPID > 0 {
+                for d in descendantPIDs(of: launchedPID) where !trackedDescendants.contains(d) {
+                    trackedDescendants.append(d)
+                }
+            }
+            for d in trackedDescendants { _ = Darwin.kill(d, sig) }
+        }
+
         func forceKillIfNeeded() {
+            signalDescendants(SIGKILL)
             guard !exited else { maybeFinishCleanup(); return }
             if launchedPID > 0 {
                 let kr = Darwin.kill(launchedPID, SIGKILL)
@@ -154,6 +197,8 @@ enum AgyQuotaSource {
             cancelRead()
             emitOnce(RunResult(data: Data(), exitCode: nil, error: reason))
             if !exited {
+                // 先记下子孙（父进程一死它们就被过继给 launchd，再也找不到）
+                signalDescendants(SIGTERM)
                 p.terminate()
                 let kw = DispatchWorkItem { forceKillIfNeeded() }
                 killWork = kw
