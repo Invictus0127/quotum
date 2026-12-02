@@ -83,7 +83,7 @@ struct Sub2WeeklyQuota: Equatable {
                     "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=10",
                     "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes",
                     "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=1",
-                    "-o", "ProxyCommand=/usr/bin/nc -b en0 -w 10 %h %p",
+                    // 不绑定网口、不另设 ProxyCommand：跟随系统路由（Surge 等增强/TUN 模式下自动走代理），有线、扩展坞、Wi-Fi 均可用
                     "-p", "22", "--", "root@\(host)", remote]
         let sem = DispatchSemaphore(value: 0)
         let lock = NSLock()
