@@ -177,6 +177,7 @@ struct StatusMenuTest {
         checkHiddenLightweightLifecycle()
         checkPowertoolsCacheAndAgyTickThrottle()
         checkPersistenceRetryIdentityAndLockScenarios()
+        checkAgyPreflightWakeQuietAndCooldown()
 
         preferences(gemini: false, codex: true, hidden: false)
         app.updateMenuQuota(.geminiWeekly, remaining: 0.85)
@@ -1412,5 +1413,99 @@ struct StatusMenuTest {
         defaults.removeObject(forKey: String(format: "agyVerifiedQuotaCache.v1.%016llx", nsHash))
         defaults.setVolatileDomain(["agyQuota": true, "gptQuota": true, "userHidden": true],
                                    forName: UserDefaults.argumentDomain)
+    }
+
+    /// 回归测试：防止唤醒断网触发 agy 交互式 OAuth 弹窗，并避免 1970 占位时间导致每 2 分钟高频冷启动
+    @MainActor
+    static func checkAgyPreflightWakeQuietAndCooldown() {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("crosspet-preflight-\(UUID().uuidString)", isDirectory: true)
+        try! FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer {
+            AgyQuotaSource.resetCacheForTesting()
+            try? FileManager.default.removeItem(at: tmp)
+        }
+
+        // 1. shouldRunPreflight 规则校验
+        precondition(AgyQuotaSource.shouldRunPreflight(for: "/Applications/Gemini.app/Contents/Helpers/agy", env: [:]))
+        precondition(!AgyQuotaSource.shouldRunPreflight(for: "/tmp/fake-agy.sh", env: [:]))
+        precondition(!AgyQuotaSource.shouldRunPreflight(for: "/Applications/Gemini.app/Contents/Helpers/agy", env: ["CROSSPET_AGY_BIN": "/tmp/fake-agy.sh"]))
+        precondition(!AgyQuotaSource.shouldRunPreflight(for: "/Applications/Gemini.app/Contents/Helpers/agy", env: ["CROSSPET_AGY_SKIP_PREFLIGHT": "1"]))
+        precondition(AgyQuotaSource.shouldRunPreflight(for: "/tmp/fake-agy.sh", env: ["CROSSPET_AGY_FORCE_PREFLIGHT": "1"]))
+
+        // 2. 预检失败（模拟刚唤醒断网）：绝不启动 agy 子进程，返回“等待网络恢复”并释放锁
+        let hitFile = tmp.appendingPathComponent("hit.txt")
+        let envFile = tmp.appendingPathComponent("env.txt")
+        let scriptPath = tmp.appendingPathComponent("env-check.sh")
+        let script = """
+        #!/bin/sh
+        echo hit >> "\(hitFile.path)"
+        printf 'CI=%s\\nNO_BROWSER=%s\\n' "$CI" "$NO_BROWSER" > "\(envFile.path)"
+        echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":0.8,"reset_time":"2099-12-08T06:00:21Z"},{"window":"weekly","remaining_fraction":0.8,"reset_time":"2099-12-08T06:00:21Z"}]},{"name":"Claude and GPT models","buckets":[{"window":"5h","remaining_fraction":0.37,"reset_time":"1970-01-01T00:00:00Z"},{"window":"weekly","remaining_fraction":0.24,"reset_time":"2099-12-09T08:28:38Z"}]}]}}}'
+        """
+        try! script.write(to: scriptPath, atomically: true, encoding: .utf8)
+        chmod(scriptPath.path, 0o755)
+
+        AgyQuotaSource.preflightProbe = { cb in cb(false) }
+        let semOff = DispatchSemaphore(value: 0)
+        var offObj: Any?
+        var offErr: String?
+        var offIdleCalled = false
+        AgyQuotaSource.queryLive(binary: scriptPath.path, timeout: 5, onIdle: { offIdleCalled = true }) { obj, err, _ in
+            offObj = obj; offErr = err; semOff.signal()
+        }
+        precondition(semOff.wait(timeout: .now() + 3) == .success)
+        waitUntilIdle()
+        precondition(offObj == nil && offErr == "等待网络恢复")
+        precondition(offIdleCalled)
+        precondition(!FileManager.default.fileExists(atPath: hitFile.path), "offline preflight must NOT spawn agy")
+
+        // 3. 预检通过：正常执行并注入 CI=true 与 NO_BROWSER=1
+        AgyQuotaSource.preflightProbe = { cb in cb(true) }
+        let semOn = DispatchSemaphore(value: 0)
+        var onObj: Any?
+        var onErr: String?
+        AgyQuotaSource.queryLive(binary: scriptPath.path, timeout: 5) { obj, err, _ in
+            onObj = obj; onErr = err; semOn.signal()
+        }
+        precondition(semOn.wait(timeout: .now() + 5) == .success)
+        waitUntilIdle()
+        precondition(onErr == nil && onObj != nil)
+        let capturedEnv = (try? String(contentsOf: envFile, encoding: .utf8)) ?? ""
+        precondition(capturedEnv.contains("CI=true") && capturedEnv.contains("NO_BROWSER=1"),
+                     "agy subprocess must receive CI=true and NO_BROWSER=1, got: \(capturedEnv)")
+        AgyQuotaSource.preflightProbe = nil
+
+        // 4. 唤醒静默窗：刚唤醒 20s 内 .tick 绝不拉起 CLI；静默窗过期后允许恢复
+        setenv("CROSSPET_POWERTOOLS_QUOTA_DIR", "", 1)
+        setenv("CROSSPET_AGY_BIN", scriptPath.path, 1)
+        defer {
+            unsetenv("CROSSPET_POWERTOOLS_QUOTA_DIR")
+            unsetenv("CROSSPET_AGY_BIN")
+        }
+        defaults.setVolatileDomain(["agyQuota": true, "gptQuota": false, "userHidden": true],
+                                   forName: UserDefaults.argumentDomain)
+        let wakeApp = App()
+        let tWake = Date()
+        wakeApp.scheduleAntigravityPostWakeRefresh(delay: 20, now: tWake)
+        defer {
+            wakeApp.agyWakeWorkItem?.cancel()
+            wakeApp.agyWakeWorkItem = nil
+        }
+        precondition(wakeApp.agyWakeQuietUntil >= tWake.addingTimeInterval(19.5))
+        wakeApp.refreshAntigravityQuota(.tick, now: tWake.addingTimeInterval(5))
+        precondition(!wakeApp.agyInFlight, ".tick inside wake quiet window must not launch agy")
+
+        // 5. CLI 成功返回但含 1970-01-01 占位非满额窗口时，空闲按 900s、活跃按 300s 冷却（不再每 120s 高频冷启动）
+        let parsed = App.antigravityParse(onObj!)!
+        let tNow = Date()
+        wakeApp.agyBusyAt = nil
+        wakeApp.applyAntigravityQuota(parsed, state: .ok, note: "", gen: wakeApp.agyRequestGen, why: .tick, cliStartedAt: tNow, now: tNow)
+        precondition(abs(wakeApp.agyNextRetryAt.timeIntervalSince(tNow) - 900) < 1.0,
+                     "idle post-success recovery cooldown should be 900s, got \(wakeApp.agyNextRetryAt.timeIntervalSince(tNow))")
+        wakeApp.agyBusyAt = tNow.addingTimeInterval(-60)
+        wakeApp.applyAntigravityQuota(parsed, state: .ok, note: "", gen: wakeApp.agyRequestGen, why: .tick, cliStartedAt: tNow, now: tNow)
+        precondition(abs(wakeApp.agyNextRetryAt.timeIntervalSince(tNow) - 300) < 1.0,
+                     "busy post-success recovery cooldown should be 300s, got \(wakeApp.agyNextRetryAt.timeIntervalSince(tNow))")
     }
 }

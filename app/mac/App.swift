@@ -76,6 +76,9 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     var agyLiveAt = Date.distantPast               // 最近一次发起 CLI 尝试的时刻（用于正常健康节流）
     var agyLastSuccessAt = Date.distantPast        // 最近一次 CLI 成功返回的时刻
     var agyNextRetryAt = Date.distantPast          // 超时/失败/缺桶后的有界重试时间门槛
+    static let agyWakeQuietInterval: TimeInterval = 20
+    var agyWakeQuietUntil = Date.distantPast       // 唤醒后的网络稳定静默期：期间不触发后台 agy 冷启动，防断网刷令牌拉起浏览器
+    var agyWakeWorkItem: DispatchWorkItem?         // 唤醒后延迟补刷任务（再次休眠或重复唤醒时取消重建）
     var agyConsecutiveFailures = 0                 // 连续失败次数（成功后归零）
     var agyRequestGen: UInt64 = 0                  // 开关切换/账号切换代次（丢弃旧代次在途回调）
     var agyBusyAt: Date?
@@ -374,13 +377,20 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate {
                 let wasAsleep = self.screensAsleep
                 self.screensAsleep = asleep
                 self.updatePageHidden()
-                if !asleep && wasAsleep {
-                    self.agyNextRetryAt = .distantPast
-                    self.purgeExpiredQuotaDisplay()
-                    self.refreshAntigravityQuota(.now)
+                if asleep {
+                    self.agyWakeWorkItem?.cancel()
+                    self.agyWakeWorkItem = nil
+                } else if wasAsleep {
+                    self.scheduleAntigravityPostWakeRefresh()
                     self.refreshCodexQuota(.now)
                 }
             }
+        }
+        ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.screensAsleep = true
+            self.agyWakeWorkItem?.cancel()
+            self.agyWakeWorkItem = nil
         }
         syncPetTimers()
         quotaTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
@@ -397,7 +407,10 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         // 检查更新：启动后 20 秒、之后每 3 小时，电脑从睡眠中醒来时也查一次（很多人的电脑一直不关机，只是合盖）
         Timer.scheduledTimer(withTimeInterval: 3 * 3600, repeats: true) { [weak self] _ in self?.checkForUpdate(manual: false) }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 30) { self?.checkForUpdate(manual: false) }   // 等网络连上
+            guard let self else { return }
+            // 系统唤醒晚于亮屏通知到达时顺延静默窗口，确保 Wi-Fi 与代理隧道完全恢复后再尝试 agy
+            self.scheduleAntigravityPostWakeRefresh()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 30) { self.checkForUpdate(manual: false) }   // 等网络连上
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in self?.checkForUpdate(manual: false) }
     }

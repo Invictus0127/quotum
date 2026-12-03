@@ -18,9 +18,60 @@ enum AgyQuotaSource {
     private static var cachedBinary: String?
     private static var missingUntil = Date.distantPast
     private static var activeQuery = false
+    private static var _preflightProbe: ((@escaping (Bool) -> Void) -> Void)?
+    /// 测试可注入自定义联网预检；生产默认 `nil`，走 `defaultPreflightOAuth`
+    static var preflightProbe: ((@escaping (Bool) -> Void) -> Void)? {
+        get { queue.sync { _preflightProbe } }
+        set { queue.sync { _preflightProbe = newValue } }
+    }
 
     static var isBusy: Bool {
         queue.sync { activeQuery }
+    }
+
+    /// 告知 `agy` 当前处于无终端的非交互后台环境，避免令牌刷新失败时拉起浏览器走交互式 OAuth
+    static func nonInteractiveEnvironment(base: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
+        var env = base
+        env["CI"] = "true"
+        env["NO_BROWSER"] = "1"
+        return env
+    }
+
+    /// 决定本次执行是否需要先做 Google OAuth 端点联网预检（默认对真实 `agy` 开启，测试替身脚本跳过）
+    static func shouldRunPreflight(for binary: String,
+                                   env: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
+        if env["CROSSPET_AGY_FORCE_PREFLIGHT"] == "1" { return true }
+        if env["CROSSPET_AGY_SKIP_PREFLIGHT"] == "1" { return false }
+        if let rawOverride = env["CROSSPET_AGY_BIN"],
+           !rawOverride.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return false
+        }
+        return URL(fileURLWithPath: binary).lastPathComponent == "agy"
+    }
+
+    /// 轻量探测 `https://oauth2.googleapis.com/` 是否可连（跟随系统路由与代理，3 秒超时，强制新建连接）。
+    /// 只要收到任意 HTTP 响应（如 404/405）即证明 DNS + TLS + 代理链路通畅；断网或刚唤醒隧道未就绪时直接拦截，避免 `agy` 超时后弹出浏览器登录页。
+    private static func defaultPreflightOAuth(completion: @escaping (Bool) -> Void) {
+        guard let url = URL(string: "https://oauth2.googleapis.com/") else {
+            completion(false)
+            return
+        }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 3.0
+        cfg.timeoutIntervalForResource = 3.5
+        cfg.waitsForConnectivity = false
+        cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        cfg.httpMaximumConnectionsPerHost = 1
+        let session = URLSession(configuration: cfg)
+        var req = URLRequest(url: url)
+        req.httpMethod = "HEAD"
+        req.timeoutInterval = 3.0
+        req.setValue("close", forHTTPHeaderField: "Connection")
+        let task = session.dataTask(with: req) { _, response, error in
+            session.finishTasksAndInvalidate()
+            completion(error == nil && (response as? HTTPURLResponse) != nil)
+        }
+        task.resume()
     }
 
     /// 递归列出某进程的全部子孙 pid（上限 256 个，防异常进程树）
@@ -48,6 +99,7 @@ enum AgyQuotaSource {
         queue.sync {
             cachedBinary = nil
             missingUntil = .distantPast
+            _preflightProbe = nil
         }
     }
 
@@ -61,6 +113,7 @@ enum AgyQuotaSource {
                            arguments: [String],
                            timeout: TimeInterval,
                            maxBytes: Int = maxOutputBytes,
+                           environment: [String: String]? = nil,
                            onCleanup: (() -> Void)? = nil,
                            done: @escaping (RunResult) -> Void) {
         var fds: [Int32] = [-1, -1]
@@ -89,6 +142,7 @@ enum AgyQuotaSource {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: executable)
         p.arguments = arguments
+        if let environment { p.environment = environment }
         p.standardInput = FileHandle.nullDevice
         p.standardOutput = writeHandle
         p.standardError = FileHandle.nullDevice
@@ -383,32 +437,61 @@ enum AgyQuotaSource {
         }
 
         let cliTimeoutSecs = max(1, Int(timeout.rounded(.down)) - 3)
-        runBounded(
-            executable: binary,
-            arguments: ["--print", "/usage", "--output-format", "json", "--print-timeout", "\(cliTimeoutSecs)s"],
-            timeout: timeout,
-            maxBytes: maxBytes,
-            onCleanup: {
-                activeQuery = false
-                if let onIdle {
-                    DispatchQueue.global(qos: .utility).async { onIdle() }
+        let launchCLI = {
+            runBounded(
+                executable: binary,
+                arguments: ["--print", "/usage", "--output-format", "json", "--print-timeout", "\(cliTimeoutSecs)s"],
+                timeout: timeout,
+                maxBytes: maxBytes,
+                environment: nonInteractiveEnvironment(),
+                onCleanup: {
+                    activeQuery = false
+                    if let onIdle {
+                        DispatchQueue.global(qos: .utility).async { onIdle() }
+                    }
+                }
+            ) { res in
+                let ms = Int(Date().timeIntervalSince(started) * 1000)
+                if let err = res.error {
+                    done(nil, err, ms)
+                    return
+                }
+                guard res.exitCode == 0 else {
+                    done(nil, "额度同步失败", ms)
+                    return
+                }
+                guard let obj = extractJSON(from: res.data) else {
+                    done(nil, "未返回有效额度数据", ms)
+                    return
+                }
+                done(obj, nil, ms)
+            }
+        }
+
+        let customProbe = queue.sync { _preflightProbe }
+        if customProbe != nil || shouldRunPreflight(for: binary) {
+            let probe = customProbe ?? defaultPreflightOAuth
+            var handled = false
+            probe { reachable in
+                let shouldProceed: Bool = queue.sync {
+                    guard !handled else { return false }
+                    handled = true
+                    if !reachable { activeQuery = false }
+                    return true
+                }
+                guard shouldProceed else { return }
+                if reachable {
+                    launchCLI()
+                } else {
+                    let ms = Int(Date().timeIntervalSince(started) * 1000)
+                    DispatchQueue.global(qos: .utility).async {
+                        done(nil, "等待网络恢复", ms)
+                        onIdle?()
+                    }
                 }
             }
-        ) { res in
-            let ms = Int(Date().timeIntervalSince(started) * 1000)
-            if let err = res.error {
-                done(nil, err, ms)
-                return
-            }
-            guard res.exitCode == 0 else {
-                done(nil, "额度同步失败", ms)
-                return
-            }
-            guard let obj = extractJSON(from: res.data) else {
-                done(nil, "未返回有效额度数据", ms)
-                return
-            }
-            done(obj, nil, ms)
+        } else {
+            launchCLI()
         }
     }
 

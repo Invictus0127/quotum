@@ -608,9 +608,32 @@ extension App {
         agyPendingFollowUpWhy = why
     }
 
+    /// 电脑刚唤醒时 Wi-Fi 与代理隧道通常需要数秒重建：先零开销同步本地缓存并刷新到期展示，
+    /// 延迟 `delay` 秒再尝试 `agy` 补齐，避免断网瞬间刷新令牌超时触发浏览器交互登录。
+    func scheduleAntigravityPostWakeRefresh(delay: TimeInterval = App.agyWakeQuietInterval, now: Date = Date()) {
+        let target = now.addingTimeInterval(max(0, delay))
+        if target > agyWakeQuietUntil { agyWakeQuietUntil = target }
+        agyWakeWorkItem?.cancel()
+        agyWakeWorkItem = nil
+        purgeExpiredQuotaDisplay(now: now)
+        _ = syncAntigravityFromPowertoolsCache(now: now)
+        guard delay > 0 else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.agyWakeWorkItem = nil
+            guard !self.screensAsleep else { return }
+            self.agyNextRetryAt = .distantPast
+            self.refreshAntigravityQuota(.now)
+        }
+        agyWakeWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
     func refreshAntigravityQuota(_ why: AgyWhy = .now, timeout: TimeInterval = 25, now: Date = Date()) {
         guard defaults.bool(forKey: "agyQuota") else { return }
         if why == .tick && screensAsleep { return }
+        if agyWakeQuietUntil > now.addingTimeInterval(120) { agyWakeQuietUntil = now }
+        if why == .tick && now < agyWakeQuietUntil { return }
         if agyInFlight || AgyQuotaSource.isBusy {
             // 仅主动/切号/轮次结束合并记一次补偿刷新，等进程完全退出回收后由 onIdle 按原触发原因评估，不丢失也不绕过退避
             if why == .turnEnd || why == .now { enqueueAgyFollowUp(why) }
@@ -881,11 +904,11 @@ extension App {
         updateMenuQuotas(updates, now: now)
 
         if quota != nil {
-            // 按提交后的实际可用窗口决定下次重试时间：缺报按 5 分钟冷却，其他已过期清除/缺窗按 2 分钟冷却，避免每 30 秒 tick 连续冷启动
-            if !newNotReported.isEmpty {
-                agyNextRetryAt = now.addingTimeInterval(300)
-            } else if antigravityNeedsRecovery(now: now) {
-                agyNextRetryAt = now.addingTimeInterval(120)
+            // 按提交后的实际可用窗口决定下次重试时间：CLI 刚刚成功返回但仍有缺报/待重置窗口时，
+            // 遵循与正常健康节流一致的 5 分钟（活跃）/ 15 分钟（空闲）冷却，避免因后端长期返回 1970 占位时间导致每 2 分钟反复冷启动
+            if !newNotReported.isEmpty || antigravityNeedsRecovery(now: now) {
+                let busy = agyBusyAt.map { now.timeIntervalSince($0) < 600 } ?? false
+                agyNextRetryAt = now.addingTimeInterval(busy ? 300 : 900)
             } else {
                 agyNextRetryAt = .distantPast
             }
