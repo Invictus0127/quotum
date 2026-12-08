@@ -77,6 +77,36 @@ class HookDataflowTest(unittest.TestCase):
         self.run_hook({"hook_event_name": "UserPromptSubmit", "session_id": "s1"})
         self.assertIn("不打开", (self.state / "autostart.txt").read_text(encoding="utf-8-sig"))
 
+    @unittest.skipIf(os.name == "nt", "POSIX flock semantics")
+    def test_ensure_pet_detects_held_instance_lock_when_pid_missing(self):
+        # 即使 /tmp/crosspet/pet.pid 被系统删掉，只要运行中的 CrossPet 仍持有 instance.lock 的排他 flock，
+        # 钩子也必须识别为「已经在跑」，绝不反复执行 open -g 触发误弹窗
+        import fcntl
+        (self.data / "ai-autostart-off").unlink()
+        lock_path = self.data / "instance.lock"
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertFalse((self.state / "pet.pid").exists())
+            result = subprocess.run([sys.executable, str(HOOK), "--ensure"],
+                                    capture_output=True, text=True, env=self.env, timeout=10)
+            self.assertEqual((result.returncode, result.stderr), (0, ""))
+            self.assertIn("已经在跑", (self.state / "autostart.txt").read_text(encoding="utf-8"))
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    @unittest.skipIf(os.name == "nt", "POSIX flock semantics")
+    def test_ensure_pet_falls_back_to_pid_when_lock_unlocked(self):
+        # 仅存在未持锁的旧 instance.lock 时不应误判；保留 pet.pid 兜底判断
+        (self.data / "ai-autostart-off").unlink()
+        (self.data / "instance.lock").write_text("999999\n", encoding="utf-8")
+        (self.state / "pet.pid").write_text(str(os.getpid()), encoding="utf-8")
+        result = subprocess.run([sys.executable, str(HOOK), "--ensure"],
+                                capture_output=True, text=True, env=self.env, timeout=10)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertIn("已经在跑", (self.state / "autostart.txt").read_text(encoding="utf-8"))
+
     @unittest.skipUnless(os.name == "nt", "Windows file-sharing semantics")
     def test_transient_state_reader_does_not_fail_the_observer(self):
         # The native UI may hold the previous state open while a hook replaces it.

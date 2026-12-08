@@ -79,10 +79,41 @@ extension App {
         if on { try? FileManager.default.removeItem(at: aiAutostartOffFlag) }
         else { try? Data().write(to: aiAutostartOffFlag) }
     }
+    static let pidRefreshInterval: TimeInterval = 6 * 3600
+
+    /// 维护 `/tmp/crosspet/pet.pid`：macOS 会定期清理 `/tmp` 里几天没动过的文件，
+    /// 如果启动写一次后长期不退出，`pet.pid` 会被系统删掉导致 AI 钩子误判 CrossPet 没在跑。
+    /// 运行期发现缺失、PID 不匹配或距上次刷新满 6 小时时自动重写并刷新 mtime。
+    @discardableResult
+    static func ensurePidFile(at pidURL: URL, pid: Int32, lastTouchedAt: Date,
+                              force: Bool = false, now: Date = Date(),
+                              refreshInterval: TimeInterval = pidRefreshInterval) -> Bool {
+        let expected = String(pid)
+        if !force, now.timeIntervalSince(lastTouchedAt) < refreshInterval,
+           let content = try? String(contentsOf: pidURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+           content == expected {
+            return false
+        }
+        try? FileManager.default.createDirectory(at: pidURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        do {
+            try expected.write(to: pidURL, atomically: true, encoding: .utf8)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    func ensurePidFile(force: Bool = false, now: Date = Date()) {
+        let pidURL = stateDir.appendingPathComponent("pet.pid")
+        let pid = ProcessInfo.processInfo.processIdentifier
+        if Self.ensurePidFile(at: pidURL, pid: pid, lastTouchedAt: lastPidEnsureAt, force: force, now: now) {
+            lastPidEnsureAt = now
+        }
+    }
+
     func markLaunched() {
         try? FileManager.default.removeItem(at: userQuitFlag)
-        try? FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
-        try? String(ProcessInfo.processInfo.processIdentifier).write(to: stateDir.appendingPathComponent("pet.pid"), atomically: true, encoding: .utf8)
+        ensurePidFile(force: true)
     }
     func applicationWillTerminate(_ note: Notification) {
         let pidURL = stateDir.appendingPathComponent("pet.pid")

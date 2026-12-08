@@ -178,6 +178,7 @@ struct StatusMenuTest {
         checkPowertoolsCacheAndAgyTickThrottle()
         checkPersistenceRetryIdentityAndLockScenarios()
         checkAgyPreflightWakeQuietAndCooldown()
+        checkPidFileHealingAndReopenGuard()
 
         preferences(gemini: false, codex: true, hidden: false)
         app.updateMenuQuota(.geminiWeekly, remaining: 0.85)
@@ -1507,5 +1508,41 @@ struct StatusMenuTest {
         wakeApp.applyAntigravityQuota(parsed, state: .ok, note: "", gen: wakeApp.agyRequestGen, why: .tick, cliStartedAt: tNow, now: tNow)
         precondition(abs(wakeApp.agyNextRetryAt.timeIntervalSince(tNow) - 300) < 1.0,
                      "busy post-success recovery cooldown should be 300s, got \(wakeApp.agyNextRetryAt.timeIntervalSince(tNow))")
+    }
+
+    /// 回归测试：防止 /tmp/crosspet/pet.pid 被系统清理后，AI 钩子反复执行 open -g 触发额度浮窗自动弹出
+    @MainActor
+    static func checkPidFileHealingAndReopenGuard() {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("crosspet-pidheal-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let pidURL = tmp.appendingPathComponent("nested/pet.pid")
+        let pid: Int32 = 42424
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+
+        // 1. 首次写入创建缺失目录与 pet.pid
+        precondition(App.ensurePidFile(at: pidURL, pid: pid, lastTouchedAt: .distantPast, force: true, now: t0))
+        precondition((try? String(contentsOf: pidURL, encoding: .utf8)) == "\(pid)")
+
+        // 2. 6 小时内且内容一致时跳过冗余写盘
+        precondition(!App.ensurePidFile(at: pidURL, pid: pid, lastTouchedAt: t0, now: t0.addingTimeInterval(600)))
+
+        // 3. 模拟 macOS /tmp 定期清理删掉 pet.pid：下次校验立即自愈重建
+        try! FileManager.default.removeItem(at: pidURL)
+        precondition(App.ensurePidFile(at: pidURL, pid: pid, lastTouchedAt: t0, now: t0.addingTimeInterval(630)))
+        precondition((try? String(contentsOf: pidURL, encoding: .utf8)) == "\(pid)")
+
+        // 4. 内容被写成旧 PID 时立即纠正
+        try! "99999".write(to: pidURL, atomically: true, encoding: .utf8)
+        precondition(App.ensurePidFile(at: pidURL, pid: pid, lastTouchedAt: t0, now: t0.addingTimeInterval(660)))
+        precondition((try? String(contentsOf: pidURL, encoding: .utf8)) == "\(pid)")
+
+        // 5. 超过 6 小时定期重写刷新 mtime，防止 /tmp 清理器选中它
+        precondition(App.ensurePidFile(at: pidURL, pid: pid, lastTouchedAt: t0, now: t0.addingTimeInterval(App.pidRefreshInterval + 1)))
+
+        // 6. reopen 过滤：后台静默拉起（open -g，isActive=false）绝不弹额度面板；前台双击（isActive=true）允许弹出
+        precondition(!App.shouldShowPopoverOnReopen(isActive: false))
+        precondition(App.shouldShowPopoverOnReopen(isActive: true))
     }
 }

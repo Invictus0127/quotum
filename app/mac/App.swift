@@ -92,6 +92,7 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     var powertoolsQuotaFingerprint: PowertoolsQuotaCache.FileFingerprint?
     var agyVerifiedIdentity: PowertoolsQuotaCache.AccountIdentity?
     static let reopenNotification = Notification.Name("io.github.crosspet.reopen")
+    var lastPidEnsureAt = Date.distantPast         // 最近一次写入/刷新 /tmp/crosspet/pet.pid 的时刻
     var agyIdentityBadSince: Date?                 // 已验证身份后时间线首次读坏/消失的时刻（去抖：agy-powertools 非原子写入会读到半截文件）
     var hasPowertoolsLastScope = false
     var powertoolsLastScope: String?
@@ -339,8 +340,16 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         runningTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.pushRunning() }
     }
 
-    /// 在访达 / 启动台里再次点开正在运行的 CrossPet：弹出额度面板
+    /// 仅在前台激活打开（访达 / 启动台 / 聚焦搜索双击）时弹出额度面板；
+    /// 后台静默拉起（如 AI 钩子执行 `open -g -b io.github.crosspet`）时 App 未激活，不弹面板、不抢焦点。
+    static func shouldShowPopoverOnReopen(isActive: Bool) -> Bool {
+        isActive
+    }
+
+    /// 在访达 / 启动台里再次点开正在运行的 CrossPet：弹出额度面板；后台静默拉起则只补齐 pet.pid
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        ensurePidFile()
+        guard Self.shouldShowPopoverOnReopen(isActive: sender.isActive) else { return false }
         handleReopenRequest()
         return false
     }
@@ -381,6 +390,7 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate {
                     self.agyWakeWorkItem?.cancel()
                     self.agyWakeWorkItem = nil
                 } else if wasAsleep {
+                    self.ensurePidFile()
                     self.scheduleAntigravityPostWakeRefresh()
                     self.refreshCodexQuota(.now)
                 }
@@ -395,6 +405,7 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         syncPetTimers()
         quotaTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             guard let self else { return }
+            self.ensurePidFile()
             self.updateStatusBarButton()
             self.purgeExpiredQuotaDisplay()
             self.refreshCodexQuota(.tick)
@@ -409,6 +420,7 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             // 系统唤醒晚于亮屏通知到达时顺延静默窗口，确保 Wi-Fi 与代理隧道完全恢复后再尝试 agy
+            self.ensurePidFile()
             self.scheduleAntigravityPostWakeRefresh()
             DispatchQueue.main.asyncAfter(deadline: .now() + 30) { self.checkForUpdate(manual: false) }   // 等网络连上
         }

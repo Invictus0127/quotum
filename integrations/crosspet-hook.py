@@ -197,6 +197,33 @@ def app_started_at():
     return now - procs[pid][1], (name.split(".app/")[0].rsplit("/", 1)[-1] if ".app/" in name else name.rsplit("/", 1)[-1])
 
 
+def pet_lock_held(data: Path) -> bool:
+    """macOS 持久单实例锁探测：/tmp/crosspet/pet.pid 可能被系统定期清理，
+    运行中的 CrossPet 始终对 Application Support/CrossPet/instance.lock 持有排他 flock；
+    这里用只读共享非阻塞锁（LOCK_SH | LOCK_NB）探测，不与并发钩子互斥，也不依赖易失 /tmp 文件。"""
+    lock_path = data / "instance.lock"
+    if not lock_path.exists():
+        return False
+    import errno
+    import fcntl
+    fd = None
+    try:
+        fd = os.open(str(lock_path), os.O_RDONLY)
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    except OSError as e:
+        return e.errno in (errno.EWOULDBLOCK, errno.EAGAIN)
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def ensure_pet() -> str:
     """返回这次的结果（写进 <状态目录>/autostart.txt，排查「为什么没出来」用）"""
     data = app_data
@@ -238,6 +265,8 @@ def ensure_pet() -> str:
         subprocess.Popen([str(explorer), str(exe)], creationflags=detached, **quiet)
         return fresh_note + "已打开（由资源管理器打开）"
     else:
+        if pet_lock_held(data):
+            return "已经在跑"
         try:
             os.kill(int((state_dir / "pet.pid").read_text().strip()), 0)
             return "已经在跑"
