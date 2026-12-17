@@ -1,11 +1,8 @@
-import Carbon
 import Cocoa
 import ServiceManagement
-import WebKit
 
 extension App: NSMenuDelegate, NSPopoverDelegate {
-    // MARK: 菜单栏实时额度与快捷控制
-    // 顶部菜单栏直接显示实时剩余额度，单击展开克制清晰的进度条详情卡片，右键打开完整桌宠菜单。
+    // MARK: 纯原生菜单栏实时额度与快捷控制
 
     func setupStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -23,12 +20,10 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
 
     @objc func statusItemClicked(_ sender: NSStatusBarButton) {
         let event = NSApp.currentEvent
-        let fullMenu = event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true
-        if fullMenu {
+        let openMenu = event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true
+        if openMenu {
             quotaPopover?.performClose(nil)
-            refreshAntigravityQuota(.menuOpen)
-            refreshCodexQuota(.tick)
-            statusItem?.menu = buildStatusMenu(full: true)
+            statusItem?.menu = buildStatusMenu()
             sender.performClick(nil)
             return
         }
@@ -60,19 +55,17 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
     func ensureQuotaPopover() -> NSPopover {
         if let popover = quotaPopover { return popover }
         let view = QuotaPopoverView(
-            onTogglePet: { [weak self] in
-                guard let self else { return }
-                self.quotaPopover?.performClose(nil)
-                if self.userHidden || self.hiddenForFullscreen {
-                    self.bringToFront()
-                } else {
-                    self.toggleHidden()
-                }
+            onRefreshNow: { [weak self] in
+                self?.refreshAllNow()
             },
-            onOpenSettings: { [weak self] in
+            onOpenPreferences: { [weak self] in
                 guard let self else { return }
                 self.quotaPopover?.performClose(nil)
-                self.openSettings()
+                self.openPreferences()
+            },
+            onQuit: { [weak self] in
+                self?.quotaPopover?.performClose(nil)
+                self?.quit()
             }
         )
         let controller = NSViewController()
@@ -94,55 +87,52 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
         if statusItem?.menu === menu { statusItem?.menu = nil }
     }
 
-    func buildStatusMenu(full: Bool) -> NSMenu {
+    /// 精简右键菜单：立即刷新、各平台显示开关、开机自动启动、偏好设置…、退出。
+    func buildStatusMenu() -> NSMenu {
         let menu = NSMenu()
         menu.delegate = self
-        if #available(macOS 14, *) {
-            menu.addItem(.sectionHeader(title: "剩余额度"))
-        } else {
-            menu.addItem(withTitle: "剩余额度", action: nil, keyEquivalent: "")
-        }
-        let windows = enabledQuotaWindows()
-        if windows.isEmpty {
-            menu.addItem(withTitle: "尚未开启额度显示", action: nil, keyEquivalent: "")
-        }
-        for window in windows {
-            let row = menu.addItem(withTitle: "", action: nil, keyEquivalent: "")
-            row.identifier = NSUserInterfaceItemIdentifier(window.rawValue)
-            row.title = window.title(for: menuQuotaReadings[window])
-        }
+
+        add(menu, "立即刷新", #selector(refreshAllNow))
         menu.addItem(.separator())
-        add(menu, userHidden || hiddenForFullscreen ? "显示桌宠" : "将桌宠带到最前", #selector(bringToFront))
-        if full {
-            if characterIds.isEmpty { loadCharacters() }
-            populatePetMenu(menu)
-        } else {
-            if !userHidden { add(menu, "隐藏桌宠", #selector(toggleHidden)) }
-            add(menu, "设置…", #selector(openSettings))
-        }
+
+        let geminiItem = add(menu, "显示 Gemini 额度", #selector(toggleGeminiQuota))
+        geminiItem.state = geminiQuotaEnabled ? .on : .off
+
+        let claudeItem = add(menu, "显示 Claude 额度", #selector(toggleClaudeQuota))
+        claudeItem.state = claudeQuotaEnabled ? .on : .off
+
+        let gptItem = add(menu, "显示 GPT 额度", #selector(toggleGPTQuota))
+        gptItem.state = gptQuotaEnabled ? .on : .off
+
+        menu.addItem(.separator())
+
+        let loginItem = add(menu, "开机自动启动", #selector(toggleLogin))
+        loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+
+        add(menu, "偏好设置…", #selector(openPreferences))
+        menu.addItem(.separator())
+        add(menu, "退出", #selector(quit))
         return menu
     }
 
     func enabledQuotaWindows() -> [MenuQuotaWindow] {
-        MenuQuotaWindow.allCases.filter { defaults.bool(forKey: $0.preference) }
+        MenuQuotaWindow.allCases.filter { $0.isEnabled() }
     }
 
-    /// 单个窗口更新入口（兼容测试与单来源回调）
     func updateMenuQuota(_ window: MenuQuotaWindow, remaining: Double?, resetsAt: Date? = nil, sampledAt: Date = Date(), stale: Bool = false, now: Date = Date()) {
         updateMenuQuotas([(window, remaining, resetsAt, sampledAt, stale)], now: now)
     }
 
-    /// 批量提交多窗口更新，合并为一次状态栏与弹层重绘。
     func updateMenuQuotas(_ updates: [(window: MenuQuotaWindow, remaining: Double?, resetsAt: Date?, sampledAt: Date, stale: Bool)], now: Date = Date()) {
         for item in updates {
             let window = item.window
-            if !defaults.bool(forKey: window.preference) {
+            if !window.isEnabled() {
                 menuQuotaReadings[window] = nil
-            } else if let remaining = item.remaining, remaining.isFinite, (0...1).contains(remaining) {
-                let candidate = MenuQuotaReading(remaining: remaining, resetsAt: item.resetsAt, sampledAt: item.sampledAt, stale: item.stale)
+            } else if let remaining = item.remaining, remaining.isFinite {
+                let clamped = max(0.0, min(1.0, remaining))
+                let candidate = MenuQuotaReading(remaining: clamped, resetsAt: item.resetsAt, sampledAt: item.sampledAt, stale: item.stale)
                 menuQuotaReadings[window] = candidate.rolledOver(now: now)
             } else if item.stale {
-                // 本次没拿到：保留上次读数并标「上次确认」（过了重置时间则按满额继续显示），绝不清空成 --
                 if var existing = menuQuotaReadings[window]?.rolledOver(now: now) {
                     existing.stale = true
                     menuQuotaReadings[window] = existing
@@ -150,7 +140,6 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
             } else {
                 menuQuotaReadings[window] = nil
             }
-            updateOpenQuotaRow(window, now: now)
         }
         updateStatusBarButton(now: now)
         if quotaPopover?.isShown == true {
@@ -170,9 +159,9 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
             button.toolTip = "剩余周额度：\(summary)"
             button.setAccessibilityLabel("剩余周额度 \(summary)")
         } else {
-            // 尚无任何有效周额度或开关全关时兜底显示轻量占位图标，避免菜单栏入口不可见
             let symbolConfig = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)
-            let fallback = NSImage(systemSymbolName: "pawprint.fill", accessibilityDescription: "CrossPet")?
+            let fallback = (NSImage(systemSymbolName: "gauge.with.dots.needle.67percent", accessibilityDescription: "CrossPet")
+                ?? NSImage(systemSymbolName: "chart.bar.fill", accessibilityDescription: "CrossPet"))?
                 .withSymbolConfiguration(symbolConfig)
             fallback?.isTemplate = true
             button.image = fallback
@@ -187,34 +176,16 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
         guard let view = quotaPopoverView else { return }
         guard force || quotaPopover?.isShown == true else { return }
         let enabled = enabledQuotaWindows()
-        let petHidden = userHidden || hiddenForFullscreen
         view.update(windows: enabled,
                     readings: menuQuotaReadings,
-                    petHidden: petHidden,
                     agySyncState: agySyncState,
+                    gptSyncState: gptSyncState,
                     agyNotReported: agyNotReportedWindows,
                     now: now)
         let fitting = view.fittingSize
         if fitting.width > 0, fitting.height > 0 {
-            quotaPopover?.contentSize = NSSize(width: 288, height: fitting.height)
+            quotaPopover?.contentSize = NSSize(width: 300, height: fitting.height)
         }
-    }
-
-    func updateOpenQuotaRow(_ window: MenuQuotaWindow, now: Date = Date()) {
-        guard let row = statusItem?.menu?.items.first(where: { $0.identifier?.rawValue == window.rawValue }) else { return }
-        row.title = window.title(for: menuQuotaReadings[window], now: now)
-    }
-
-    /// 叫到最前面：在当前屏幕看不见（被拖出屏幕、换了显示器）就先回到右下角
-    @objc func bringToFront() {
-        userHidden = false
-        ensurePetWindow()
-        guard let panel else { return }
-        let visible = NSScreen.screens.contains { $0.visibleFrame.intersects(panel.frame.insetBy(dx: 40, dy: 40)) }
-        if !visible { resetPosition() }
-        fullscreenOverride = true; hiddenForFullscreen = false   // 你主动叫她：全屏时也出来（切换空间 / 前台程序后再按规则收起来）
-        panel.orderFrontRegardless()
-        js("handleClick('pat')")
     }
 
     @discardableResult
@@ -225,102 +196,66 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
         return item
     }
 
-    @objc func pat() { js("handleClick('pat')") }
-    @objc func poke() { js("handleClick('poke')") }
-    @objc func egg() { js("playEgg(true)") }
-    @objc func askReset() { js("askReset()") }
+    // MARK: 各平台显示开关
 
-    /// 右键「换角色」里点的那项：representedObject 是「角色|衣服」（衣服空 = 没有别的衣服，或原版）
-    @objc func switchCharacter(_ sender: NSMenuItem) {
-        guard let v = sender.representedObject as? String else { return }
-        let parts = v.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
-        guard let id = parts.first, characterIds.contains(id) else { return }
-        let skin = parts.count > 1 ? parts[1] : ""
-        if skinChoices[id]?.isEmpty == false {
-            guard skin.isEmpty || skinChoices[id]?.contains(where: { $0.id == skin }) == true else { return }
-            wear(id, skin)
-            switchTo(id, why: "skin", via: skin)
-        } else {
-            switchTo(id, why: "manual", via: "menu")
-        }
-        pushSettings()
+    @objc func toggleGeminiQuota() {
+        setGeminiQuota(!geminiQuotaEnabled)
     }
 
-    /// 换衣服（皮肤）：记下来，重新载入立绘；正在显示的就是她的话马上换上
-    func wear(_ id: String, _ skin: String) {
-        var skins = defaults.dictionary(forKey: "skins") as? [String: String] ?? [:]
-        guard (skins[id] ?? "") != skin else { return }
-        if skin.isEmpty { skins.removeValue(forKey: id) } else { skins[id] = skin }
-        defaults.set(skins, forKey: "skins")
-        loadCharacters()
-        js("refreshLook(\(quote(id)))")
-        companionsJS("refreshLook(\(quote(id)))")   // 额外那只是这个角色：也换上
-        pushSettings()   // 设置页开着（角色页的衣服卡）时高亮跟着变：按时段自动换衣服也走这里
-    }
-
-    @objc func rename() {
-        guard let id = currentId ?? characterIds.first else { return }
-        let alert = NSAlert()
-        alert.messageText = "给 \(displayNames[id] ?? id) 改名"
-        alert.informativeText = "留空则恢复默认名字。"
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
-        field.stringValue = displayNames[id] ?? ""
-        alert.accessoryView = field
-        alert.addButton(withTitle: "好")
-        alert.addButton(withTitle: "取消")
-        NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        var names = defaults.dictionary(forKey: "names") as? [String: String] ?? [:]
-        let value = field.stringValue.trimmingCharacters(in: .whitespaces)
-        if value.isEmpty { names.removeValue(forKey: id) } else { names[id] = value }
-        defaults.set(names, forKey: "names")
-        loadCharacters()
-        js("setName(\(quote(id)), \(quote(displayNames[id] ?? id)))")
-        companionsJS("setName(\(quote(id)), \(quote(displayNames[id] ?? id)))")
-    }
-
-    @objc func toggleAntigravityQuota() {
-        let on = !defaults.bool(forKey: "agyQuota")
-        defaults.set(on, forKey: "agyQuota")
-        agyRequestGen &+= 1
-        agyConsecutiveFailures = 0
-        agyNextRetryAt = .distantPast
-        agyNotReportedWindows.removeAll()
-        if on {
-            agySyncState = .idle
-            updateStatusBarButton()
-            refreshAntigravityQuota(.now)
-        } else {
-            agyPendingFollowUpWhy = nil
-            agySyncState = .idle
-            lastAgyRawQuota = nil
-            agyVerifiedIdentity = nil
-            hasPowertoolsLastScope = false
-            powertoolsLastScope = nil
-            updateMenuQuotas([
-                (.geminiFiveHour, nil, nil, Date(), false),
-                (.geminiWeekly, nil, nil, Date(), false),
-                (.claudeFiveHour, nil, nil, Date(), false),
-                (.claudeWeekly, nil, nil, Date(), false)
-            ])
-            quotaJS("gemini", "setQuota('gemini', null)")
-        }
-    }
-
-    /// 背景光晕：auto（跟着系统深浅色，深色模式下关）/ on / off
-    var auraMode: String { defaults.string(forKey: "auraMode") ?? "auto" }
-    @objc func setAura(_ sender: NSMenuItem) {
-        guard let mode = sender.representedObject as? String else { return }
-        defaults.set(mode, forKey: "auraMode")
-        js("setAuraMode(\(quote(mode)))")
-        companionsJS("setAuraMode(\(quote(mode)))")
+    @objc func toggleClaudeQuota() {
+        setClaudeQuota(!claudeQuotaEnabled)
     }
 
     @objc func toggleGPTQuota() {
-        let on = !defaults.bool(forKey: "gptQuota")
+        setGPTQuota(!gptQuotaEnabled)
+    }
+
+    func setGeminiQuota(_ on: Bool) {
+        let currentClaude = claudeQuotaEnabled
+        defaults.set(on, forKey: "geminiQuota")
+        defaults.set(currentClaude, forKey: "claudeQuota")
+        defaults.set(on || currentClaude, forKey: "agyQuota")
+        handleAntigravityToggleChanged(enabledWindowsChanged: [.geminiFiveHour, .geminiWeekly], turnedOn: on)
+        syncPreferencesWindow()
+    }
+
+    func setClaudeQuota(_ on: Bool) {
+        let currentGemini = geminiQuotaEnabled
+        defaults.set(currentGemini, forKey: "geminiQuota")
+        defaults.set(on, forKey: "claudeQuota")
+        defaults.set(currentGemini || on, forKey: "agyQuota")
+        handleAntigravityToggleChanged(enabledWindowsChanged: [.claudeFiveHour, .claudeWeekly], turnedOn: on)
+        syncPreferencesWindow()
+    }
+
+    private func handleAntigravityToggleChanged(enabledWindowsChanged: [MenuQuotaWindow], turnedOn: Bool) {
+        agyRequestGen &+= 1
+        agyConsecutiveFailures = 0
+        agyNextRetryAt = .distantPast
+        if turnedOn {
+            for w in enabledWindowsChanged { agyNotReportedWindows.remove(w) }
+            if agySyncState == .idle || agySyncState == .accountUnknown { agySyncState = .idle }
+            updateStatusBarButton()
+            refreshAntigravityQuota(.now)
+        } else {
+            for w in enabledWindowsChanged { agyNotReportedWindows.remove(w) }
+            updateMenuQuotas(enabledWindowsChanged.map { ($0, nil, nil, Date(), false) })
+            if !anyAntigravityQuotaEnabled {
+                agyPendingFollowUpWhy = nil
+                agySyncState = .idle
+                agyVerifiedIdentity = nil
+                hasPowertoolsLastScope = false
+                powertoolsLastScope = nil
+            }
+        }
+    }
+
+    func setGPTQuota(_ on: Bool) {
         defaults.set(on, forKey: "gptQuota")
         codexRequestGen &+= 1
         if on {
+            gptSyncState = .idle
+            restoreCachedGptQuota()
             updateStatusBarButton()
             if codexInFlight {
                 codexPendingFollowUp = true
@@ -329,12 +264,14 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
             }
         } else {
             codexPendingFollowUp = false
+            gptSyncState = .idle
+            codexNote = ""
             updateMenuQuotas([
                 (.codexFiveHour, nil, nil, Date(), false),
                 (.codexWeekly, nil, nil, Date(), false)
             ])
-            quotaJS("gpt", defaults.string(forKey: "sub2QuotaHost") != nil ? "setQuota('gpt', null)" : "setCodexQuota(null)")
         }
+        syncPreferencesWindow()
     }
 
     @objc func toggleLogin() {
@@ -343,23 +280,15 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
             else { try SMAppService.mainApp.register() }
         } catch {
             let alert = NSAlert()
-            alert.messageText = "设置失败"
-            alert.informativeText = "请把 CrossPet.app 放进「应用程序」文件夹后再试。\n\(error.localizedDescription)"
+            alert.messageText = "无法修改开机自启"
+            alert.informativeText = "请把 CrossPet.app 放入「应用程序」文件夹后再试。"
             alert.runModal()
         }
-    }
-
-    @objc func openCharacters() { NSWorkspace.shared.open(charactersDir) }
-    @objc func reload() { web?.reload() }
-    @objc func resetPosition() {
-        undock()
-        guard let panel, let screen = NSScreen.main?.visibleFrame else { return }
-        panel.setFrameOrigin(NSPoint(x: screen.maxX - panel.frame.width - 40, y: screen.minY + 100))
-        defaults.removeObject(forKey: "origin")
+        syncPreferencesWindow()
     }
 }
 
-// MARK: 极简实时额度卡片（原生按钮语义与深浅色自适应，无手动刷新按钮）
+// MARK: 纯原生实时额度卡片（苹果原生克制质感、深浅色自适应）
 
 final class QuotaPopoverView: NSView {
     private let headerTitle = NSTextField(labelWithString: "剩余额度")
@@ -367,15 +296,19 @@ final class QuotaPopoverView: NSView {
     private var liveDotColor: NSColor = .tertiaryLabelColor
     let freshnessLabel = NSTextField(labelWithString: "自动同步中")
     private let rowsStack = NSStackView()
-    private let emptyLabel = NSTextField(labelWithString: "尚未开启额度显示")
+    private let emptyLabel = NSTextField(labelWithString: "尚未开启任何平台额度显示")
     private let divider = NSView()
-    let togglePetButton: HoverActionButton
-    let settingsButton: HoverActionButton
+    let refreshButton: HoverActionButton
+    let preferencesButton: HoverActionButton
+    let quitButton: HoverActionButton
 
-    init(onTogglePet: @escaping () -> Void, onOpenSettings: @escaping () -> Void) {
-        self.togglePetButton = HoverActionButton(title: "显示桌宠", action: onTogglePet)
-        self.settingsButton = HoverActionButton(title: "设置…", action: onOpenSettings)
-        super.init(frame: NSRect(x: 0, y: 0, width: 288, height: 220))
+    init(onRefreshNow: @escaping () -> Void,
+         onOpenPreferences: @escaping () -> Void,
+         onQuit: @escaping () -> Void) {
+        self.refreshButton = HoverActionButton(title: "立即刷新", action: onRefreshNow)
+        self.preferencesButton = HoverActionButton(title: "偏好设置…", action: onOpenPreferences)
+        self.quitButton = HoverActionButton(title: "退出", action: onQuit)
+        super.init(frame: NSRect(x: 0, y: 0, width: 300, height: 220))
         setupLayout()
     }
 
@@ -383,7 +316,7 @@ final class QuotaPopoverView: NSView {
 
     private func setupLayout() {
         translatesAutoresizingMaskIntoConstraints = false
-        widthAnchor.constraint(equalToConstant: 288).isActive = true
+        widthAnchor.constraint(equalToConstant: 300).isActive = true
 
         headerTitle.font = .systemFont(ofSize: 12, weight: .semibold)
         headerTitle.textColor = .secondaryLabelColor
@@ -421,7 +354,12 @@ final class QuotaPopoverView: NSView {
         divider.wantsLayer = true
         divider.heightAnchor.constraint(equalToConstant: 1).isActive = true
 
-        let footer = NSStackView(views: [togglePetButton, NSView(), settingsButton])
+        let rightFooterGroup = NSStackView(views: [preferencesButton, quitButton])
+        rightFooterGroup.orientation = .horizontal
+        rightFooterGroup.alignment = .centerY
+        rightFooterGroup.spacing = 4
+
+        let footer = NSStackView(views: [refreshButton, NSView(), rightFooterGroup])
         footer.orientation = .horizontal
         footer.alignment = .centerY
         footer.translatesAutoresizingMaskIntoConstraints = false
@@ -463,8 +401,8 @@ final class QuotaPopoverView: NSView {
 
     func update(windows: [MenuQuotaWindow],
                 readings: [MenuQuotaWindow: MenuQuotaReading],
-                petHidden: Bool,
                 agySyncState: App.AgySyncState,
+                gptSyncState: App.GptSyncState = .idle,
                 agyNotReported: Set<MenuQuotaWindow> = [],
                 now: Date = Date()) {
         for v in rowsStack.arrangedSubviews {
@@ -475,16 +413,19 @@ final class QuotaPopoverView: NSView {
             rowsStack.addArrangedSubview(emptyLabel)
         } else {
             var addedAgyGroup = false
+            var addedGptSeparator = false
             for window in windows {
-                if !window.isAntigravity && addedAgyGroup {
+                if !window.isAntigravity && addedAgyGroup && !addedGptSeparator {
                     let sep = PopoverGroupSeparator()
                     rowsStack.addArrangedSubview(sep)
                     sep.widthAnchor.constraint(equalTo: rowsStack.widthAnchor).isActive = true
+                    addedGptSeparator = true
                 }
                 if window.isAntigravity { addedAgyGroup = true }
                 let row = QuotaRowView(window: window,
                                        reading: readings[window],
                                        agySyncState: agySyncState,
+                                       gptSyncState: gptSyncState,
                                        notReported: agyNotReported.contains(window),
                                        now: now)
                 rowsStack.addArrangedSubview(row)
@@ -493,59 +434,88 @@ final class QuotaPopoverView: NSView {
         }
 
         let validReadings = windows.compactMap { w -> MenuQuotaReading? in
-            guard let r = readings[w]?.rolledOver(now: now) else { return nil }
-            return r
+            readings[w]?.rolledOver(now: now)
         }
         let freshReadings = validReadings.filter { !$0.stale }
         let staleReadings = validReadings.filter { $0.stale }
         let missingCount = windows.count - validReadings.count
-        // 只开了 GPT 时，不拿 Antigravity 的同步状态写文案
-        let syncState: App.AgySyncState = windows.contains(where: { $0.isAntigravity }) ? agySyncState : .idle
 
-        if !windows.isEmpty && missingCount == 0 && staleReadings.isEmpty {
+        let hasAgy = windows.contains(where: { $0.isAntigravity })
+        let hasGpt = windows.contains(where: { !$0.isAntigravity })
+        let agyEffective: App.AgySyncState = hasAgy ? agySyncState : .idle
+        let gptEffective: App.GptSyncState = hasGpt ? gptSyncState : .idle
+
+        let anySyncing = agyEffective == .syncing || gptEffective == .syncing
+        let gptErrorMsg: String? = {
+            if case .failed(let msg) = gptEffective { return msg }
+            return nil
+        }()
+        let agyError: Bool = {
+            switch agyEffective {
+            case .failed, .binaryMissing, .accountUnknown: return true
+            default: return false
+            }
+        }()
+
+        if windows.isEmpty {
+            liveDotColor = .tertiaryLabelColor
+            freshnessLabel.stringValue = "未开启监控"
+        } else if missingCount == 0 && staleReadings.isEmpty && !anySyncing && gptErrorMsg == nil && !agyError {
             liveDotColor = .systemGreen
-            // 取最旧的那条：只要有一项不是刚更新的，就不显示「刚刚更新」
             let oldestSample = freshReadings.map(\.sampledAt).min() ?? now
             let secs = max(0, Int(now.timeIntervalSince(oldestSample)))
             if secs < 45 { freshnessLabel.stringValue = "刚刚更新" }
             else if secs < 3600 { freshnessLabel.stringValue = "\(max(1, secs / 60)) 分钟前" }
             else { freshnessLabel.stringValue = "\(secs / 3600) 小时前" }
         } else if validReadings.isEmpty {
-            switch syncState {
-            case .syncing:
+            if anySyncing {
                 liveDotColor = .tertiaryLabelColor
-                freshnessLabel.stringValue = "自动同步中"
-            case .failed:
+                freshnessLabel.stringValue = "正在同步…"
+            } else if let gptErr = gptErrorMsg, !hasAgy {
                 liveDotColor = .systemOrange
-                freshnessLabel.stringValue = "同步超时，稍后重试"
-            case .accountUnknown:
-                liveDotColor = .systemOrange
-                freshnessLabel.stringValue = "正在确认当前账号"
-            case .binaryMissing:
-                liveDotColor = .systemOrange
-                freshnessLabel.stringValue = "未找到命令行"
-            case .idle, .ok:
-                liveDotColor = .tertiaryLabelColor
-                freshnessLabel.stringValue = "等待同步"
+                freshnessLabel.stringValue = gptErr
+            } else {
+                switch agyEffective {
+                case .failed:
+                    liveDotColor = .systemOrange
+                    freshnessLabel.stringValue = "同步受阻，稍后重试"
+                case .accountUnknown:
+                    liveDotColor = .systemOrange
+                    freshnessLabel.stringValue = "正在确认当前账号"
+                case .binaryMissing:
+                    liveDotColor = .systemOrange
+                    freshnessLabel.stringValue = "未找到 Antigravity"
+                default:
+                    if let gptErr = gptErrorMsg {
+                        liveDotColor = .systemOrange
+                        freshnessLabel.stringValue = gptErr
+                    } else {
+                        liveDotColor = .tertiaryLabelColor
+                        freshnessLabel.stringValue = "等待同步"
+                    }
+                }
             }
         } else if missingCount > 0 {
             liveDotColor = .systemOrange
-            switch syncState {
-            case .syncing: freshnessLabel.stringValue = "部分窗口同步中"
-            case .failed: freshnessLabel.stringValue = "部分同步超时，稍后重试"
-            case .accountUnknown: freshnessLabel.stringValue = "正在确认当前账号"
-            default: freshnessLabel.stringValue = "部分窗口待同步"
+            if anySyncing {
+                freshnessLabel.stringValue = "部分窗口同步中"
+            } else if gptErrorMsg != nil || agyError {
+                freshnessLabel.stringValue = "部分同步受阻"
+            } else {
+                freshnessLabel.stringValue = "部分窗口待同步"
             }
         } else if !freshReadings.isEmpty && !staleReadings.isEmpty {
             liveDotColor = .systemOrange
-            freshnessLabel.stringValue = "部分沿用上次"
+            freshnessLabel.stringValue = "部分沿用上次记录"
+        } else if anySyncing {
+            liveDotColor = .tertiaryLabelColor
+            freshnessLabel.stringValue = "正在刷新…"
         } else {
             liveDotColor = .systemOrange
-            freshnessLabel.stringValue = "沿用上次读数"
+            freshnessLabel.stringValue = "沿用上次记录"
         }
         refreshAppearanceColors()
 
-        togglePetButton.setLabel(petHidden ? "显示桌宠" : "隐藏桌宠")
         needsLayout = true
         layoutSubtreeIfNeeded()
     }
@@ -554,7 +524,12 @@ final class QuotaPopoverView: NSView {
 private final class QuotaRowView: NSView {
     private let progressBar = QuotaProgressBar()
 
-    init(window: MenuQuotaWindow, reading: MenuQuotaReading?, agySyncState: App.AgySyncState, notReported: Bool, now: Date) {
+    init(window: MenuQuotaWindow,
+         reading: MenuQuotaReading?,
+         agySyncState: App.AgySyncState,
+         gptSyncState: App.GptSyncState,
+         notReported: Bool,
+         now: Date) {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
 
@@ -593,8 +568,10 @@ private final class QuotaRowView: NSView {
         if let pct = percent {
             let resetDesc = window.resetDescription(for: reading, now: now)
             if isStale, let reading {
-                let confirmedAt = App.hm(reading.sampledAt)
-                if notReported {
+                let confirmedAt = MenuQuotaWindow.formatConfirmedTime(reading.sampledAt, now: now)
+                if !window.isAntigravity, case .failed(let msg) = gptSyncState {
+                    subtitleText = "\(msg)，暂显上次记录（\(confirmedAt)）"
+                } else if notReported {
                     subtitleText = "本次未返回 · 上次确认 \(confirmedAt)"
                 } else if let resetDesc {
                     subtitleText = "上次确认 \(confirmedAt) · \(resetDesc)"
@@ -618,12 +595,19 @@ private final class QuotaRowView: NSView {
             case .idle: subtitleText = "等待同步"
             }
         } else {
-            subtitleText = "正在同步…"
+            switch gptSyncState {
+            case .syncing: subtitleText = "正在同步…"
+            case .failed(let msg): subtitleText = msg
+            case .ok: subtitleText = "本次未返回该窗口"
+            case .idle: subtitleText = "等待同步"
+            }
         }
 
-        let subLabel = NSTextField(labelWithString: subtitleText)
+        let subLabel = NSTextField(wrappingLabelWithString: subtitleText)
         subLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         subLabel.textColor = .secondaryLabelColor
+        subLabel.maximumNumberOfLines = 2
+        subLabel.lineBreakMode = .byTruncatingTail
 
         let stack = NSStackView(views: [topRow, progressBar, subLabel])
         stack.orientation = .vertical
@@ -639,7 +623,8 @@ private final class QuotaRowView: NSView {
             stack.leadingAnchor.constraint(equalTo: leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: trailingAnchor),
             topRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            progressBar.widthAnchor.constraint(equalTo: stack.widthAnchor)
+            progressBar.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            subLabel.widthAnchor.constraint(equalTo: stack.widthAnchor)
         ])
     }
 
@@ -719,7 +704,7 @@ final class HoverActionButton: NSButton {
 
     override var intrinsicContentSize: NSSize {
         let base = super.intrinsicContentSize
-        return NSSize(width: base.width + 14, height: max(24, base.height + 8))
+        return NSSize(width: base.width + 12, height: max(24, base.height + 8))
     }
 
     func setLabel(_ text: String) {

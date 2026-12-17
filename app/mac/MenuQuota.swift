@@ -6,6 +6,29 @@ enum MenuQuotaProvider: Equatable {
     case gpt
 }
 
+/// GPT 额度数据来源模式
+enum GptSourceMode: String, CaseIterable, Equatable {
+    case auto = "auto"
+    case sub2 = "sub2"
+    case codex = "codex"
+
+    var displayName: String {
+        switch self {
+        case .auto: return "自动（优先远端服务，未配置则用本机 Codex）"
+        case .sub2: return "远端 Sub2API 服务"
+        case .codex: return "本机 Codex 登录态"
+        }
+    }
+
+    static func current(in store: UserDefaults = defaults) -> GptSourceMode {
+        guard let raw = store.string(forKey: "gptQuotaSourceMode"),
+              let mode = GptSourceMode(rawValue: raw) else {
+            return .auto
+        }
+        return mode
+    }
+}
+
 struct MenuQuotaBarItem: Equatable {
     let provider: MenuQuotaProvider
     /// `nil` 表示该品牌开关已开启但暂缺有效读数（顶部菜单栏固定保留品牌位并显示 `--`，绝不无声消失）
@@ -21,7 +44,14 @@ enum MenuQuotaWindow: String, CaseIterable {
     case codexFiveHour = "GPT 5 小时"
     case codexWeekly = "GPT 本周"
 
-    var preference: String { isAntigravity ? "agyQuota" : "gptQuota" }
+    /// 兼容旧键查询；新架构支持 Gemini / Claude / GPT 各自独立开关。
+    var preference: String {
+        switch self {
+        case .geminiFiveHour, .geminiWeekly: return "geminiQuota"
+        case .claudeFiveHour, .claudeWeekly: return "claudeQuota"
+        case .codexFiveHour, .codexWeekly: return "gptQuota"
+        }
+    }
 
     var provider: MenuQuotaProvider {
         switch self {
@@ -38,6 +68,24 @@ enum MenuQuotaWindow: String, CaseIterable {
         }
     }
 
+    /// 兼容历史 `agyQuota` 总开关：若尚未设置独立 `geminiQuota` / `claudeQuota` 键，则无缝回退读取 `agyQuota`。
+    func isEnabled(in store: UserDefaults = defaults) -> Bool {
+        switch self {
+        case .geminiFiveHour, .geminiWeekly:
+            if store.object(forKey: "geminiQuota") != nil {
+                return store.bool(forKey: "geminiQuota")
+            }
+            return store.bool(forKey: "agyQuota")
+        case .claudeFiveHour, .claudeWeekly:
+            if store.object(forKey: "claudeQuota") != nil {
+                return store.bool(forKey: "claudeQuota")
+            }
+            return store.bool(forKey: "agyQuota")
+        case .codexFiveHour, .codexWeekly:
+            return store.bool(forKey: "gptQuota")
+        }
+    }
+
     /// 读数是否仍在当前周期内。无倒计时读数（满额、尚未开始计时）不会因为时间流逝失效，
     /// 只会被新读数覆盖或因账号切换被清空——菜单栏一旦拿到过数就一直显示，不再掉回 `--`。
     func isFresh(_ reading: MenuQuotaReading?, now: Date = Date()) -> Bool {
@@ -50,8 +98,23 @@ enum MenuQuotaWindow: String, CaseIterable {
 
     func percent(for reading: MenuQuotaReading?, now: Date = Date()) -> Int? {
         guard let reading = reading?.rolledOver(now: now),
-              reading.remaining.isFinite, (0...1).contains(reading.remaining) else { return nil }
-        return max(0, min(100, Int((reading.remaining * 100).rounded())))
+              reading.remaining.isFinite else { return nil }
+        let clamped = max(0.0, min(1.0, reading.remaining))
+        return max(0, min(100, Int((clamped * 100).rounded())))
+    }
+
+    /// 跨天时间格式化：今日显示 `HH:mm`，非今日显示 `MM/dd HH:mm`，避免把几天前的缓存误导成当天读数。
+    static func formatConfirmedTime(_ date: Date,
+                                    now: Date = Date(),
+                                    timeZone: TimeZone = .autoupdatingCurrent) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.calendar = calendar
+        fmt.timeZone = timeZone
+        fmt.dateFormat = calendar.isDate(date, inSameDayAs: now) ? "HH:mm" : "MM/dd HH:mm"
+        return fmt.string(from: date)
     }
 
     func resetDescription(for reading: MenuQuotaReading?, now: Date = Date()) -> String? {

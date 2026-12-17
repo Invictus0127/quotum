@@ -9,9 +9,22 @@ enum AgyQuotaSource {
         let data: Data
         let exitCode: Int32?
         let error: String?
+        let stderrData: Data
+
+        init(data: Data, exitCode: Int32?, error: String?, stderrData: Data = Data()) {
+            self.data = data
+            self.exitCode = exitCode
+            self.error = error
+            self.stderrData = stderrData
+        }
+
+        var stderrText: String {
+            String(decoding: stderrData, as: UTF8.self)
+        }
     }
 
     static let maxOutputBytes = 1_048_576
+    static let maxStderrBytes = 4_096
     private static let queue = DispatchQueue(label: "crosspet.agy.quota")
     private static let negativeCacheTTL: TimeInterval = 60
 
@@ -124,13 +137,31 @@ enum AgyQuotaSource {
             }
             return
         }
+        var errFds: [Int32] = [-1, -1]
+        guard Darwin.pipe(&errFds) == 0 else {
+            _ = Darwin.close(fds[0])
+            _ = Darwin.close(fds[1])
+            queue.async { onCleanup?() }
+            DispatchQueue.global(qos: .utility).async {
+                done(RunResult(data: Data(), exitCode: nil, error: "无法创建错误管道"))
+            }
+            return
+        }
         let readFD = fds[0]
         let writeFD = fds[1]
+        let errReadFD = errFds[0]
+        let errWriteFD = errFds[1]
         _ = fcntl(readFD, F_SETFD, FD_CLOEXEC)
+        _ = fcntl(errReadFD, F_SETFD, FD_CLOEXEC)
         let currentFlags = fcntl(readFD, F_GETFL)
-        guard currentFlags >= 0, fcntl(readFD, F_SETFL, currentFlags | O_NONBLOCK) == 0 else {
+        let errFlags = fcntl(errReadFD, F_GETFL)
+        guard currentFlags >= 0, errFlags >= 0,
+              fcntl(readFD, F_SETFL, currentFlags | O_NONBLOCK) == 0,
+              fcntl(errReadFD, F_SETFL, errFlags | O_NONBLOCK) == 0 else {
             _ = Darwin.close(readFD)
             _ = Darwin.close(writeFD)
+            _ = Darwin.close(errReadFD)
+            _ = Darwin.close(errWriteFD)
             queue.async { onCleanup?() }
             DispatchQueue.global(qos: .utility).async {
                 done(RunResult(data: Data(), exitCode: nil, error: "无法配置非阻塞管道"))
@@ -139,21 +170,27 @@ enum AgyQuotaSource {
         }
 
         let writeHandle = FileHandle(fileDescriptor: writeFD, closeOnDealloc: true)
+        let errWriteHandle = FileHandle(fileDescriptor: errWriteFD, closeOnDealloc: true)
         let p = Process()
         p.executableURL = URL(fileURLWithPath: executable)
         p.arguments = arguments
         if let environment { p.environment = environment }
         p.standardInput = FileHandle.nullDevice
         p.standardOutput = writeHandle
-        p.standardError = FileHandle.nullDevice
+        p.standardError = errWriteHandle
 
         let readSource = DispatchSource.makeReadSource(fileDescriptor: readFD, queue: queue)
+        let errSource = DispatchSource.makeReadSource(fileDescriptor: errReadFD, queue: queue)
 
         var buffer = Data()
+        var errBuffer = Data()
         var exited = false
         var eofReached = false
+        var errEofReached = false
         var readCancelled = false
+        var errCancelled = false
         var readClosed = false
+        var errClosed = false
         var oversized = false
         var timedOut = false
         var notified = false
@@ -166,9 +203,14 @@ enum AgyQuotaSource {
         var drainWork: DispatchWorkItem?
 
         func cancelRead() {
-            guard !readCancelled else { return }
-            readCancelled = true
-            readSource.cancel()
+            if !readCancelled {
+                readCancelled = true
+                readSource.cancel()
+            }
+            if !errCancelled {
+                errCancelled = true
+                errSource.cancel()
+            }
         }
 
         func emitOnce(_ result: RunResult) {
@@ -180,7 +222,7 @@ enum AgyQuotaSource {
         }
 
         func maybeFinishCleanup() {
-            guard !cleanedUp, exited, readClosed else { return }
+            guard !cleanedUp, exited, readClosed, errClosed else { return }
             cleanedUp = true
             timeoutWork?.cancel()
             killWork?.cancel()
@@ -248,8 +290,9 @@ enum AgyQuotaSource {
         }
 
         func beginTermination(reason: String) {
+            let capturedStderr = errBuffer
             cancelRead()
-            emitOnce(RunResult(data: Data(), exitCode: nil, error: reason))
+            emitOnce(RunResult(data: Data(), exitCode: nil, error: reason, stderrData: capturedStderr))
             if !exited {
                 // 先记下子孙（父进程一死它们就被过继给 launchd，再也找不到）
                 signalDescendants(SIGTERM)
@@ -268,20 +311,22 @@ enum AgyQuotaSource {
                 maybeFinishCleanup()
                 return
             }
-            if eofReached {
+            if eofReached && errEofReached {
                 let finalData = buffer
+                let finalErr = errBuffer
                 let code = exitCode
                 cancelRead()
-                emitOnce(RunResult(data: finalData, exitCode: code, error: nil))
+                emitOnce(RunResult(data: finalData, exitCode: code, error: nil, stderrData: finalErr))
                 maybeFinishCleanup()
             } else if drainWork == nil {
                 // 若子孙进程继承了写端，父进程退出后短暂排空即取消读源，避免永久等 EOF
                 let dw = DispatchWorkItem {
                     guard !timedOut, !oversized, !cleanedUp else { return }
                     let finalData = buffer
+                    let finalErr = errBuffer
                     let code = exitCode
                     cancelRead()
-                    emitOnce(RunResult(data: finalData, exitCode: code, error: nil))
+                    emitOnce(RunResult(data: finalData, exitCode: code, error: nil, stderrData: finalErr))
                     maybeFinishCleanup()
                 }
                 drainWork = dw
@@ -292,6 +337,12 @@ enum AgyQuotaSource {
         readSource.setCancelHandler {
             _ = Darwin.close(readFD)
             readClosed = true
+            maybeFinishCleanup()
+        }
+
+        errSource.setCancelHandler {
+            _ = Darwin.close(errReadFD)
+            errClosed = true
             maybeFinishCleanup()
         }
 
@@ -309,14 +360,53 @@ enum AgyQuotaSource {
                     buffer.append(contentsOf: temp[0..<n])
                 } else if n == 0 {
                     eofReached = true
-                    cancelRead()
+                    if !readCancelled {
+                        readCancelled = true
+                        readSource.cancel()
+                    }
                     maybeFinishNormally()
                     return
                 } else {
                     if errno == EINTR { continue }
                     if errno == EAGAIN || errno == EWOULDBLOCK { return }
                     eofReached = true
-                    cancelRead()
+                    if !readCancelled {
+                        readCancelled = true
+                        readSource.cancel()
+                    }
+                    maybeFinishNormally()
+                    return
+                }
+            }
+        }
+
+        errSource.setEventHandler {
+            guard !errCancelled, !timedOut, !oversized else { return }
+            var temp = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let n = Darwin.read(errReadFD, &temp, temp.count)
+                if n > 0 {
+                    // 仅保留尾部最多 maxStderrBytes 字节，持续排空避免子进程写满 stderr 阻塞
+                    errBuffer.append(contentsOf: temp[0..<n])
+                    if errBuffer.count > maxStderrBytes {
+                        errBuffer.removeFirst(errBuffer.count - maxStderrBytes)
+                    }
+                } else if n == 0 {
+                    errEofReached = true
+                    if !errCancelled {
+                        errCancelled = true
+                        errSource.cancel()
+                    }
+                    maybeFinishNormally()
+                    return
+                } else {
+                    if errno == EINTR { continue }
+                    if errno == EAGAIN || errno == EWOULDBLOCK { return }
+                    errEofReached = true
+                    if !errCancelled {
+                        errCancelled = true
+                        errSource.cancel()
+                    }
                     maybeFinishNormally()
                     return
                 }
@@ -335,11 +425,13 @@ enum AgyQuotaSource {
 
         queue.async {
             readSource.resume()
+            errSource.resume()
             do {
                 try p.run()
                 launchedPID = p.processIdentifier
             } catch {
                 try? writeHandle.close()
+                try? errWriteHandle.close()
                 exited = true
                 cancelRead()
                 emitOnce(RunResult(data: Data(), exitCode: nil, error: "无法启动命令行"))
@@ -348,6 +440,7 @@ enum AgyQuotaSource {
             }
             // 关闭父进程持有的写端，确保子进程退出后管道正常收到 EOF
             try? writeHandle.close()
+            try? errWriteHandle.close()
 
             let tw = DispatchWorkItem {
                 guard !exited, !oversized, !cleanedUp else { return }

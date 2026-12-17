@@ -1,7 +1,5 @@
-import Carbon
 import Cocoa
-import ServiceManagement
-import WebKit
+import Darwin
 
 // 往已经退出的子进程（codex app-server）写东西时，系统默认发 SIGPIPE 把整个 App 杀掉：忽略它，写失败只返回错误
 signal(SIGPIPE, SIG_IGN)
@@ -39,49 +37,11 @@ if let i = CommandLine.arguments.firstIndex(of: "--agy-quota-probe") {
     print(String(decoding: try! JSONSerialization.data(withJSONObject: q), as: UTF8.self)); exit(0)
 }
 
-// 测试用：算一次「换大小时窗口放在哪」，打印 x y 宽 高 就退出（tests/window_place_probe.sh）
-if let i = CommandLine.arguments.firstIndex(of: "--window-place-probe") {
-    let a = Array(CommandLine.arguments.dropFirst(i + 1))
-    let n = a.dropFirst().compactMap { Double($0) }.map { CGFloat($0) }
-    guard let anchor = App.Anchor(rawValue: a.first ?? ""), n.count == 9 else { print("参数不对"); exit(1) }
-    let r = App.placeWindow(old: NSRect(x: n[0], y: n[1], width: n[2], height: n[3]), size: NSSize(width: n[4], height: n[5]),
-                            oldFoot: n[6], newFoot: n[7], anchor: anchor, visibleMinY: n[8])
-    print([r.minX, r.minY, r.width, r.height].map { String(format: "%g", Double($0)) }.joined(separator: " ")); exit(0)
-}
-
-// 测试用：额外那几只第一次出现放在哪，每行打印一只的 x y 宽 高就退出（tests/companion_place_probe.sh）。
-// 参数：主桌宠 x y 宽 高、几只、每只宽 高、可见区 x y 宽 高
-if let i = CommandLine.arguments.firstIndex(of: "--companion-place-probe") {
-    let n = CommandLine.arguments.dropFirst(i + 1).compactMap { Double($0) }.map { CGFloat($0) }
-    guard n.count == 11 else { print("参数不对"); exit(1) }
-    let slots = App.companionSlots(main: NSRect(x: n[0], y: n[1], width: n[2], height: n[3]), count: Int(n[4]),
-                                   size: NSSize(width: n[5], height: n[6]), visible: NSRect(x: n[7], y: n[8], width: n[9], height: n[10]))
-    for r in slots { print([r.minX, r.minY, r.width, r.height].map { String(format: "%g", Double($0)) }.joined(separator: " ")) }
-    exit(0)
-}
-
-// 测试用：一只一只放（companionOrigin 的纯计算），参数同上，第 5 个是这一轮一共几只；后面每两个数是第几只记过的位置（-1 -1 = 没记过）
-if let i = CommandLine.arguments.firstIndex(of: "--companion-seq-probe") {
-    let n = CommandLine.arguments.dropFirst(i + 1).compactMap { Double($0) }.map { CGFloat($0) }
-    guard n.count >= 11 else { print("参数不对"); exit(1) }
-    let main = NSRect(x: n[0], y: n[1], width: n[2], height: n[3]), size = NSSize(width: n[5], height: n[6])
-    let vf = NSRect(x: n[7], y: n[8], width: n[9], height: n[10]), total = Int(n[4])
-    var placed: [NSRect] = []
-    for k in 0..<total {
-        let j = 11 + 2 * k
-        let saved = j + 1 < n.count && n[j] >= 0 ? NSRect(x: n[j], y: n[j + 1], width: size.width, height: size.height) : nil
-        let r = App.companionPick(main: main, others: placed, saved: saved, total: total, size: size, visible: vf)
-        placed.append(r)
-        print([r.minX, r.minY, r.width, r.height].map { String(format: "%g", Double($0)) }.joined(separator: " "))
-    }
-    exit(0)
-}
-
 switch SingleInstanceLock.acquire() {
 case .acquired:
     break
 case .alreadyRunning:
-    // 通知正在运行的那只弹出额度面板，避免双击 App 后「没反应」
+    // 通知正在运行的实例弹出额度面板，避免双击 App 后「没反应」
     DistributedNotificationCenter.default().postNotificationName(
         App.reopenNotification, object: nil, userInfo: nil, deliverImmediately: true)
     exit(0)
@@ -106,5 +66,3 @@ let delegate = App()
 app.delegate = delegate
 app.setActivationPolicy(.accessory)
 app.run()
-
-/// 只信任本机 127.0.0.1 的自签名证书（Antigravity 后台服务用的是自签名 HTTPS）

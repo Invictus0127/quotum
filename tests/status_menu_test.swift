@@ -11,28 +11,30 @@ struct StatusMenuTest {
             .appendingPathComponent("crosspet-test-\(UUID().uuidString).log")
         setenv("CROSSPET_LOG_FILE", testLogFile.path, 1)
         defer { try? FileManager.default.removeItem(at: testLogFile) }
-        func preferences(gemini: Bool, codex: Bool, hidden: Bool) {
-            defaults.setVolatileDomain(["agyQuota": gemini, "gptQuota": codex, "userHidden": hidden],
-                                       forName: UserDefaults.argumentDomain)
+        func preferences(gemini: Bool, claude: Bool? = nil, codex: Bool) {
+            var dict: [String: Any] = ["agyQuota": gemini || (claude ?? gemini), "gptQuota": codex]
+            if let claude {
+                dict["geminiQuota"] = gemini
+                dict["claudeQuota"] = claude
+            }
+            defaults.setVolatileDomain(dict, forName: UserDefaults.argumentDomain)
         }
-        preferences(gemini: true, codex: true, hidden: true)
+        preferences(gemini: true, codex: true)
         let app = App()
-        func titles(full: Bool = false) -> [String] {
-            app.buildStatusMenu(full: full).items.map(\.title)
+        func menuTitles() -> [String] {
+            app.buildStatusMenu().items.filter { !$0.isSeparatorItem }.map(\.title)
         }
-        let initial = titles()
-        precondition(initial.prefix(7) == [
-            "剩余额度",
-            "Gemini 5 小时　待同步",
-            "Gemini 本周　待同步",
-            "Claude 5 小时　待同步",
-            "Claude 本周　待同步",
-            "GPT 5 小时　待同步",
-            "GPT 本周　待同步"
+        let initialMenu = menuTitles()
+        precondition(initialMenu == [
+            "立即刷新",
+            "显示 Gemini 额度",
+            "显示 Claude 额度",
+            "显示 GPT 额度",
+            "开机自动启动",
+            "偏好设置…",
+            "退出"
         ])
-        precondition(initial.contains("显示桌宠") && !initial.contains("隐藏桌宠"))
-        precondition(!initial.contains("读取 Gemini 额度"))
-        precondition(titles(full: true).contains("退出 CrossPet"))
+        precondition(!initialMenu.contains("显示桌宠") && !initialMenu.contains("隐藏桌宠"))
 
         app.updateMenuQuota(.geminiWeekly, remaining: 0)
         app.updateMenuQuota(.geminiFiveHour, remaining: 1)
@@ -41,12 +43,11 @@ struct StatusMenuTest {
         app.updateMenuQuota(.codexFiveHour, remaining: 0.25)
         app.updateMenuQuota(.codexWeekly, remaining: 0.43)
         app.updateMenuQuota(.codexWeekly, remaining: nil, stale: true)
-        let sampled = titles()
-        precondition(sampled.contains("Gemini 本周　0%"))
-        precondition(sampled.contains("Gemini 5 小时　100%"))
-        precondition(sampled.contains("Claude 本周　100%"))
-        precondition(sampled.contains("GPT 5 小时　25%"))
-        precondition(sampled.contains("GPT 本周　上次 43%"))
+        precondition(MenuQuotaWindow.geminiWeekly.title(for: app.menuQuotaReadings[.geminiWeekly]) == "Gemini 本周　0%")
+        precondition(MenuQuotaWindow.geminiFiveHour.title(for: app.menuQuotaReadings[.geminiFiveHour]) == "Gemini 5 小时　100%")
+        precondition(MenuQuotaWindow.claudeWeekly.title(for: app.menuQuotaReadings[.claudeWeekly]) == "Claude 本周　100%")
+        precondition(MenuQuotaWindow.codexFiveHour.title(for: app.menuQuotaReadings[.codexFiveHour]) == "GPT 5 小时　25%")
+        precondition(MenuQuotaWindow.codexWeekly.title(for: app.menuQuotaReadings[.codexWeekly]) == "GPT 本周　上次 43%")
 
         // S2: statusBarItems / statusBarSummary 仅展示三家周额度，等距平铺无竖线，并渲染品牌图标图
         let allItems = MenuQuotaWindow.statusBarItems(readings: app.menuQuotaReadings, enabled: app.enabledQuotaWindows())
@@ -141,7 +142,7 @@ struct StatusMenuTest {
 
         // 已过重置时刻的样本：额度已回满，按「上次 100%」继续显示，不掉回待同步
         app.updateMenuQuota(.codexWeekly, remaining: 0.43, resetsAt: .distantPast)
-        precondition(titles().contains("GPT 本周　上次 100%"))
+        precondition(MenuQuotaWindow.codexWeekly.title(for: app.menuQuotaReadings[.codexWeekly]) == "GPT 本周　上次 100%")
 
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .autoupdatingCurrent
@@ -154,7 +155,7 @@ struct StatusMenuTest {
             (.geminiFiveHour, localDate(day: 25, hour: 23, minute: 45), "今天 23:45", "11/25 23:45"),
             (.codexWeekly, localDate(day: 26, hour: 0, minute: 5), "明天 00:05", "11/26 00:05")
         ]
-        for (window, reset, relative, absolute) in cases {
+        for (window, reset, relative, _) in cases {
             app.updateMenuQuota(window, remaining: 0.43, resetsAt: reset, sampledAt: now, stale: false, now: now)
             let retained = app.menuQuotaReadings[window]
             precondition(window.title(for: retained, now: now) == "\(window.rawValue)　43% · \(relative) 重置")
@@ -166,49 +167,41 @@ struct StatusMenuTest {
                 let expectedBrand = window == .codexWeekly ? "GPT 100%" : "Gemini 100%"
                 precondition(expiredBar == expectedBrand)
             }
-            precondition(titles().contains("\(window.rawValue)　43% · \(absolute) 重置"))
         }
-        checkOpenMenuUpdates(app, reset: localDate(day: 26, hour: 0, minute: 5))
+        checkMenuCleanupAndDelegate(app)
         checkGeminiParsingAndValidation()
         checkSingleWindowExpiryAndPopover(now: now, soon: localDate(day: 25, hour: 21, minute: 0), later: localDate(day: 30, hour: 9, minute: 0))
         checkCodexToggleGenerationIsolation()
         checkAgyProcessLifecycle()
         checkAppTurnEndFollowUpAfterTimeout()
-        checkHiddenLightweightLifecycle()
+        checkNativeMenuBarAndPreferencesLifecycle()
         checkPowertoolsCacheAndAgyTickThrottle()
         checkPersistenceRetryIdentityAndLockScenarios()
         checkAgyPreflightWakeQuietAndCooldown()
-        checkPidFileHealingAndReopenGuard()
+        checkReopenGuardAndGptEnhancements()
 
-        preferences(gemini: false, codex: true, hidden: false)
+        preferences(gemini: false, claude: false, codex: true)
         app.updateMenuQuota(.geminiWeekly, remaining: 0.85)
         precondition(app.menuQuotaReadings[.geminiWeekly] == nil)
-        precondition(!titles().contains(where: { $0.hasPrefix("Gemini") }))
-        let visible = App().buildStatusMenu(full: false)
-        precondition(visible.item(withTitle: "隐藏桌宠")?.action == #selector(App.toggleHidden))
-        precondition(visible.item(withTitle: "将桌宠带到最前")?.action == #selector(App.bringToFront))
-        preferences(gemini: false, codex: false, hidden: false)
-        precondition(titles().contains("尚未开启额度显示"))
-        print("PASS all quota menu, parser validation, single-window expiry, generation isolation, popover states, and bounded CLI lifecycle tests")
+        precondition(app.enabledQuotaWindows() == [.codexFiveHour, .codexWeekly])
+        preferences(gemini: false, claude: false, codex: false)
+        precondition(app.enabledQuotaWindows().isEmpty)
+        print("PASS all pure-native menu bar, GPT Sub2/Codex, preferences, parser validation, popover states, and bounded CLI lifecycle tests")
     }
 
     @MainActor
-    static func checkOpenMenuUpdates(_ app: App, reset: Date) {
-        let menu = app.buildStatusMenu(full: false)
+    static func checkMenuCleanupAndDelegate(_ app: App) {
+        let menu = app.buildStatusMenu()
         let item = NSStatusItem()
         app.statusItem = item
         item.menu = menu
-        for window in [MenuQuotaWindow.geminiFiveHour, .geminiWeekly] {
-            let row = menu.items.first { $0.identifier?.rawValue == window.rawValue }!
-            app.updateMenuQuota(window, remaining: 0.09, resetsAt: reset)
-            precondition(row.title == "\(window.rawValue)　9% · 11/26 00:05 重置")
-            app.updateMenuQuota(window, remaining: nil, stale: true)
-            precondition(row.title == "\(window.rawValue)　上次 9% · 11/26 00:05 重置")
-            app.updateMenuQuota(window, remaining: 0.72, resetsAt: reset)
-            precondition(row.title == "\(window.rawValue)　72% · 11/26 00:05 重置")
-        }
-        app.updateMenuQuota(.codexWeekly, remaining: nil, stale: true)
-        precondition(menu.item(withTitle: "GPT 本周　上次 43% · 11/26 00:05 重置") != nil)
+        precondition(menu.item(withTitle: "立即刷新")?.action == #selector(App.refreshAllNow))
+        precondition(menu.item(withTitle: "显示 Gemini 额度")?.action == #selector(App.toggleGeminiQuota))
+        precondition(menu.item(withTitle: "显示 Claude 额度")?.action == #selector(App.toggleClaudeQuota))
+        precondition(menu.item(withTitle: "显示 GPT 额度")?.action == #selector(App.toggleGPTQuota))
+        precondition(menu.item(withTitle: "开机自动启动")?.action == #selector(App.toggleLogin))
+        precondition(menu.item(withTitle: "偏好设置…")?.action == #selector(App.openPreferences))
+        precondition(menu.item(withTitle: "退出")?.action == #selector(App.quit))
         menu.delegate?.menuDidClose?(menu)
         precondition(item.menu == nil)
     }
@@ -284,87 +277,79 @@ struct StatusMenuTest {
     @MainActor
     static func checkSingleWindowExpiryAndPopover(now: Date, soon: Date, later: Date) {
         // R1/R2: 两个 Gemini 窗口中仅 5 小时过期、周额度仍有效
-        var toggled = 0
-        let view = QuotaPopoverView(onTogglePet: { toggled += 1 }, onOpenSettings: {})
+        var refreshed = 0
+        var openedPrefs = 0
+        var quitted = 0
+        let view = QuotaPopoverView(
+            onRefreshNow: { refreshed += 1 },
+            onOpenPreferences: { openedPrefs += 1 },
+            onQuit: { quitted += 1 }
+        )
         let partialReadings: [MenuQuotaWindow: MenuQuotaReading] = [
             .geminiFiveHour: MenuQuotaReading(remaining: 0.12, resetsAt: soon, sampledAt: now, stale: false),
             .geminiWeekly: MenuQuotaReading(remaining: 0.20, resetsAt: later, sampledAt: now, stale: false)
         ]
         let afterFiveExpired = soon.addingTimeInterval(1)
-        // 顶部摘要仅显示周额度，不展示 5 小时且不受 5 小时过期影响
         precondition(MenuQuotaWindow.statusBarSummary(readings: partialReadings,
                                                       enabled: [.geminiFiveHour, .geminiWeekly],
                                                       now: now) == "Gemini 20%")
         precondition(MenuQuotaWindow.statusBarSummary(readings: partialReadings,
                                                       enabled: [.geminiFiveHour, .geminiWeekly],
                                                       now: afterFiveExpired) == "Gemini 20%")
-        // 弹层不可再亮绿点「刚刚更新」：5 小时已过重置时刻，按满额待确认显示 -> 「部分沿用上次」
+        // 弹层不可再亮绿点「刚刚更新」：5 小时已过重置时刻，按满额待确认显示 -> 「部分沿用上次记录」
         view.update(windows: [.geminiFiveHour, .geminiWeekly],
                     readings: partialReadings,
-                    petHidden: true,
                     agySyncState: .ok,
                     now: afterFiveExpired)
-        precondition(view.freshnessLabel.stringValue == "部分沿用上次")
-        precondition(view.togglePetButton.title == "显示桌宠")
-        view.togglePetButton.performClick(nil)
-        precondition(toggled == 1)
+        precondition(view.freshnessLabel.stringValue == "部分沿用上次记录")
+        precondition(view.refreshButton.title == "立即刷新")
+        precondition(view.preferencesButton.title == "偏好设置…")
+        precondition(view.quitButton.title == "退出")
+        view.refreshButton.performClick(nil)
+        view.preferencesButton.performClick(nil)
+        view.quitButton.performClick(nil)
+        precondition(refreshed == 1 && openedPrefs == 1 && quitted == 1)
 
-        // 混合新鲜与沿用读数 -> 「部分沿用上次」
+        // 混合新鲜与沿用读数 -> 「部分沿用上次记录」
         view.update(windows: [.geminiFiveHour, .codexWeekly],
                     readings: [
                         .geminiFiveHour: MenuQuotaReading(remaining: 0.74, resetsAt: later, sampledAt: now, stale: false),
                         .codexWeekly: MenuQuotaReading(remaining: 0.35, resetsAt: later, sampledAt: now.addingTimeInterval(-120), stale: true)
                     ],
-                    petHidden: false,
                     agySyncState: .ok,
+                    gptSyncState: .ok,
                     now: now)
-        precondition(view.freshnessLabel.stringValue == "部分沿用上次")
-        precondition(view.togglePetButton.title == "隐藏桌宠")
+        precondition(view.freshnessLabel.stringValue == "部分沿用上次记录")
 
         // 全部启用窗口都新鲜且非 stale -> 「刚刚更新」
         view.update(windows: [.geminiFiveHour],
                     readings: [.geminiFiveHour: MenuQuotaReading(remaining: 0.8, resetsAt: later, sampledAt: now, stale: false)],
-                    petHidden: false,
                     agySyncState: .ok,
                     now: now)
         precondition(view.freshnessLabel.stringValue == "刚刚更新")
 
-        // R1/R10: 真实调用 purgeExpiredQuotaDisplay 校验发给桌宠网页的载荷——剔除过期的 5 小时，同时保留周额度与 Argon 池
+        // 仅开启 GPT 且失败无读数 -> 顶部状态直接体现 GPT 人话错误，不永远显示正在同步
+        view.update(windows: [.codexFiveHour, .codexWeekly],
+                    readings: [:],
+                    agySyncState: .idle,
+                    gptSyncState: .failed("需先登录本机 Codex"),
+                    now: now)
+        precondition(view.freshnessLabel.stringValue == "需先登录本机 Codex")
+
+        // purgeExpiredQuotaDisplay 校验：过了重置时刻的 5 小时回满 100%（待确认），周额度保持
         let app = App()
-        defaults.setVolatileDomain(["agyQuota": true, "gptQuota": false, "userHidden": true],
+        defaults.setVolatileDomain(["agyQuota": true, "gptQuota": false],
                                    forName: UserDefaults.argumentDomain)
-        app.lastAgyRawQuota = [
-            "text": "Gemini 5小时 剩余 12% ｜ Argon 本周 剩余 46%",
-            "bars": [
-                ["label": "Gemini 5小时", "group": "Gemini", "left": 0.12, "reset": Int(soon.timeIntervalSince1970)],
-                ["label": "Gemini 本周", "group": "Gemini", "left": 0.20, "reset": Int(later.timeIntervalSince1970)],
-                ["label": "Argon 本周", "group": "Argon", "left": 0.46, "reset": Int(later.timeIntervalSince1970)]
-            ]
-        ]
         app.menuQuotaReadings = partialReadings
         app.purgeExpiredQuotaDisplay(now: afterFiveExpired)
-        // 过了重置时刻的 5 小时窗口回满为 100%（待确认），周额度与 Argon 池保持
         let rolledFive = app.menuQuotaReadings[.geminiFiveHour]
         precondition(rolledFive?.remaining == 1.0 && rolledFive?.stale == true && rolledFive?.resetsAt == nil)
         precondition(app.menuQuotaReadings[.geminiWeekly]?.remaining == 0.20)
-        let sent = app.quotaCode["gemini|setQuota"]?.code ?? ""
-        precondition(sent.contains("Gemini 本周") && sent.contains("Argon 本周") && sent.contains("Gemini 5小时"))
 
-        // 全部 Gemini 窗口都过了重置时刻：两者都按满额显示，Argon 池保留
         let afterWeekExpired = later.addingTimeInterval(1)
-        app.lastAgyRawQuota = [
-            "text": "Gemini 5小时 剩余 12% ｜ Argon 本周 剩余 46%",
-            "bars": [
-                ["label": "Gemini 5小时", "group": "Gemini", "left": 0.12, "reset": Int(soon.timeIntervalSince1970)],
-                ["label": "Gemini 本周", "group": "Gemini", "left": 0.20, "reset": Int(later.timeIntervalSince1970)],
-                ["label": "Argon 本周", "group": "Argon", "left": 0.46, "reset": Int(later.addingTimeInterval(3600).timeIntervalSince1970)]
-            ]
-        ]
         app.purgeExpiredQuotaDisplay(now: afterWeekExpired)
-        let sentArgonOnly = app.quotaCode["gemini|setQuota"]?.code ?? ""
-        precondition(sentArgonOnly.contains("Argon 本周") && sentArgonOnly.contains("Gemini 本周"))
-        precondition(app.menuQuotaReadings[.geminiWeekly]?.remaining == 1.0)
-        defaults.setVolatileDomain(["agyQuota": true, "gptQuota": true, "userHidden": true],
+        precondition(app.menuQuotaReadings[.geminiWeekly]?.remaining == 1.0 && app.menuQuotaReadings[.geminiWeekly]?.stale == true)
+        defaults.setVolatileDomain(["agyQuota": true, "gptQuota": true],
                                    forName: UserDefaults.argumentDomain)
     }
 
@@ -584,57 +569,55 @@ struct StatusMenuTest {
     }
 
     @MainActor
-    static func checkHiddenLightweightLifecycle() {
-        defaults.setVolatileDomain(["agyQuota": true, "gptQuota": true],
-                                   forName: UserDefaults.argumentDomain)
-        defaults.set(true, forKey: "userHidden")
-        defer {
-            defaults.removeObject(forKey: "userHidden")
-            defaults.setVolatileDomain(["agyQuota": true, "gptQuota": true, "userHidden": true],
-                                       forName: UserDefaults.argumentDomain)
-        }
+    static func checkNativeMenuBarAndPreferencesLifecycle() {
+        let suiteName = "io.github.crosspet.test.prefs.\(UUID().uuidString)"
+        let store = UserDefaults(suiteName: suiteName)!
+        defer { store.removePersistentDomain(forName: suiteName) }
+
+        // 1. 兼容历史 agyQuota 总开关，并支持 Gemini / Claude 独立开关
+        store.set(true, forKey: "agyQuota")
+        store.set(true, forKey: "gptQuota")
+        precondition(MenuQuotaWindow.geminiWeekly.isEnabled(in: store))
+        precondition(MenuQuotaWindow.claudeWeekly.isEnabled(in: store))
+        precondition(MenuQuotaWindow.codexWeekly.isEnabled(in: store))
+
+        store.set(false, forKey: "claudeQuota")
+        precondition(MenuQuotaWindow.geminiWeekly.isEnabled(in: store))
+        precondition(!MenuQuotaWindow.claudeWeekly.isEnabled(in: store))
+
+        // 2. GPT 来源模式选择：auto / sub2 / codex 解析校验
+        precondition(App.resolveGptChannel(in: store) == .codex) // auto + 未填 host -> 本机 Codex
+
         let app = App()
-        app.launched = true
-        precondition(app.userHidden)
-        precondition(app.panel == nil && app.web == nil && !app.ready)
+        // 非法配置必须被拒绝，返回人话错误
+        precondition(app.saveGptPreferences(mode: .auto, hostInput: "-oProxyCommand=id", portInput: "", userInput: "", store: store, triggerRefresh: false) != nil)
+        precondition(app.saveGptPreferences(mode: .auto, hostInput: "vps-alias", portInput: "99999", userInput: "", store: store, triggerRefresh: false) != nil)
+        precondition(app.saveGptPreferences(mode: .auto, hostInput: "vps-alias", portInput: "", userInput: "-root", store: store, triggerRefresh: false) != nil)
 
-        // 隐藏态下调用依赖窗口的方法均不得崩溃，且不偷偷创建窗口或 WebKit
-        app.updateClickThrough()
-        app.applyLayer()
-        app.applyHiddenState()
-        app.updatePageHidden()
-        app.pushSettings()
-        app.resetPosition()
-        app.reload()
-        app.syncPetTimers()
-        precondition(app.panel == nil && app.web == nil && app.clickThroughTimer == nil && app.runningTimer == nil)
-        let hiddenFullMenu = app.buildStatusMenu(full: true).items.map(\.title)
-        precondition(!hiddenFullMenu.contains("摸摸头") && !hiddenFullMenu.contains("集合！") && !hiddenFullMenu.contains("回到右下角"))
-        precondition(hiddenFullMenu.contains("显示桌宠") && hiddenFullMenu.contains("设置…") && hiddenFullMenu.contains("退出 CrossPet"))
+        // 合法别名 + 留空端口/用户：auto 走 sub2 且 port/user 为 nil（尊重 ~/.ssh/config）
+        precondition(app.saveGptPreferences(mode: .auto, hostInput: "vps-alias", portInput: "", userInput: "", store: store, triggerRefresh: false) == nil)
+        precondition(App.resolveGptChannel(in: store) == .sub2(host: "vps-alias", port: nil, user: nil))
 
-        // 切回显示 -> 按需创建主窗口与 WebView，并推进窗口代次
-        let gen0 = app.petWindowGeneration
-        app.setUserHidden(false)
-        precondition(!app.userHidden)
-        precondition(app.panel != nil && app.web != nil)
-        precondition(app.petWindowGeneration == gen0 &+ 1)
-        precondition(app.clickThroughTimer != nil && app.runningTimer != nil)
-        let shownFullMenu = app.buildStatusMenu(full: true).items.map(\.title)
-        precondition(shownFullMenu.contains("摸摸头") && shownFullMenu.contains("集合！"))
+        // 切到 codex 模式：即使保留了 sub2QuotaHost，也严格走本机 Codex
+        precondition(app.saveGptPreferences(mode: .codex, hostInput: "vps-alias", portInput: "2222", userInput: "ops", store: store, triggerRefresh: false) == nil)
+        precondition(App.resolveGptChannel(in: store) == .codex)
 
-        // 再次隐藏 -> 彻底销毁窗口、WebView 与高频定时器，再次推进窗口代次，并保留菜单栏额度数据
-        let gen1 = app.petWindowGeneration
-        app.updateMenuQuota(.geminiWeekly, remaining: 0.66)
-        app.setUserHidden(true)
-        precondition(app.userHidden)
-        precondition(app.panel == nil && app.web == nil && !app.ready)
-        precondition(app.petWindowGeneration == gen1 &+ 1)
-        precondition(app.clickThroughTimer == nil && app.runningTimer == nil && app.occlusionObserver == nil)
-        precondition(MenuQuotaWindow.geminiWeekly.percent(for: app.menuQuotaReadings[.geminiWeekly]) == 66)
+        // 切到 sub2 模式且清空 host：返回 .sub2MissingHost，不静默回退
+        precondition(app.saveGptPreferences(mode: .sub2, hostInput: "", portInput: "", userInput: "", store: store, triggerRefresh: false) == nil)
+        precondition(App.resolveGptChannel(in: store) == .sub2MissingHost)
 
-        // 清理测试定时器
-        app.timer?.invalidate()
-        app.timer = nil
+        // 切回 sub2 + 显式端口与用户
+        precondition(app.saveGptPreferences(mode: .sub2, hostInput: "relay.example.test", portInput: "2222", userInput: "ops", store: store, triggerRefresh: false) == nil)
+        precondition(App.resolveGptChannel(in: store) == .sub2(host: "relay.example.test", port: 2222, user: "ops"))
+
+        // 3. 原生偏好设置窗口单例复用：连续打开不重复创建
+        app.openPreferences()
+        let firstController = app.preferencesController
+        let firstWindow = firstController?.window
+        precondition(firstController != nil && firstWindow != nil)
+        app.openPreferences()
+        precondition(app.preferencesController === firstController && app.preferencesController?.window === firstWindow)
+        firstWindow?.close()
     }
 
     @MainActor
@@ -953,8 +936,8 @@ struct StatusMenuTest {
         precondition(PowertoolsQuotaCache.currentIdentity().verifiedEmail == accountA)
         writeTimeline([["email": accountA, "sinceMs": 10_000]])
 
-        // GPT stale 与 Gemini fresh 同时存在但 Claude 缺数 -> 顶栏状态绝不能被「部分沿用上次」掩盖
-        let popView = QuotaPopoverView(onTogglePet: {}, onOpenSettings: {})
+        // GPT stale 与 Gemini fresh 同时存在但 Claude 缺数 -> 顶栏状态绝不能被「部分沿用上次记录」掩盖
+        let popView = QuotaPopoverView(onRefreshNow: {}, onOpenPreferences: {}, onQuit: {})
         popView.update(
             windows: [.geminiFiveHour, .geminiWeekly, .claudeFiveHour, .claudeWeekly, .codexWeekly],
             readings: [
@@ -962,11 +945,11 @@ struct StatusMenuTest {
                 .geminiWeekly: MenuQuotaReading(remaining: 0.94, resetsAt: now.addingTimeInterval(172800), sampledAt: now, stale: false),
                 .codexWeekly: MenuQuotaReading(remaining: 1.0, resetsAt: now.addingTimeInterval(172800), sampledAt: now.addingTimeInterval(-300), stale: true)
             ],
-            petHidden: true,
             agySyncState: .failed("同步超时"),
+            gptSyncState: .ok,
             now: now
         )
-        precondition(popView.freshnessLabel.stringValue == "部分同步超时，稍后重试")
+        precondition(popView.freshnessLabel.stringValue == "部分同步受阻")
 
         // --- 场景 1：同账号确认满额后 15s 重启 + 首次 CLI 超时 + 30s 自动退避恢复 ---
         let idA1 = PowertoolsQuotaCache.AccountIdentity.verified(email: accountA, sinceMs: 10_000)
@@ -1328,23 +1311,28 @@ struct StatusMenuTest {
         precondition(MenuQuotaWindow.claudeWeekly.percent(for: schedApp.menuQuotaReadings[.claudeWeekly]) == 100)
 
         // --- 场景 6：真实开关 OFF -> ON 拒绝旧代次回调 + SingleInstanceLock 互斥与失败分支校验 ---
-        // 先撤除高优先级 argumentDomain 中的 agyQuota 覆盖，再读取并保存持久域原值，避免清理时污染宿主机真实偏好
-        defaults.setVolatileDomain(["gptQuota": true, "userHidden": true], forName: UserDefaults.argumentDomain)
+        defaults.setVolatileDomain(["gptQuota": true], forName: UserDefaults.argumentDomain)
         let savedAgyPref = defaults.object(forKey: "agyQuota")
+        let savedGemPref = defaults.object(forKey: "geminiQuota")
+        let savedClaPref = defaults.object(forKey: "claudeQuota")
         defaults.set(true, forKey: "agyQuota")
+        defaults.set(true, forKey: "geminiQuota")
+        defaults.set(true, forKey: "claudeQuota")
         defer {
-            if let savedAgyPref { defaults.set(savedAgyPref, forKey: "agyQuota") }
-            else { defaults.removeObject(forKey: "agyQuota") }
+            if let savedAgyPref { defaults.set(savedAgyPref, forKey: "agyQuota") } else { defaults.removeObject(forKey: "agyQuota") }
+            if let savedGemPref { defaults.set(savedGemPref, forKey: "geminiQuota") } else { defaults.removeObject(forKey: "geminiQuota") }
+            if let savedClaPref { defaults.set(savedClaPref, forKey: "claudeQuota") } else { defaults.removeObject(forKey: "claudeQuota") }
         }
         try? FileManager.default.removeItem(at: fakeCount)
         let toggleApp = App()
         let oldGen = toggleApp.agyRequestGen
-        toggleApp.toggleAntigravityQuota() // OFF
-        precondition(!defaults.bool(forKey: "agyQuota"), "first toggle must actually turn agyQuota OFF")
+        toggleApp.setGeminiQuota(false)
+        toggleApp.setClaudeQuota(false)
+        precondition(!toggleApp.anyAntigravityQuotaEnabled)
         precondition(!toggleApp.agyInFlight)
-        toggleApp.toggleAntigravityQuota() // ON（gen 推进 + 实际拉起 1 次 CLI）
-        precondition(defaults.bool(forKey: "agyQuota"), "second toggle must actually turn agyQuota ON")
-        precondition(toggleApp.agyRequestGen >= oldGen + 2)
+        toggleApp.setClaudeQuota(true) // ON（gen 推进 + 实际拉起 1 次 CLI）
+        precondition(toggleApp.claudeQuotaEnabled && !toggleApp.geminiQuotaEnabled)
+        precondition(toggleApp.agyRequestGen >= oldGen + 3)
         let deadline2 = Date().addingTimeInterval(5)
         while (toggleApp.agyInFlight || AgyQuotaSource.isBusy) && Date() < deadline2 {
             RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
@@ -1510,39 +1498,124 @@ struct StatusMenuTest {
                      "busy post-success recovery cooldown should be 300s, got \(wakeApp.agyNextRetryAt.timeIntervalSince(tNow))")
     }
 
-    /// 回归测试：防止 /tmp/crosspet/pet.pid 被系统清理后，AI 钩子反复执行 open -g 触发额度浮窗自动弹出
+    /// 回归与新增能力测试：reopen 防误弹 + 跨天时间格式化 + 日志脱敏 + Codex 窗口/优先级/持久化缓存 + GPT 独立错误态
     @MainActor
-    static func checkPidFileHealingAndReopenGuard() {
-        let tmp = FileManager.default.temporaryDirectory
-            .appendingPathComponent("crosspet-pidheal-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tmp) }
-
-        let pidURL = tmp.appendingPathComponent("nested/pet.pid")
-        let pid: Int32 = 42424
-        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
-
-        // 1. 首次写入创建缺失目录与 pet.pid
-        precondition(App.ensurePidFile(at: pidURL, pid: pid, lastTouchedAt: .distantPast, force: true, now: t0))
-        precondition((try? String(contentsOf: pidURL, encoding: .utf8)) == "\(pid)")
-
-        // 2. 6 小时内且内容一致时跳过冗余写盘
-        precondition(!App.ensurePidFile(at: pidURL, pid: pid, lastTouchedAt: t0, now: t0.addingTimeInterval(600)))
-
-        // 3. 模拟 macOS /tmp 定期清理删掉 pet.pid：下次校验立即自愈重建
-        try! FileManager.default.removeItem(at: pidURL)
-        precondition(App.ensurePidFile(at: pidURL, pid: pid, lastTouchedAt: t0, now: t0.addingTimeInterval(630)))
-        precondition((try? String(contentsOf: pidURL, encoding: .utf8)) == "\(pid)")
-
-        // 4. 内容被写成旧 PID 时立即纠正
-        try! "99999".write(to: pidURL, atomically: true, encoding: .utf8)
-        precondition(App.ensurePidFile(at: pidURL, pid: pid, lastTouchedAt: t0, now: t0.addingTimeInterval(660)))
-        precondition((try? String(contentsOf: pidURL, encoding: .utf8)) == "\(pid)")
-
-        // 5. 超过 6 小时定期重写刷新 mtime，防止 /tmp 清理器选中它
-        precondition(App.ensurePidFile(at: pidURL, pid: pid, lastTouchedAt: t0, now: t0.addingTimeInterval(App.pidRefreshInterval + 1)))
-
-        // 6. reopen 过滤：后台静默拉起（open -g，isActive=false）绝不弹额度面板；前台双击（isActive=true）允许弹出
+    static func checkReopenGuardAndGptEnhancements() {
+        // 1. reopen 过滤（保留 297551a 保护语义）：后台静默拉起绝不弹额度面板；前台双击允许弹出
         precondition(!App.shouldShowPopoverOnReopen(isActive: false))
         precondition(App.shouldShowPopoverOnReopen(isActive: true))
+
+        // 2. 跨天时间格式化：今日 HH:mm，非今日 MM/dd HH:mm
+        let tz = TimeZone(secondsFromGMT: 8 * 3600)!
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = tz
+        let dNow = cal.date(from: DateComponents(year: 2026, month: 12, day: 17, hour: 17, minute: 40))!
+        let dSameDay = cal.date(from: DateComponents(year: 2026, month: 12, day: 17, hour: 9, minute: 5))!
+        let dCrossDay = cal.date(from: DateComponents(year: 2026, month: 12, day: 14, hour: 15, minute: 51))!
+        precondition(MenuQuotaWindow.formatConfirmedTime(dSameDay, now: dNow, timeZone: tz) == "09:05")
+        precondition(MenuQuotaWindow.formatConfirmedTime(dCrossDay, now: dNow, timeZone: tz) == "12/14 15:51")
+
+        // 3. 日志脱敏：IP / 端口 / 用户名 / 主机别名 / 路径 / Token 必须被彻底抹除
+        let rawErr = "ssh: connect to host my-secret-vps port 22222: Connection timed out for alice@198.51.100.77 Bearer tok_abc123 /Users/alice/.ssh"
+        let sanitized = App.sanitizeLogSummary(rawErr, sensitiveLiterals: ["my-secret-vps", "alice", "22222"])
+        precondition(!sanitized.contains("my-secret-vps"))
+        precondition(!sanitized.contains("198.51.100.77"))
+        precondition(!sanitized.contains("22222"))
+        precondition(!sanitized.contains("alice"))
+        precondition(!sanitized.contains("tok_abc123"))
+
+        // 4. CodexQuotaSource 窗口匹配（>= 10080 或非 5h 次级长窗）与 usedPercent [0, 100] 夹紧
+        let extLong = CodexQuotaSource.extractWindows(from: [
+            "primary": ["windowDurationMins": 300, "usedPercent": -8, "resetsAt": 2_000_000_000],
+            "secondary": ["windowDurationMins": 20160, "usedPercent": 112.5, "resetsAt": 2_000_500_000]
+        ])
+        precondition(extLong.fiveHour?.usedPercent == 0 && extLong.fiveHour?.remaining == 1.0)
+        precondition(extLong.weekly?.usedPercent == 100 && extLong.weekly?.remaining == 0.0)
+
+        let extDaily = CodexQuotaSource.extractWindows(from: [
+            "primary": ["windowDurationMins": 300, "usedPercent": 25, "resetsAt": 2_000_000_000],
+            "secondary": ["windowDurationMins": 1440, "usedPercent": 60, "resetsAt": 2_000_100_000]
+        ])
+        precondition(extDaily.fiveHour?.usedPercent == 25)
+        precondition(extDaily.weekly?.usedPercent == 60)
+
+        // 5. CodexQuotaSource 二进制优先级：PATH / Homebrew / usr-local 正式版 > ChatGPT.app 内嵌版
+        let bundledPath = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
+        let brewPath = "/opt/homebrew/bin/codex"
+        let customPath = "/custom/bin/codex"
+        let pickedFromPath = CodexQuotaSource.resolveBinary(
+            env: ["PATH": "/custom/bin:/usr/bin"],
+            homeDir: "/tmp/home",
+            isExecutable: { $0 == customPath || $0 == brewPath || $0 == bundledPath },
+            shellLookup: { nil }
+        )
+        precondition(pickedFromPath == customPath)
+        let pickedFromBrew = CodexQuotaSource.resolveBinary(
+            env: ["PATH": "/usr/bin"],
+            homeDir: "/tmp/home",
+            isExecutable: { $0 == brewPath || $0 == bundledPath },
+            shellLookup: { nil }
+        )
+        precondition(pickedFromBrew == brewPath)
+        let pickedBundledLast = CodexQuotaSource.resolveBinary(
+            env: ["PATH": "/usr/bin"],
+            homeDir: "/tmp/home",
+            isExecutable: { $0 == bundledPath },
+            shellLookup: { nil }
+        )
+        precondition(pickedBundledLast == bundledPath)
+
+        // 6. CodexQuotaSource UserDefaults 跨重启持久化缓存
+        let cacheSuite = "io.github.crosspet.test.codexcache.\(UUID().uuidString)"
+        let cacheStore = UserDefaults(suiteName: cacheSuite)!
+        defer { cacheStore.removePersistentDomain(forName: cacheSuite) }
+        let tCache = Date()
+        CodexQuotaSource.saveCachedReadings(
+            fiveHour: MenuQuotaReading(remaining: 0.75, resetsAt: tCache.addingTimeInterval(3600), sampledAt: tCache.addingTimeInterval(-120), stale: false),
+            weekly: MenuQuotaReading(remaining: 0.46, resetsAt: tCache.addingTimeInterval(86400), sampledAt: tCache.addingTimeInterval(-120), stale: false),
+            store: cacheStore,
+            now: tCache
+        )
+        let restoredCodex = CodexQuotaSource.loadCachedReadings(store: cacheStore, now: tCache)
+        precondition(MenuQuotaWindow.codexFiveHour.percent(for: restoredCodex[.codexFiveHour], now: tCache) == 75)
+        precondition(MenuQuotaWindow.codexWeekly.percent(for: restoredCodex[.codexWeekly], now: tCache) == 46)
+        precondition(restoredCodex[.codexWeekly]?.stale == true)
+
+        // 7. Codex 人话错误映射
+        precondition(CodexQuotaSource.humanErrorMessage(from: "codex account authentication required") == "需先登录本机 Codex")
+        precondition(CodexQuotaSource.humanErrorMessage(from: "没找到 codex 程序") == "未找到本机 Codex")
+        precondition(CodexQuotaSource.humanErrorMessage(from: "超时（15 秒没回）") == "本机 Codex 响应超时")
+
+        // 8. runBounded stderr 捕获测试
+        let semErr = DispatchSemaphore(value: 0)
+        var capturedStderr = ""
+        AgyQuotaSource.runBounded(executable: "/bin/sh", arguments: ["-c", "echo err-tail >&2; exit 2"], timeout: 5) { res in
+            capturedStderr = res.stderrText
+            semErr.signal()
+        }
+        precondition(semErr.wait(timeout: .now() + 5) == .success)
+        precondition(capturedStderr.contains("err-tail"))
+
+        // 9. Popover 渲染带错误态的 GPT 沿用记录与无读数错误文案
+        let pop = QuotaPopoverView(onRefreshNow: {}, onOpenPreferences: {}, onQuit: {})
+        pop.update(
+            windows: [.codexFiveHour, .codexWeekly],
+            readings: [
+                .codexWeekly: MenuQuotaReading(remaining: 0.46, resetsAt: dNow.addingTimeInterval(86400), sampledAt: dCrossDay, stale: true)
+            ],
+            agySyncState: .idle,
+            gptSyncState: .failed("远端连接超时"),
+            now: dNow
+        )
+        func allTextFields(in view: NSView) -> [String] {
+            var texts: [String] = []
+            if let tf = view as? NSTextField { texts.append(tf.stringValue) }
+            for sub in view.subviews { texts.append(contentsOf: allTextFields(in: sub)) }
+            return texts
+        }
+        let texts = allTextFields(in: pop)
+        precondition(texts.contains(where: { $0.contains("远端连接超时，暂显上次记录（12/14 15:51）") }),
+                     "expected cross-day stale error subtitle, got: \(texts)")
+        precondition(texts.contains("远端连接超时"), "expected missing 5h row to show GPT error, got: \(texts)")
     }
 }

@@ -1,5 +1,5 @@
 #!/bin/sh
-# 编译 CrossPet.app（Apple 芯片 + Intel 通用版）到 build/CrossPet.app
+# 编译 CrossPet.app（Apple 芯片 + Intel 通用版，纯原生菜单栏额度工具，无 WebKit / Carbon 依赖）到 build/CrossPet.app
 # 用法：app/build.sh           只编译
 #       app/build.sh --zip     编译后再打一个发布用的 build/CrossPet-macOS.zip
 set -e
@@ -29,10 +29,10 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 
-# 两种芯片各编一份，再合成一个通用二进制
+# 两种芯片各编一份，再合成一个通用二进制（仅链接 Cocoa 与 ServiceManagement，零 WebKit/Carbon）
 for arch in arm64 x86_64; do
   swiftc -O -target "$arch-apple-macos13.0" app/mac/*.swift -o "build/CrossPet-$arch" \
-    -framework Cocoa -framework WebKit -framework ServiceManagement -framework Carbon
+    -framework Cocoa -framework ServiceManagement
 done
 lipo -create build/CrossPet-arm64 build/CrossPet-x86_64 -output "$APP/Contents/MacOS/CrossPet"
 rm build/CrossPet-arm64 build/CrossPet-x86_64
@@ -47,18 +47,7 @@ done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 rm -rf "$ICONSET"
 
-cp -R app/web "$APP/Contents/Resources/web"
-cp -R characters "$APP/Contents/Resources/characters"
-cp integrations/crosspet-hook.py "$APP/Contents/Resources/crosspet-hook.py"
-# 接入部分也打进包里：App 启动时会把已经装过的 Claude mod / DeepSeek 插件更新到新版；
-# 接入工具也带上，安装 / 更新命令直接用它，不用再下载整份源码
-cp -R integrations "$APP/Contents/Resources/integrations"
-find "$APP/Contents/Resources/integrations" -name .DS_Store -delete
-mkdir -p "$APP/Contents/Resources/tools"
-cp tools/integrate.py "$APP/Contents/Resources/tools/integrate.py"
-find "$APP/Contents/Resources/characters" -name raw -type d -prune -exec rm -rf {} +
-
-xattr -cr "$APP" 2>/dev/null || true   # 去掉文件来源标记之类的扩展属性，免得打进发布包（zip 里会多出一堆 ._ 文件）
+xattr -cr "$APP" 2>/dev/null || true   # 去掉文件来源标记之类的扩展属性，免得打进发布包
 codesign --force --deep -s - "$APP"
 echo "已编译：$APP"
 
