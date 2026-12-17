@@ -1,7 +1,36 @@
 import Foundation
 
+/// 纯白名单子进程日志模块名（严禁动态拼接外部输入）
+enum SubprocessLogModule: String, Equatable {
+    case sub2 = "sub2"
+    case codex = "codex"
+    case agy = "agy"
+}
+
+/// 纯白名单子进程错误分类（stderr 仅在内存中匹配映射至此固定枚举，严禁向日志写入任何原始或脱敏后的子进程输出字符）
+enum SubprocessErrorCategory: String, Equatable {
+    case invalidConfig = "invalid_config"
+    case sshTimeout = "ssh_timeout"
+    case sshAuthFailed = "ssh_auth_failed"
+    case sshConnectionRefused = "ssh_connection_refused"
+    case sshHostUnresolved = "ssh_host_unresolved"
+    case sshNetworkUnreachable = "ssh_network_unreachable"
+    case psqlQueryFailed = "psql_query_failed"
+    case codexAuthRequired = "codex_auth_required"
+    case codexOffline = "codex_offline"
+    case codexBinaryMissing = "codex_binary_missing"
+    case codexMethodUnsupported = "codex_method_unsupported"
+    case codexEmptyWindows = "codex_empty_windows"
+    case processTimeout = "process_timeout"
+    case processLaunchFailed = "process_launch_failed"
+    case nonzeroExit = "nonzero_exit"
+    case invalidOutput = "invalid_output"
+    case noData = "no_data"
+    case unknownError = "unknown_error"
+}
+
 extension App {
-    // MARK: 运行日志与时间/脱敏工具
+    // MARK: 运行日志与时间工具
 
     static var currentVersion: String {
         (Bundle.main.infoDictionary?["CrossPetVersion"] as? String)
@@ -29,57 +58,21 @@ extension App {
         MenuQuotaWindow.formatConfirmedTime(d, now: now, timeZone: timeZone)
     }
 
-    /// 脱敏子进程 stderr 或诊断摘要，确保绝不把 IP、主机名/别名、端口、用户名、本机路径、Token、Cookie 或密钥写入日志。
-    static func sanitizeLogSummary(_ text: String,
-                                   sensitiveLiterals: [String] = [],
-                                   maxLength: Int = 200) -> String {
-        var cleaned = text
-            .replacingOccurrences(of: "\r\n", with: " ")
-            .replacingOccurrences(of: "\n", with: " ")
-            .replacingOccurrences(of: "\r", with: " ")
-            .replacingOccurrences(of: "\t", with: " ")
+    /// 构造纯白名单结构化子进程失败日志：仅允许固定模块名、固定错误类别名、退出码与耗时。
+    static func formatSubprocessFailureLog(module: SubprocessLogModule,
+                                           category: SubprocessErrorCategory,
+                                           exitCode: Int32?,
+                                           durationMs: Int) -> String {
+        let exitText = exitCode.map(String.init) ?? "-"
+        let safeMs = max(0, durationMs)
+        return "[\(module.rawValue)] status=failed category=\(category.rawValue) exit=\(exitText) ms=\(safeMs)"
+    }
 
-        for raw in sensitiveLiterals {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            cleaned = cleaned.replacingOccurrences(of: trimmed, with: "<redacted>", options: [.caseInsensitive])
-        }
-
-        let patterns: [(String, String)] = [
-            // Bearer / API keys / tokens / cookies / passwords
-            (#"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+"#, "Bearer <redacted>"),
-            (#"\bsk-[A-Za-z0-9_-]{8,}\b"#, "<token>"),
-            (#"\bgh[pousr]_[A-Za-z0-9_]{12,}\b"#, "<token>"),
-            (#"(?i)\b(token|api[_-]?key|secret|password|passwd|cookie|authorization)\s*[:=]\s*\S+"#, "$1=<redacted>"),
-            // user@host (含邮箱或 SSH 目标)
-            (#"[A-Za-z0-9._%+-]+@[A-Za-z0-9._:-]+"#, "<user>@<host>"),
-            // IPv4 地址（含可选端口）
-            (#"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b"#, "<host>"),
-            // IPv6 地址
-            (#"\b(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}\b"#, "<host>"),
-            // 显式端口表述
-            (#"(?i)\bport\s+\d{1,5}\b"#, "port <port>"),
-            (#":\d{2,5}\b"#, ":<port>"),
-            // 主机名/域名提示（ssh: connect to host xxx）
-            (#"(?i)\b(connect to host|hostname|resolve hostname|for host)\s+\S+"#, "$1 <host>"),
-            // 本机用户目录路径
-            (#"/Users/[^/\s]+"#, "~"),
-            // 多余空格收敛
-            (#"\s{2,}"#, " ")
-        ]
-
-        for (pattern, replacement) in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern) {
-                let range = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
-                cleaned = regex.stringByReplacingMatches(in: cleaned, options: [], range: range, withTemplate: replacement)
-            }
-        }
-
-        cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
-        if cleaned.count > maxLength {
-            cleaned = String(cleaned.prefix(maxLength)) + "…"
-        }
-        return cleaned
+    func appLogSubprocessFailure(module: SubprocessLogModule,
+                                 category: SubprocessErrorCategory,
+                                 exitCode: Int32?,
+                                 durationMs: Int) {
+        appLog(Self.formatSubprocessFailureLog(module: module, category: category, exitCode: exitCode, durationMs: durationMs))
     }
 
     func appLog(_ text: String) {

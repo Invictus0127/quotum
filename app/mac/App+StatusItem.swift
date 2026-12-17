@@ -178,6 +178,7 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
         let enabled = enabledQuotaWindows()
         view.update(windows: enabled,
                     readings: menuQuotaReadings,
+                    codexExtraReadings: gptQuotaEnabled ? codexExtraReadings : [],
                     agySyncState: agySyncState,
                     gptSyncState: gptSyncState,
                     agyNotReported: agyNotReportedWindows,
@@ -229,18 +230,28 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
     }
 
     private func handleAntigravityToggleChanged(enabledWindowsChanged: [MenuQuotaWindow], turnedOn: Bool) {
-        agyRequestGen &+= 1
-        agyConsecutiveFailures = 0
-        agyNextRetryAt = .distantPast
         if turnedOn {
+            agyConsecutiveFailures = 0
+            agyNextRetryAt = .distantPast
             for w in enabledWindowsChanged { agyNotReportedWindows.remove(w) }
-            if agySyncState == .idle || agySyncState == .accountUnknown { agySyncState = .idle }
-            updateStatusBarButton()
-            refreshAntigravityQuota(.now)
+            if agyInFlight {
+                // 另一平台已触发共用的 Antigravity 刷新且仍在途：不推进代次，等在途回调落地同时更新两家
+                updateStatusBarButton()
+                if quotaPopover?.isShown == true { refreshQuotaPopover() }
+            } else {
+                agyRequestGen &+= 1
+                if agySyncState == .idle || agySyncState == .accountUnknown { agySyncState = .idle }
+                updateStatusBarButton()
+                refreshAntigravityQuota(.now)
+            }
         } else {
             for w in enabledWindowsChanged { agyNotReportedWindows.remove(w) }
             updateMenuQuotas(enabledWindowsChanged.map { ($0, nil, nil, Date(), false) })
             if !anyAntigravityQuotaEnabled {
+                // 仅当 Gemini 与 Claude 全部关闭时才作废在途代次并重置共享同步态
+                agyRequestGen &+= 1
+                agyConsecutiveFailures = 0
+                agyNextRetryAt = .distantPast
                 agyPendingFollowUpWhy = nil
                 agySyncState = .idle
                 agyVerifiedIdentity = nil
@@ -266,6 +277,7 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
             codexPendingFollowUp = false
             gptSyncState = .idle
             codexNote = ""
+            codexExtraReadings = []
             updateMenuQuotas([
                 (.codexFiveHour, nil, nil, Date(), false),
                 (.codexWeekly, nil, nil, Date(), false)
@@ -401,6 +413,7 @@ final class QuotaPopoverView: NSView {
 
     func update(windows: [MenuQuotaWindow],
                 readings: [MenuQuotaWindow: MenuQuotaReading],
+                codexExtraReadings: [CodexExtraReading] = [],
                 agySyncState: App.AgySyncState,
                 gptSyncState: App.GptSyncState = .idle,
                 agyNotReported: Set<MenuQuotaWindow> = [],
@@ -409,36 +422,72 @@ final class QuotaPopoverView: NSView {
             rowsStack.removeArrangedSubview(v)
             v.removeFromSuperview()
         }
+
+        let hasGptWindow = windows.contains(where: { !$0.isAntigravity })
+        let activeExtras = hasGptWindow ? codexExtraReadings : []
+        var renderedReadings: [MenuQuotaReading?] = []
+
         if windows.isEmpty {
             rowsStack.addArrangedSubview(emptyLabel)
         } else {
             var addedAgyGroup = false
             var addedGptSeparator = false
-            for window in windows {
-                if !window.isAntigravity && addedAgyGroup && !addedGptSeparator {
+            func ensureGptSeparator() {
+                if addedAgyGroup && !addedGptSeparator {
                     let sep = PopoverGroupSeparator()
                     rowsStack.addArrangedSubview(sep)
                     sep.widthAnchor.constraint(equalTo: rowsStack.widthAnchor).isActive = true
                     addedGptSeparator = true
                 }
-                if window.isAntigravity { addedAgyGroup = true }
-                let row = QuotaRowView(window: window,
-                                       reading: readings[window],
-                                       agySyncState: agySyncState,
-                                       gptSyncState: gptSyncState,
-                                       notReported: agyNotReported.contains(window),
-                                       now: now)
+            }
+            for window in windows {
+                if !window.isAntigravity {
+                    // 当本机 Codex 返回了非常规周期（如 1h / 24h / 14d）时，不强行展示空的固定「5 小时 / 本周」槽位误导用户
+                    if !activeExtras.isEmpty && readings[window] == nil {
+                        continue
+                    }
+                    ensureGptSeparator()
+                } else {
+                    addedAgyGroup = true
+                }
+                let reading = readings[window]
+                renderedReadings.append(reading?.rolledOver(now: now))
+                let row = QuotaRowView(
+                    title: window.displayTitle(for: reading),
+                    provider: window.provider,
+                    isAntigravity: window.isAntigravity,
+                    reading: reading,
+                    agySyncState: agySyncState,
+                    gptSyncState: gptSyncState,
+                    notReported: agyNotReported.contains(window),
+                    now: now
+                )
+                rowsStack.addArrangedSubview(row)
+                row.widthAnchor.constraint(equalTo: rowsStack.widthAnchor).isActive = true
+            }
+            for extra in activeExtras {
+                ensureGptSeparator()
+                let rolled = extra.reading.rolledOver(now: now)
+                renderedReadings.append(rolled)
+                let row = QuotaRowView(
+                    title: extra.title,
+                    provider: .gpt,
+                    isAntigravity: false,
+                    reading: extra.reading,
+                    agySyncState: agySyncState,
+                    gptSyncState: gptSyncState,
+                    notReported: false,
+                    now: now
+                )
                 rowsStack.addArrangedSubview(row)
                 row.widthAnchor.constraint(equalTo: rowsStack.widthAnchor).isActive = true
             }
         }
 
-        let validReadings = windows.compactMap { w -> MenuQuotaReading? in
-            readings[w]?.rolledOver(now: now)
-        }
+        let validReadings = renderedReadings.compactMap { $0 }
         let freshReadings = validReadings.filter { !$0.stale }
         let staleReadings = validReadings.filter { $0.stale }
-        let missingCount = windows.count - validReadings.count
+        let missingCount = renderedReadings.count - validReadings.count
 
         let hasAgy = windows.contains(where: { $0.isAntigravity })
         let hasGpt = windows.contains(where: { !$0.isAntigravity })
@@ -524,7 +573,9 @@ final class QuotaPopoverView: NSView {
 private final class QuotaRowView: NSView {
     private let progressBar = QuotaProgressBar()
 
-    init(window: MenuQuotaWindow,
+    init(title: String,
+         provider: MenuQuotaProvider,
+         isAntigravity: Bool,
          reading: MenuQuotaReading?,
          agySyncState: App.AgySyncState,
          gptSyncState: App.GptSyncState,
@@ -534,17 +585,17 @@ private final class QuotaRowView: NSView {
         translatesAutoresizingMaskIntoConstraints = false
 
         let reading = reading?.rolledOver(now: now)
-        let percent = window.percent(for: reading, now: now)
+        let percent = MenuQuotaWindow.percentValue(for: reading, now: now)
         let isStale = reading?.stale == true
 
-        let iconView = NSImageView(image: QuotaBrandIcons.iconImage(for: window.provider, size: 14))
+        let iconView = NSImageView(image: QuotaBrandIcons.iconImage(for: provider, size: 14))
         iconView.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             iconView.widthAnchor.constraint(equalToConstant: 14),
             iconView.heightAnchor.constraint(equalToConstant: 14)
         ])
 
-        let titleLabel = NSTextField(labelWithString: window.rawValue)
+        let titleLabel = NSTextField(labelWithString: title)
         titleLabel.font = .systemFont(ofSize: 13, weight: .medium)
         titleLabel.textColor = .labelColor
 
@@ -561,15 +612,21 @@ private final class QuotaRowView: NSView {
         topRow.orientation = .horizontal
         topRow.alignment = .centerY
 
-        let fillColor: NSColor = percent != nil ? QuotaBrandIcons.brandColor(for: window.provider) : .clear
+        let fillColor: NSColor = percent != nil ? QuotaBrandIcons.brandColor(for: provider) : .clear
         progressBar.configure(fraction: percent.map { Double($0) / 100.0 } ?? 0, fillColor: fillColor)
 
         let subtitleText: String
         if let pct = percent {
-            let resetDesc = window.resetDescription(for: reading, now: now)
+            let resetDesc = MenuQuotaWindow.formatResetDescription(for: reading, now: now)
             if isStale, let reading {
                 let confirmedAt = MenuQuotaWindow.formatConfirmedTime(reading.sampledAt, now: now)
-                if !window.isAntigravity, case .failed(let msg) = gptSyncState {
+                if reading.rolledOverFromReset {
+                    if !isAntigravity, case .failed(let msg) = gptSyncState {
+                        subtitleText = "已过重置点，待刷新确认（\(msg) · 上次确认 \(confirmedAt)）"
+                    } else {
+                        subtitleText = "已过重置点，待刷新确认 · 上次确认 \(confirmedAt)"
+                    }
+                } else if !isAntigravity, case .failed(let msg) = gptSyncState {
                     subtitleText = "\(msg)，暂显上次记录（\(confirmedAt)）"
                 } else if notReported {
                     subtitleText = "本次未返回 · 上次确认 \(confirmedAt)"
@@ -585,7 +642,7 @@ private final class QuotaRowView: NSView {
             } else {
                 subtitleText = "实时同步中"
             }
-        } else if window.isAntigravity {
+        } else if isAntigravity {
             switch agySyncState {
             case .binaryMissing: subtitleText = "未找到 Antigravity 命令行"
             case .accountUnknown: subtitleText = "正在确认当前账号…"

@@ -10,6 +10,27 @@ enum CodexQuotaSource {
         let remaining: Double
         let resetsAt: Date?
         let windowDurationMins: Int?
+
+        var periodLabel: String {
+            if let mins = windowDurationMins, mins > 0 {
+                return MenuQuotaWindow.formatDurationLabel(minutes: mins)
+            }
+            return "当前周期"
+        }
+
+        var displayTitle: String {
+            "GPT \(periodLabel)"
+        }
+    }
+
+    struct ExtractedWindows: Equatable {
+        let fiveHour: WindowReading?
+        let weekly: WindowReading?
+        let others: [WindowReading]
+
+        var hasAnyWindow: Bool {
+            fiveHour != nil || weekly != nil || !others.isEmpty
+        }
     }
 
     static let cacheDefaultsKey = "codexQuotaCache.v1"
@@ -68,10 +89,12 @@ enum CodexQuotaSource {
         return isExecutable(bundled) ? bundled : nil
     }
 
-    /// 从 Codex rateLimits 响应中提取 5 小时与周/长窗口读数：
-    /// - 周窗口放宽为 `windowDurationMins >= 10080` 或非 5h 的次级长窗口；
+    /// 从 Codex rateLimits 响应中按真实时长严格提取窗口：
+    /// - `fiveHour` 仅匹配约 5 小时窗口（`240...360` 分钟）；
+    /// - `weekly` 仅匹配约 7 天周窗口（`9900...10260` 分钟）；
+    /// - 其余合法周期（如 60m、1440m、20160m 或未知时长）放入 `others`，按真实时长动态展示，绝不塞进「5 小时 / 本周」固定槽位；
     /// - `usedPercent` 统一夹紧到 `[0, 100]`。
-    static func extractWindows(from rateLimits: [String: Any]) -> (fiveHour: WindowReading?, weekly: WindowReading?) {
+    static func extractWindows(from rateLimits: [String: Any]) -> ExtractedWindows {
         let maxValidEpochSec = PowertoolsQuotaCache.maxValidEpochMs / 1000.0
         func parsePool(_ raw: [String: Any]) -> WindowReading? {
             guard let usedNum = raw["usedPercent"] as? NSNumber,
@@ -79,9 +102,10 @@ enum CodexQuotaSource {
                   usedNum.doubleValue.isFinite else { return nil }
             let clampedUsed = max(0.0, min(100.0, usedNum.doubleValue))
             let remaining = max(0.0, min(1.0, (100.0 - clampedUsed) / 100.0))
-            let mins = (raw["windowDurationMins"] as? NSNumber).flatMap {
+            let rawMins = (raw["windowDurationMins"] as? NSNumber).flatMap {
                 CFGetTypeID($0) != CFBooleanGetTypeID() ? $0.intValue : nil
             }
+            let mins = rawMins.flatMap { $0 > 0 ? $0 : nil }
             let reset = (raw["resetsAt"] as? NSNumber).flatMap { n -> Date? in
                 guard CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
                 let d = n.doubleValue
@@ -97,35 +121,43 @@ enum CodexQuotaSource {
                 parsedPools.append((idx, reading))
             }
         }
-        guard !parsedPools.isEmpty else { return (nil, nil) }
+        guard !parsedPools.isEmpty else {
+            return ExtractedWindows(fiveHour: nil, weekly: nil, others: [])
+        }
 
         let fiveMatch = parsedPools.first(where: { $0.reading.windowDurationMins == 300 })
             ?? parsedPools.first(where: {
                 guard let m = $0.reading.windowDurationMins else { return false }
-                return m > 0 && m < 1440
+                return MenuQuotaWindow.fiveHourDurationRange.contains(m)
             })
 
         let weeklyMatch = parsedPools.first(where: {
-            guard $0.index != fiveMatch?.index, let m = $0.reading.windowDurationMins else { return false }
-            return m >= 10080
+            $0.index != fiveMatch?.index && $0.reading.windowDurationMins == 10080
         }) ?? parsedPools.first(where: {
-            guard $0.index != fiveMatch?.index else { return false }
-            if let m = $0.reading.windowDurationMins {
-                return m > 300
-            }
-            return true
+            guard $0.index != fiveMatch?.index, let m = $0.reading.windowDurationMins else { return false }
+            return MenuQuotaWindow.weeklyDurationRange.contains(m)
         })
 
-        return (fiveMatch?.reading, weeklyMatch?.reading)
+        let usedIndices = Set([fiveMatch?.index, weeklyMatch?.index].compactMap { $0 })
+        let others = parsedPools
+            .filter { !usedIndices.contains($0.index) }
+            .map(\.reading)
+
+        return ExtractedWindows(
+            fiveHour: fiveMatch?.reading,
+            weekly: weeklyMatch?.reading,
+            others: others
+        )
     }
 
-    /// 跨重启持久化缓存（仅存数值与时间戳，绝不存账号标识或凭据）。
+    /// 跨重启持久化缓存（仅存数值、时长与时间戳，绝不存账号标识或凭据）。
     static func saveCachedReadings(fiveHour: MenuQuotaReading?,
                                    weekly: MenuQuotaReading?,
+                                   extras: [CodexExtraReading] = [],
                                    store: UserDefaults = defaults,
                                    now: Date = Date()) {
         var winPayload: [String: [String: Any]] = [:]
-        func encode(_ r: MenuQuotaReading?) -> [String: Any]? {
+        func encode(_ r: MenuQuotaReading?, durationOverride: Int? = nil) -> [String: Any]? {
             guard let r, r.remaining.isFinite, r.sampledAt <= now.addingTimeInterval(60) else { return nil }
             var dict: [String: Any] = [
                 "remaining": max(0.0, min(1.0, r.remaining)),
@@ -134,26 +166,36 @@ enum CodexQuotaSource {
             if let reset = r.resetsAt {
                 dict["resetsAt"] = reset.timeIntervalSince1970
             }
+            if let mins = durationOverride ?? r.windowDurationMins, mins > 0 {
+                dict["windowDurationMins"] = mins
+            }
+            if r.rolledOverFromReset {
+                dict["rolledOver"] = true
+            }
             return dict
         }
         if let f = encode(fiveHour) { winPayload["fiveHour"] = f }
         if let w = encode(weekly) { winPayload["weekly"] = w }
-        if winPayload.isEmpty {
+        let encodedExtras: [[String: Any]] = extras.compactMap { encode($0.reading, durationOverride: $0.durationMins) }
+
+        if winPayload.isEmpty && encodedExtras.isEmpty {
             store.removeObject(forKey: cacheDefaultsKey)
             return
         }
-        let payload: [String: Any] = ["version": 1, "windows": winPayload]
+        var payload: [String: Any] = ["version": 1, "windows": winPayload]
+        if !encodedExtras.isEmpty {
+            payload["others"] = encodedExtras
+        }
         if let data = try? JSONSerialization.data(withJSONObject: payload) {
             store.set(data, forKey: cacheDefaultsKey)
         }
     }
 
-    static func loadCachedReadings(store: UserDefaults = defaults,
-                                   now: Date = Date()) -> [MenuQuotaWindow: MenuQuotaReading] {
+    static func loadCachedState(store: UserDefaults = defaults,
+                                now: Date = Date()) -> (windows: [MenuQuotaWindow: MenuQuotaReading], extras: [CodexExtraReading]) {
         guard let data = store.data(forKey: cacheDefaultsKey),
               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              (root["version"] as? NSNumber)?.intValue == 1,
-              let windows = root["windows"] as? [String: [String: Any]] else { return [:] }
+              (root["version"] as? NSNumber)?.intValue == 1 else { return ([:], []) }
         let maxValidEpochSec = PowertoolsQuotaCache.maxValidEpochMs / 1000.0
         func decode(_ item: [String: Any]?) -> MenuQuotaReading? {
             guard let item,
@@ -168,28 +210,114 @@ enum CodexQuotaSource {
                 guard d.isFinite, d > 0, d <= maxValidEpochSec else { return nil }
                 resetsAt = Date(timeIntervalSince1970: d)
             }
-            let reading = MenuQuotaReading(remaining: max(0.0, min(1.0, rawRem)), resetsAt: resetsAt, sampledAt: sampledAt, stale: true)
+            let mins = (item["windowDurationMins"] as? NSNumber).flatMap {
+                CFGetTypeID($0) != CFBooleanGetTypeID() && $0.intValue > 0 ? $0.intValue : nil
+            }
+            let rolled = (item["rolledOver"] as? Bool) ?? false
+            let reading = MenuQuotaReading(
+                remaining: max(0.0, min(1.0, rawRem)),
+                resetsAt: resetsAt,
+                sampledAt: sampledAt,
+                stale: true,
+                windowDurationMins: mins,
+                rolledOverFromReset: rolled
+            )
             return reading.rolledOver(now: now)
         }
         var out: [MenuQuotaWindow: MenuQuotaReading] = [:]
-        if let f = decode(windows["fiveHour"]) { out[.codexFiveHour] = f }
-        if let w = decode(windows["weekly"]) { out[.codexWeekly] = w }
-        return out
+        var extras: [CodexExtraReading] = []
+        if let windows = root["windows"] as? [String: [String: Any]] {
+            if let f = decode(windows["fiveHour"]) {
+                if let m = f.windowDurationMins, !MenuQuotaWindow.fiveHourDurationRange.contains(m) {
+                    extras.append(CodexExtraReading(durationMins: m, reading: f))
+                } else {
+                    out[.codexFiveHour] = f
+                }
+            }
+            if let w = decode(windows["weekly"]) {
+                if let m = w.windowDurationMins, !MenuQuotaWindow.weeklyDurationRange.contains(m) {
+                    extras.append(CodexExtraReading(durationMins: m, reading: w))
+                } else {
+                    out[.codexWeekly] = w
+                }
+            }
+        }
+        if let rawOthers = root["others"] as? [[String: Any]] {
+            for item in rawOthers {
+                if let r = decode(item) {
+                    extras.append(CodexExtraReading(durationMins: r.windowDurationMins, reading: r))
+                }
+            }
+        }
+        return (out, extras)
+    }
+
+    static func loadCachedReadings(store: UserDefaults = defaults,
+                                   now: Date = Date()) -> [MenuQuotaWindow: MenuQuotaReading] {
+        loadCachedState(store: store, now: now).windows
+    }
+
+    /// 仅在内存中将错误与子进程 stderr 归纳为固定白名单错误枚举，绝不透传或落盘任何原始文本。
+    static func classifyErrorCategory(error: String?,
+                                      stderr: String = "",
+                                      exitCode: Int32? = nil) -> SubprocessErrorCategory {
+        let low = ((error ?? "") + " " + stderr).lowercased()
+        if low.contains("method not found") || low.contains("not supported") || low.contains("unsupported") {
+            return .codexMethodUnsupported
+        }
+        if low.contains("没找到 codex") || low.contains("enoent") || low.contains("no such file") || low.contains("command not found") {
+            return .codexBinaryMissing
+        }
+        if low.contains("authentication") || low.contains("unauthenticated") || low.contains("unauthorized")
+            || low.contains("not logged in") || low.contains("login required") || low.contains("sign in")
+            || low.contains("signin") || low.contains("login") || low.contains("401") || low.contains("auth") {
+            return .codexAuthRequired
+        }
+        if low.contains("超时") || low.contains("timeout") || low.contains("timed out")
+            || low.contains("etimedout") || low.contains("deadline") {
+            return .processTimeout
+        }
+        if low.contains("offline") || low.contains("network") || low.contains("dns")
+            || low.contains("enotfound") || low.contains("eai_again")
+            || low.contains("econnrefused") || low.contains("econnreset")
+            || low.contains("ehostunreach") || low.contains("enetunreach")
+            || low.contains("connection refused") || low.contains("connection reset")
+            || low.contains("could not resolve") || low.contains("failed to connect")
+            || low.contains("unable to connect") || low.contains("socket hang up")
+            || low.contains("fetch failed") || low.contains("no internet")
+            || low.contains("tls") || low.contains("ssl") {
+            return .codexOffline
+        }
+        if low.contains("没给额度") || low.contains("empty_windows") {
+            return .codexEmptyWindows
+        }
+        if low.contains("起不来 codex") {
+            return .processLaunchFailed
+        }
+        if low.contains("提前退出") || (exitCode != nil && exitCode != 0) {
+            return .nonzeroExit
+        }
+        return .unknownError
+    }
+
+    static func humanErrorMessage(for category: SubprocessErrorCategory) -> String {
+        switch category {
+        case .codexAuthRequired: return "需先登录本机 Codex"
+        case .codexBinaryMissing: return "未找到本机 Codex"
+        case .processTimeout: return "本机 Codex 响应超时"
+        case .codexOffline: return "本机 Codex 网络未连接"
+        case .codexMethodUnsupported: return "当前本机 Codex 版本不支持额度查询"
+        case .codexEmptyWindows: return "未获取到有效额度窗口"
+        case .processLaunchFailed: return "无法启动本机 Codex"
+        case .nonzeroExit: return "本机 Codex 异常退出"
+        default: return "本机 Codex 暂不可用"
+        }
     }
 
     /// 把原始错误归纳为面向用户的简短中文提示，不暴露裸英文报错。
-    static func humanErrorMessage(from rawError: String?) -> String {
-        let low = (rawError ?? "").lowercased()
-        if low.contains("authentication") || low.contains("unauthorized") || low.contains("login") || low.contains("auth") {
-            return "需先登录本机 Codex"
-        }
-        if low.contains("没找到 codex") || low.contains("not found") {
-            return "未找到本机 Codex"
-        }
-        if low.contains("超时") || low.contains("timeout") {
-            return "本机 Codex 响应超时"
-        }
-        return "本机 Codex 暂不可用"
+    static func humanErrorMessage(from rawError: String?, category: SubprocessErrorCategory? = nil) -> String {
+        let resolved = category ?? classifyErrorCategory(error: rawError)
+        return humanErrorMessage(for: resolved)
     }
 
     /// 先 SIGTERM，2 秒后仍活着就 SIGKILL，避免忽略 SIGTERM 的子进程一直挂着
@@ -217,15 +345,15 @@ enum CodexQuotaSource {
 
     /// 问一次额度。done 在后台线程调用且只调一次：(rateLimits, error, 毫秒)
     static func queryLive(binary: String, timeout: TimeInterval = 15, done: @escaping ([String: Any]?, String?, Int) -> Void) {
-        queryLiveDetailed(binary: binary, timeout: timeout) { rl, err, _, ms in
+        queryLiveDetailed(binary: binary, timeout: timeout) { rl, err, _, _, ms in
             done(rl, err, ms)
         }
     }
 
-    /// 带脱敏 stderr 尾部摘要的查询入口。
+    /// 带纯白名单错误分类的查询入口：stderr 仅在内存中归类，绝不透传或落盘原始/脱敏文本。
     static func queryLiveDetailed(binary: String,
                                   timeout: TimeInterval = 15,
-                                  done: @escaping ([String: Any]?, String?, String?, Int) -> Void) {
+                                  done: @escaping ([String: Any]?, String?, SubprocessErrorCategory?, Int32?, Int) -> Void) {
         let started = Date()
         let p = Process(); p.executableURL = URL(fileURLWithPath: binary); p.arguments = ["app-server"]
         let inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
@@ -239,10 +367,14 @@ enum CodexQuotaSource {
             lock.unlock()
             outPipe.fileHandleForReading.readabilityHandler = nil
             errPipe.fileHandleForReading.readabilityHandler = nil
+            let exitCode: Int32? = p.isRunning ? nil : p.terminationStatus
             if p.isRunning { terminateWithFallback(p) }
             let rawErrText = String(decoding: capturedErr, as: UTF8.self)
-            let sanitizedErr = App.sanitizeLogSummary(rawErrText)
-            done(rl, err, sanitizedErr.isEmpty ? nil : sanitizedErr, Int(Date().timeIntervalSince(started) * 1000))
+            let category: SubprocessErrorCategory? = (rl == nil)
+                ? classifyErrorCategory(error: err, stderr: rawErrText, exitCode: exitCode)
+                : nil
+            let ms = Int(Date().timeIntervalSince(started) * 1000)
+            done(rl, err, category, exitCode, ms)
         }
         errPipe.fileHandleForReading.readabilityHandler = { h in
             let chunk = h.availableData
@@ -280,7 +412,7 @@ enum CodexQuotaSource {
                 finish(rl, rl == nil ? "Codex 服务没给额度" : nil); return
             }
         }
-        do { try p.run() } catch { finish(nil, "起不来 Codex：\(error.localizedDescription)"); return }
+        do { try p.run() } catch { finish(nil, "起不来 Codex"); return }
         let send = { (o: [String: Any]) in
             if let d = try? JSONSerialization.data(withJSONObject: o) { try? inPipe.fileHandleForWriting.write(contentsOf: d + Data([0x0A])) }
         }
@@ -290,13 +422,19 @@ enum CodexQuotaSource {
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { finish(nil, "超时（\(Int(timeout)) 秒没回）") }
     }
 
-    /// 运行状态里的简写：5小时已用 3%，本周已用 40%
+    /// 运行状态里的简写：按真实周期展示（如 5 小时已用 3%，本周已用 40%，24 小时已用 60%）
     static func brief(_ rl: [String: Any]) -> String {
         ["primary", "secondary"].compactMap { k -> String? in
-            guard let w = rl[k] as? [String: Any], let u = w["usedPercent"] as? NSNumber, u.doubleValue.isFinite else { return nil }
+            guard let w = rl[k] as? [String: Any],
+                  let u = w["usedPercent"] as? NSNumber,
+                  CFGetTypeID(u) != CFBooleanGetTypeID(),
+                  u.doubleValue.isFinite else { return nil }
             let clamped = max(0.0, min(100.0, u.doubleValue))
-            let mins = (w["windowDurationMins"] as? NSNumber)?.intValue ?? 0
-            return "\(mins >= 10080 ? "本周" : mins >= 1440 ? "今日" : "\(max(1, mins / 60))小时")已用 \(Int(clamped.rounded()))%"
+            let mins = (w["windowDurationMins"] as? NSNumber).flatMap {
+                CFGetTypeID($0) != CFBooleanGetTypeID() && $0.intValue > 0 ? $0.intValue : nil
+            } ?? 0
+            let label = MenuQuotaWindow.formatDurationLabel(minutes: mins)
+            return "\(label)已用 \(Int(clamped.rounded()))%"
         }.joined(separator: "，")
     }
 

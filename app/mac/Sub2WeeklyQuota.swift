@@ -31,12 +31,32 @@ enum Sub2ErrorKind: Equatable {
 struct Sub2FetchResult: Equatable {
     let snapshot: Sub2QuotaSnapshot?
     let errorKind: Sub2ErrorKind?
-    let stderrSummary: String?
+    /// 纯白名单结构化错误分类（用于写入日志；绝不携带任何原始或脱敏后的子进程输出文本）
+    let errorCategory: SubprocessErrorCategory?
+    let exitCode: Int32?
+    let durationMs: Int
+
+    init(snapshot: Sub2QuotaSnapshot?,
+         errorKind: Sub2ErrorKind?,
+         errorCategory: SubprocessErrorCategory? = nil,
+         exitCode: Int32? = nil,
+         durationMs: Int = 0) {
+        self.snapshot = snapshot
+        self.errorKind = errorKind
+        self.errorCategory = errorCategory
+        self.exitCode = exitCode
+        self.durationMs = durationMs
+    }
 }
 
 /// sub2 在上游请求后记下的单个速率限制窗口（5 小时或 7 天复用同一结构）。
 struct Sub2WeeklyQuota: Equatable {
     static let maxValidEpochSeconds: Double = 8_640_000_000_000
+
+    /// 严格公历 ISO-8601 时间戳正则（无反斜杠、校验大小月与闰年 2/29 及合法时分秒与时区），
+    /// 在 PostgreSQL `::timestamptz` 强转前兜底，防止单条脏数据令整条 SQL 报错。
+    static let strictISOTimestampRegex =
+        "^((19[7-9][0-9]|2[0-9]{3})-((0[13578]|1[02])-(0[1-9]|[12][0-9]|3[01])|(0[469]|11)-(0[1-9]|[12][0-9]|30)|02-(0[1-9]|1[0-9]|2[0-8]))|(19(7[26]|8[048]|9[26])|2[0-9](0[48]|[2468][048]|[13579][26])|2[048]00)-02-29)[T ]([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,9})?(Z|[+-]([01][0-9]|2[0-3]):?[0-5][0-9])?$"
 
     let used: Double
     let sampledAt: Date
@@ -149,58 +169,107 @@ struct Sub2WeeklyQuota: Equatable {
         return args
     }
 
-    // MARK: 改进的只读 SQL 查询（自动选最新活跃可调度 OpenAI 账号，优先 codex_5h_* / codex_7d_* 并兼容 primary/secondary，允许 reset_after_seconds >= 0 及浮点）
+    // MARK: 健壮的只读 SQL 查询
+    // - 选号优先排在有合法 `codex_*` 额度数据的活跃可调度 OpenAI 账号前面（NULLS LAST 覆盖空账号）
+    // - 所有 `::timestamptz` 强转前先用严格公历 ISO-8601 正则校验，防单条脏数据令整条 SQL 报错
+    // - 5 小时与 7 天双窗口独立解析、字段级回退（300: direct -> primary -> secondary；10080: direct -> secondary -> primary），与 Swift `parseExtra` 优先级完全一致
 
     static let querySQL: String = """
         WITH acct AS (
-          SELECT extra
+          SELECT extra,
+                 CASE
+                   WHEN extra->>'codex_usage_updated_at' ~ '\(strictISOTimestampRegex)'
+                   THEN extract(epoch FROM (extra->>'codex_usage_updated_at')::timestamptz)
+                 END AS sampled_epoch
             FROM accounts
            WHERE platform='openai' AND deleted_at IS NULL AND status='active' AND schedulable=true
-           ORDER BY (CASE WHEN extra->>'codex_usage_updated_at' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}' THEN (extra->>'codex_usage_updated_at')::timestamptz END) DESC NULLS LAST, id ASC
+           ORDER BY
+             CASE WHEN extra->>'codex_usage_updated_at' ~ '\(strictISOTimestampRegex)'
+                   AND (
+                     extra->>'codex_5h_used_percent' ~ '^-?[0-9]+([.][0-9]+)?$'
+                     OR extra->>'codex_7d_used_percent' ~ '^-?[0-9]+([.][0-9]+)?$'
+                     OR extra->>'codex_primary_used_percent' ~ '^-?[0-9]+([.][0-9]+)?$'
+                     OR extra->>'codex_secondary_used_percent' ~ '^-?[0-9]+([.][0-9]+)?$'
+                   )
+                  THEN 0 ELSE 1 END ASC,
+             (CASE WHEN extra->>'codex_usage_updated_at' ~ '\(strictISOTimestampRegex)'
+                   THEN (extra->>'codex_usage_updated_at')::timestamptz END) DESC NULLS LAST,
+             id ASC
            LIMIT 1
         ),
-        win AS (
+        raw_win AS (
           SELECT w.minutes,
-                 w.used,
-                 extract(epoch FROM (acct.extra->>'codex_usage_updated_at')::timestamptz) AS sampled_epoch,
+                 acct.sampled_epoch,
+                 COALESCE(
+                   CASE WHEN w.direct_used ~ '^-?[0-9]+([.][0-9]+)?$' THEN w.direct_used END,
+                   CASE WHEN w.fb1_used ~ '^-?[0-9]+([.][0-9]+)?$' THEN w.fb1_used END,
+                   CASE WHEN w.fb2_used ~ '^-?[0-9]+([.][0-9]+)?$' THEN w.fb2_used END
+                 ) AS used,
                  CASE
-                   WHEN w.reset_at ~ '^[0-9]+(\\.[0-9]+)?$' THEN
-                     CASE WHEN w.reset_at::double precision > 100000000000
-                          THEN w.reset_at::double precision / 1000.0
-                          ELSE w.reset_at::double precision END
-                   WHEN w.reset_at ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}' THEN extract(epoch FROM w.reset_at::timestamptz)
-                   WHEN w.seconds ~ '^[0-9]+(\\.[0-9]+)?$' AND w.seconds::double precision BETWEEN 0 AND w.max_sec
-                     THEN extract(epoch FROM (acct.extra->>'codex_usage_updated_at')::timestamptz) + w.seconds::double precision
-                 END AS reset_epoch
+                   WHEN w.direct_reset_at ~ '^[0-9]+([.][0-9]+)?$' THEN
+                     CASE WHEN w.direct_reset_at::double precision > 100000000000
+                          THEN w.direct_reset_at::double precision / 1000.0
+                          ELSE w.direct_reset_at::double precision END
+                   WHEN w.direct_reset_at ~ '\(strictISOTimestampRegex)' THEN
+                     extract(epoch FROM w.direct_reset_at::timestamptz)
+                 END AS direct_reset_epoch,
+                 COALESCE(
+                   CASE WHEN w.direct_sec ~ '^[0-9]+([.][0-9]+)?$'
+                         AND w.direct_sec::double precision BETWEEN 0 AND w.max_sec
+                        THEN w.direct_sec::double precision END,
+                   CASE WHEN w.fb1_sec ~ '^[0-9]+([.][0-9]+)?$'
+                         AND w.fb1_sec::double precision BETWEEN 0 AND w.max_sec
+                        THEN w.fb1_sec::double precision END,
+                   CASE WHEN w.fb2_sec ~ '^[0-9]+([.][0-9]+)?$'
+                         AND w.fb2_sec::double precision BETWEEN 0 AND w.max_sec
+                        THEN w.fb2_sec::double precision END
+                 ) AS fallback_sec
             FROM acct CROSS JOIN LATERAL (VALUES
               ('300',
-               COALESCE(NULLIF(acct.extra->>'codex_5h_used_percent',''),
-                        CASE WHEN acct.extra->>'codex_primary_window_minutes'='300' THEN acct.extra->>'codex_primary_used_percent'
-                             WHEN acct.extra->>'codex_secondary_window_minutes'='300' THEN acct.extra->>'codex_secondary_used_percent' END),
-               NULLIF(acct.extra->>'codex_5h_reset_at',''),
-               COALESCE(NULLIF(acct.extra->>'codex_5h_reset_after_seconds',''),
-                        CASE WHEN acct.extra->>'codex_primary_window_minutes'='300' THEN acct.extra->>'codex_primary_reset_after_seconds'
-                             WHEN acct.extra->>'codex_secondary_window_minutes'='300' THEN acct.extra->>'codex_secondary_reset_after_seconds' END),
+               acct.extra->>'codex_5h_used_percent',
+               CASE WHEN acct.extra->>'codex_primary_window_minutes'='300' THEN acct.extra->>'codex_primary_used_percent' END,
+               CASE WHEN acct.extra->>'codex_secondary_window_minutes'='300' THEN acct.extra->>'codex_secondary_used_percent' END,
+               acct.extra->>'codex_5h_reset_at',
+               acct.extra->>'codex_5h_reset_after_seconds',
+               CASE WHEN acct.extra->>'codex_primary_window_minutes'='300' THEN acct.extra->>'codex_primary_reset_after_seconds' END,
+               CASE WHEN acct.extra->>'codex_secondary_window_minutes'='300' THEN acct.extra->>'codex_secondary_reset_after_seconds' END,
                18000.0),
               ('10080',
-               COALESCE(NULLIF(acct.extra->>'codex_7d_used_percent',''),
-                        CASE WHEN acct.extra->>'codex_secondary_window_minutes'='10080' THEN acct.extra->>'codex_secondary_used_percent'
-                             WHEN acct.extra->>'codex_primary_window_minutes'='10080' THEN acct.extra->>'codex_primary_used_percent' END),
-               NULLIF(acct.extra->>'codex_7d_reset_at',''),
-               COALESCE(NULLIF(acct.extra->>'codex_7d_reset_after_seconds',''),
-                        CASE WHEN acct.extra->>'codex_secondary_window_minutes'='10080' THEN acct.extra->>'codex_secondary_reset_after_seconds'
-                             WHEN acct.extra->>'codex_primary_window_minutes'='10080' THEN acct.extra->>'codex_primary_reset_after_seconds' END),
+               acct.extra->>'codex_7d_used_percent',
+               CASE WHEN acct.extra->>'codex_secondary_window_minutes'='10080' THEN acct.extra->>'codex_secondary_used_percent' END,
+               CASE WHEN acct.extra->>'codex_primary_window_minutes'='10080' THEN acct.extra->>'codex_primary_used_percent' END,
+               acct.extra->>'codex_7d_reset_at',
+               acct.extra->>'codex_7d_reset_after_seconds',
+               CASE WHEN acct.extra->>'codex_secondary_window_minutes'='10080' THEN acct.extra->>'codex_secondary_reset_after_seconds' END,
+               CASE WHEN acct.extra->>'codex_primary_window_minutes'='10080' THEN acct.extra->>'codex_primary_reset_after_seconds' END,
                604800.0)
-            ) AS w(minutes, used, reset_at, seconds, max_sec)
-           WHERE acct.extra->>'codex_usage_updated_at' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}'
-             AND w.used ~ '^-?[0-9]+(\\.[0-9]+)?$'
+            ) AS w(minutes, direct_used, fb1_used, fb2_used, direct_reset_at, direct_sec, fb1_sec, fb2_sec, max_sec)
+           WHERE acct.sampled_epoch IS NOT NULL
+        ),
+        win AS (
+          SELECT minutes,
+                 used,
+                 sampled_epoch,
+                 CASE
+                   WHEN direct_reset_epoch IS NOT NULL
+                    AND direct_reset_epoch >= sampled_epoch
+                    AND direct_reset_epoch <= 8640000000000.0
+                   THEN direct_reset_epoch
+                   WHEN fallback_sec IS NOT NULL
+                   THEN sampled_epoch + fallback_sec
+                 END AS reset_epoch
+            FROM raw_win
+           WHERE used IS NOT NULL
         )
         SELECT minutes, used, sampled_epoch, reset_epoch
           FROM win
-         WHERE reset_epoch IS NOT NULL
+         WHERE reset_epoch IS NOT NULL AND reset_epoch >= sampled_epoch
         """
 
-    /// 纯 Swift 解析 `accounts.extra` 字典（与 `querySQL` 口径一致，便于单元测试覆盖字段优先级与边界）。
+    /// 纯 Swift 解析 `accounts.extra` 字典（与 `querySQL` 优先级与字段级回退口径 100% 一致）：
+    /// - 5h 与 7d 彼此独立校验、独立回退、独立产出；
+    /// - 当某窗口直接字段缺失、格式非法或 `reset_at < sampledAt` 时，自动按优先级回退到 `reset_after_seconds` / `primary` / `secondary`；
+    /// - 单窗口异常或过期绝不拖累另一个有效窗口。
     static func parseExtra(_ extra: [String: Any]) -> Sub2QuotaSnapshot? {
         func stringVal(_ key: String) -> String? {
             guard let raw = extra[key] else { return nil }
@@ -213,6 +282,10 @@ struct Sub2WeeklyQuota: Equatable {
             }
             return nil
         }
+        func finiteDouble(_ key: String) -> Double? {
+            guard let raw = stringVal(key), let v = Double(raw), v.isFinite else { return nil }
+            return v
+        }
         func parseISO(_ stamp: String) -> Double? {
             if let d = (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(stamp))
                 ?? (try? Date.ISO8601FormatStyle().parse(stamp)) {
@@ -221,7 +294,8 @@ struct Sub2WeeklyQuota: Equatable {
             return nil
         }
         guard let updatedRaw = stringVal("codex_usage_updated_at"),
-              let sampledEpoch = parseISO(updatedRaw) else { return nil }
+              let sampledEpoch = parseISO(updatedRaw),
+              sampledEpoch.isFinite, sampledEpoch > 0, sampledEpoch <= maxValidEpochSeconds else { return nil }
 
         let primaryMins = stringVal("codex_primary_window_minutes")
         let secondaryMins = stringVal("codex_secondary_window_minutes")
@@ -230,30 +304,62 @@ struct Sub2WeeklyQuota: Equatable {
                          directUsedKey: String,
                          directResetAtKey: String,
                          directResetSecKey: String,
+                         preferSecondaryFallback: Bool,
                          maxSeconds: Double) -> Sub2WeeklyQuota? {
-            let usedRaw: String? = stringVal(directUsedKey)
-                ?? (primaryMins == targetMins ? stringVal("codex_primary_used_percent")
-                    : (secondaryMins == targetMins ? stringVal("codex_secondary_used_percent") : nil))
-            guard let usedRaw, let usedVal = Double(usedRaw), usedVal.isFinite else { return nil }
+            let fallbackSlots: [(mins: String?, usedKey: String, secKey: String)] = preferSecondaryFallback
+                ? [
+                    (secondaryMins, "codex_secondary_used_percent", "codex_secondary_reset_after_seconds"),
+                    (primaryMins, "codex_primary_used_percent", "codex_primary_reset_after_seconds")
+                ]
+                : [
+                    (primaryMins, "codex_primary_used_percent", "codex_primary_reset_after_seconds"),
+                    (secondaryMins, "codex_secondary_used_percent", "codex_secondary_reset_after_seconds")
+                ]
 
-            let resetEpoch: Double?
-            if let rawResetAt = stringVal(directResetAtKey) {
-                if let num = Double(rawResetAt), num.isFinite {
-                    resetEpoch = num > 100_000_000_000 ? (num / 1000.0) : num
-                } else {
-                    resetEpoch = parseISO(rawResetAt)
-                }
-            } else {
-                let secRaw: String? = stringVal(directResetSecKey)
-                    ?? (primaryMins == targetMins ? stringVal("codex_primary_reset_after_seconds")
-                        : (secondaryMins == targetMins ? stringVal("codex_secondary_reset_after_seconds") : nil))
-                if let secRaw, let sec = Double(secRaw), sec.isFinite, sec >= 0, sec <= maxSeconds {
-                    resetEpoch = sampledEpoch + sec
-                } else {
-                    resetEpoch = nil
+            // 1. used_percent：优先直接字段，直接字段缺失或非法时回退匹配窗口的 primary/secondary
+            var resolvedUsed = finiteDouble(directUsedKey)
+            if resolvedUsed == nil {
+                for slot in fallbackSlots where slot.mins == targetMins {
+                    if let v = finiteDouble(slot.usedKey) {
+                        resolvedUsed = v
+                        break
+                    }
                 }
             }
-            guard let resetEpoch else { return nil }
+            guard let usedVal = resolvedUsed else { return nil }
+
+            // 2. resetEpoch：优先直接 reset_at（须合法且 >= sampledEpoch）；无效或过期时自动回退至 reset_after_seconds（直接 -> primary/secondary）
+            var resolvedResetEpoch: Double? = nil
+            if let rawResetAt = stringVal(directResetAtKey) {
+                let candidate: Double?
+                if let num = Double(rawResetAt), num.isFinite {
+                    candidate = num > 100_000_000_000 ? (num / 1000.0) : num
+                } else {
+                    candidate = parseISO(rawResetAt)
+                }
+                if let candidate,
+                   candidate.isFinite,
+                   candidate >= sampledEpoch,
+                   candidate <= maxValidEpochSeconds {
+                    resolvedResetEpoch = candidate
+                }
+            }
+            if resolvedResetEpoch == nil {
+                let secCandidates: [Double?] = [finiteDouble(directResetSecKey)]
+                    + fallbackSlots.compactMap { slot in
+                        slot.mins == targetMins ? finiteDouble(slot.secKey) : nil
+                    }
+                for candidate in secCandidates {
+                    if let sec = candidate, sec.isFinite, sec >= 0, sec <= maxSeconds {
+                        let epoch = sampledEpoch + sec
+                        if epoch.isFinite && epoch >= sampledEpoch && epoch <= maxValidEpochSeconds {
+                            resolvedResetEpoch = epoch
+                            break
+                        }
+                    }
+                }
+            }
+            guard let resetEpoch = resolvedResetEpoch else { return nil }
             let clampedUsed = max(0.0, min(100.0, usedVal))
             return Sub2WeeklyQuota(row: "\(clampedUsed)|\(sampledEpoch)|\(resetEpoch)")
         }
@@ -262,17 +368,20 @@ struct Sub2WeeklyQuota: Equatable {
                                directUsedKey: "codex_5h_used_percent",
                                directResetAtKey: "codex_5h_reset_at",
                                directResetSecKey: "codex_5h_reset_after_seconds",
+                               preferSecondaryFallback: false,
                                maxSeconds: 18_000)
         let week = buildWindow(targetMins: "10080",
                                directUsedKey: "codex_7d_used_percent",
                                directResetAtKey: "codex_7d_reset_at",
                                directResetSecKey: "codex_7d_reset_after_seconds",
+                               preferSecondaryFallback: true,
                                maxSeconds: 604_800)
         guard five != nil || week != nil else { return nil }
         return Sub2QuotaSnapshot(fiveHour: five, weekly: week)
     }
 
-    /// 解析 `minutes|used|sampled|reset` 多行查询结果，单次只读查询同时取回 5 小时（300）与本周（10080）。
+    /// 解析 `minutes|used|sampled|reset` 多行查询结果，5 小时（300）与本周（10080）彼此独立解析：
+    /// 单行异常、过期（`reset < sampled`）或重复仅使对应窗口失效，绝不吞掉另一正常窗口。
     static func parseWindows(output: String) -> Sub2QuotaSnapshot? {
         let lines = output.split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -280,21 +389,32 @@ struct Sub2WeeklyQuota: Equatable {
         guard !lines.isEmpty else { return nil }
         var fiveHour: Sub2WeeklyQuota?
         var weekly: Sub2WeeklyQuota?
+        var fiveHourAmbiguous = false
+        var weeklyAmbiguous = false
+
         for line in lines {
             let fields = line.split(separator: "|", omittingEmptySubsequences: false)
-            guard fields.count == 4 else { return nil }
-            let minutes = String(fields[0])
+            guard fields.count == 4 else { continue }
+            let minutes = String(fields[0]).trimmingCharacters(in: .whitespacesAndNewlines)
             let row = "\(fields[1])|\(fields[2])|\(fields[3])"
-            guard let parsed = Sub2WeeklyQuota(row: row) else { return nil }
+            guard let parsed = Sub2WeeklyQuota(row: row) else { continue }
             switch minutes {
             case "300":
-                guard fiveHour == nil else { return nil }
-                fiveHour = parsed
+                if fiveHour != nil || fiveHourAmbiguous {
+                    fiveHour = nil
+                    fiveHourAmbiguous = true
+                } else {
+                    fiveHour = parsed
+                }
             case "10080":
-                guard weekly == nil else { return nil }
-                weekly = parsed
+                if weekly != nil || weeklyAmbiguous {
+                    weekly = nil
+                    weeklyAmbiguous = true
+                } else {
+                    weekly = parsed
+                }
             default:
-                return nil
+                continue
             }
         }
         guard fiveHour != nil || weekly != nil else { return nil }
@@ -309,7 +429,8 @@ struct Sub2WeeklyQuota: Equatable {
         if low.contains("permission denied") || low.contains("host key verification failed") || low.contains("authentication failed") {
             return .authFailed
         }
-        if low.contains("could not resolve") || low.contains("no route to host") || low.contains("network is unreachable")
+        if low.contains("could not resolve") || low.contains("nodename nor servname")
+            || low.contains("no route to host") || low.contains("network is unreachable")
             || low.contains("connection refused") || low.contains("connection reset") || low.contains("connection closed") {
             return .hostUnreachable
         }
@@ -317,6 +438,46 @@ struct Sub2WeeklyQuota: Equatable {
             return .remoteCommandFailed
         }
         return stdoutEmpty ? .noData : .remoteCommandFailed
+    }
+
+    /// 仅在内存中把子进程错误与 stderr 映射为固定白名单日志枚举（严禁输出任何原始字符）。
+    static func classifyErrorCategory(error: String?,
+                                      exitCode: Int32?,
+                                      stderr: String,
+                                      stdoutEmpty: Bool,
+                                      parseFailed: Bool = false) -> SubprocessErrorCategory {
+        let low = ((error ?? "") + " " + stderr).lowercased()
+        if low.contains("timed out") || low.contains("timeout") || low.contains("超时") {
+            return .sshTimeout
+        }
+        if low.contains("permission denied") || low.contains("host key verification failed") || low.contains("authentication failed") {
+            return .sshAuthFailed
+        }
+        if low.contains("connection refused") {
+            return .sshConnectionRefused
+        }
+        if low.contains("could not resolve") || low.contains("nodename nor servname") {
+            return .sshHostUnresolved
+        }
+        if low.contains("no route to host") || low.contains("network is unreachable")
+            || low.contains("connection reset") || low.contains("connection closed") {
+            return .sshNetworkUnreachable
+        }
+        if low.contains("psql:") || low.contains("postgresql") || low.contains("sqlstate")
+            || low.contains("statement timeout") || low.contains("syntax error")
+            || low.contains("docker") {
+            return .psqlQueryFailed
+        }
+        if error != nil {
+            return .processLaunchFailed
+        }
+        if let exitCode, exitCode != 0 {
+            return .nonzeroExit
+        }
+        if parseFailed {
+            return .invalidOutput
+        }
+        return stdoutEmpty ? .noData : .unknownError
     }
 
     static func read(host: String, port: Int? = nil, user: String? = nil) -> Sub2WeeklyQuota? {
@@ -328,9 +489,10 @@ struct Sub2WeeklyQuota: Equatable {
     }
 
     static func readWindowsDetailed(host: String, port: Int? = nil, user: String? = nil) -> Sub2FetchResult {
+        let started = Date()
         let remote = "timeout 12 docker exec -e 'PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=4000' sub2api-postgres psql -U sub2api -d sub2api -XqAt -v ON_ERROR_STOP=1 -c \"\(querySQL)\""
         guard let args = sshArguments(host: host, port: port, user: user, remoteCommand: remote) else {
-            return Sub2FetchResult(snapshot: nil, errorKind: .invalidConfig, stderrSummary: "SSH 配置参数校验未通过")
+            return Sub2FetchResult(snapshot: nil, errorKind: .invalidConfig, errorCategory: .invalidConfig, exitCode: nil, durationMs: 0)
         }
         let sem = DispatchSemaphore(value: 0)
         let lock = NSLock()
@@ -340,28 +502,34 @@ struct Sub2WeeklyQuota: Equatable {
             sem.signal()
         }
         guard sem.wait(timeout: .now() + 18) == .success else {
-            return Sub2FetchResult(snapshot: nil, errorKind: .timeout, stderrSummary: "等待远端命令返回超时")
+            let ms = Int(Date().timeIntervalSince(started) * 1000)
+            return Sub2FetchResult(snapshot: nil, errorKind: .timeout, errorCategory: .processTimeout, exitCode: nil, durationMs: ms)
         }
+        let ms = Int(Date().timeIntervalSince(started) * 1000)
         lock.lock(); let res = outcome; lock.unlock()
         guard let res else {
-            return Sub2FetchResult(snapshot: nil, errorKind: .remoteCommandFailed, stderrSummary: nil)
+            return Sub2FetchResult(snapshot: nil, errorKind: .remoteCommandFailed, errorCategory: .unknownError, exitCode: nil, durationMs: ms)
         }
-        var sensitives: [String] = [host]
-        if let user, !user.isEmpty { sensitives.append(user) }
-        if let port { sensitives.append(String(port)) }
+        // stderr 仅在内存中匹配分类，绝不传出或落盘
         let rawStderr = res.stderrText
-        let sanitizedStderr = App.sanitizeLogSummary(rawStderr, sensitiveLiterals: sensitives)
-        let summaryOrNil = sanitizedStderr.isEmpty ? nil : sanitizedStderr
 
         if res.error == nil, res.exitCode == 0, let output = String(data: res.data, encoding: .utf8) {
             if let snap = parseWindows(output: output) {
-                return Sub2FetchResult(snapshot: snap, errorKind: nil, stderrSummary: nil)
+                return Sub2FetchResult(snapshot: snap, errorKind: nil, errorCategory: nil, exitCode: 0, durationMs: ms)
             }
             let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
-            return Sub2FetchResult(snapshot: nil, errorKind: trimmed.isEmpty ? .noData : .remoteCommandFailed, stderrSummary: summaryOrNil)
+            let isEmpty = trimmed.isEmpty
+            return Sub2FetchResult(
+                snapshot: nil,
+                errorKind: isEmpty ? .noData : .remoteCommandFailed,
+                errorCategory: isEmpty ? .noData : .invalidOutput,
+                exitCode: 0,
+                durationMs: ms
+            )
         }
         let kind = classifyError(error: res.error, exitCode: res.exitCode, stderr: rawStderr, stdoutEmpty: res.data.isEmpty)
-        return Sub2FetchResult(snapshot: nil, errorKind: kind, stderrSummary: summaryOrNil ?? res.error)
+        let category = classifyErrorCategory(error: res.error, exitCode: res.exitCode, stderr: rawStderr, stdoutEmpty: res.data.isEmpty)
+        return Sub2FetchResult(snapshot: nil, errorKind: kind, errorCategory: category, exitCode: res.exitCode, durationMs: ms)
     }
 
     var cacheRow: String { "\(used)|\(sampledAt.timeIntervalSince1970)|\(resetsAt.timeIntervalSince1970)" }
@@ -400,13 +568,13 @@ struct Sub2WeeklyQuota: Equatable {
                       fiveWarning: String?,
                       weeklyWarning: String?,
                       now: Date) -> [String: Any] {
-        // 已过重置时刻的样本：额度已回满，按 100%（上次）继续显示，不退回「待同步」
+        // 已过重置时刻的样本：额度已过重置点，本地推算回满（100%），严格保留真实 sampledAt，不伪造成重置时刻采样
         func roll(_ s: Sub2WeeklyQuota?, period: TimeInterval) -> (sample: Sub2WeeklyQuota?, rolled: Bool) {
             guard let s else { return (nil, false) }
             if s.resetsAt > now { return (s, false) }
             var next = s.resetsAt.timeIntervalSince1970 + period
             while next <= now.timeIntervalSince1970 { next += period }
-            return (Sub2WeeklyQuota(row: "0|\(s.resetsAt.timeIntervalSince1970)|\(next)"), true)
+            return (Sub2WeeklyQuota(row: "0|\(s.sampledAt.timeIntervalSince1970)|\(next)"), true)
         }
         let fiveRoll = roll(fiveHour, period: 5 * 3600)
         let weekRoll = roll(weekly, period: 7 * 86400)
@@ -440,7 +608,13 @@ struct Sub2WeeklyQuota: Equatable {
         let fmt = DateFormatter()
         fmt.locale = Locale(identifier: "en_US_POSIX")
         fmt.dateFormat = "HH:mm"
-        let note = primaryWarning.map { "\($0) · 上次采样 \(stamp)" } ?? "采样 \(stamp) · 同步 \(fmt.string(from: now))"
+        let note: String
+        if primaryRolled {
+            note = primaryWarning.map { "已过重置点，待刷新确认（\($0) · 上次采样 \(stamp)）" }
+                ?? "已过重置点，待刷新确认 · 上次采样 \(stamp)"
+        } else {
+            note = primaryWarning.map { "\($0) · 上次采样 \(stamp)" } ?? "采样 \(stamp) · 同步 \(fmt.string(from: now))"
+        }
         let headline: String
         if let pct = weeklyPct {
             headline = "\(stale ? "上次" : "本周")剩余 \(pct)%"

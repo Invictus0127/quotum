@@ -5,6 +5,19 @@ import Darwin
 struct StatusMenuTest {
     @MainActor
     static func main() {
+        // Risk 4: 全程在独立临时偏好域运行单测，绝不污染本机生产 io.github.crosspet UserDefaults
+        let testDefaultsSuite = "io.github.crosspet.test.\(UUID().uuidString)"
+        setenv("CROSSPET_TEST_DEFAULTS_SUITE", testDefaultsSuite, 1)
+        defer {
+            defaults.removePersistentDomain(forName: testDefaultsSuite)
+            UserDefaults.standard.removePersistentDomain(forName: testDefaultsSuite)
+            let plistPath = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Preferences/\(testDefaultsSuite).plist")
+            try? FileManager.default.removeItem(at: plistPath)
+            unsetenv("CROSSPET_TEST_DEFAULTS_SUITE")
+        }
+        precondition(defaults !== UserDefaults.standard, "tests must run against isolated UserDefaults suite")
+
         _ = NSApplication.shared
         // 隔离单元测试日志，避免污染宿主机真实的 ~/Library/Logs/CrossPet.log
         let testLogFile = FileManager.default.temporaryDirectory
@@ -178,7 +191,8 @@ struct StatusMenuTest {
         checkPowertoolsCacheAndAgyTickThrottle()
         checkPersistenceRetryIdentityAndLockScenarios()
         checkAgyPreflightWakeQuietAndCooldown()
-        checkReopenGuardAndGptEnhancements()
+        checkReopenGuardAndGptEnhancements(logFile: testLogFile)
+        checkFirstAuditBlockersAndRisks()
 
         preferences(gemini: false, claude: false, codex: true)
         app.updateMenuQuota(.geminiWeekly, remaining: 0.85)
@@ -1437,13 +1451,18 @@ struct StatusMenuTest {
 
         AgyQuotaSource.preflightProbe = { cb in cb(false) }
         let semOff = DispatchSemaphore(value: 0)
+        let semOffIdle = DispatchSemaphore(value: 0)
         var offObj: Any?
         var offErr: String?
         var offIdleCalled = false
-        AgyQuotaSource.queryLive(binary: scriptPath.path, timeout: 5, onIdle: { offIdleCalled = true }) { obj, err, _ in
+        AgyQuotaSource.queryLive(binary: scriptPath.path, timeout: 5, onIdle: {
+            offIdleCalled = true
+            semOffIdle.signal()
+        }) { obj, err, _ in
             offObj = obj; offErr = err; semOff.signal()
         }
         precondition(semOff.wait(timeout: .now() + 3) == .success)
+        precondition(semOffIdle.wait(timeout: .now() + 3) == .success)
         waitUntilIdle()
         precondition(offObj == nil && offErr == "等待网络恢复")
         precondition(offIdleCalled)
@@ -1498,9 +1517,9 @@ struct StatusMenuTest {
                      "busy post-success recovery cooldown should be 300s, got \(wakeApp.agyNextRetryAt.timeIntervalSince(tNow))")
     }
 
-    /// 回归与新增能力测试：reopen 防误弹 + 跨天时间格式化 + 日志脱敏 + Codex 窗口/优先级/持久化缓存 + GPT 独立错误态
+    /// 回归与新增能力测试：reopen 防误弹 + 跨天时间格式化 + 纯白名单日志零泄露 + Codex 真实周期与动态展示 + 持久化缓存 + GPT 独立错误态
     @MainActor
-    static func checkReopenGuardAndGptEnhancements() {
+    static func checkReopenGuardAndGptEnhancements(logFile: URL) {
         // 1. reopen 过滤（保留 297551a 保护语义）：后台静默拉起绝不弹额度面板；前台双击允许弹出
         precondition(!App.shouldShowPopoverOnReopen(isActive: false))
         precondition(App.shouldShowPopoverOnReopen(isActive: true))
@@ -1515,29 +1534,168 @@ struct StatusMenuTest {
         precondition(MenuQuotaWindow.formatConfirmedTime(dSameDay, now: dNow, timeZone: tz) == "09:05")
         precondition(MenuQuotaWindow.formatConfirmedTime(dCrossDay, now: dNow, timeZone: tz) == "12/14 15:51")
 
-        // 3. 日志脱敏：IP / 端口 / 用户名 / 主机别名 / 路径 / Token 必须被彻底抹除
-        let rawErr = "ssh: connect to host my-secret-vps port 22222: Connection timed out for alice@198.51.100.77 Bearer tok_abc123 /Users/alice/.ssh"
-        let sanitized = App.sanitizeLogSummary(rawErr, sensitiveLiterals: ["my-secret-vps", "alice", "22222"])
-        precondition(!sanitized.contains("my-secret-vps"))
-        precondition(!sanitized.contains("198.51.100.77"))
-        precondition(!sanitized.contains("22222"))
-        precondition(!sanitized.contains("alice"))
-        precondition(!sanitized.contains("tok_abc123"))
+        // 3. Blocker 1：向真实子进程 stderr 注入 JSON access_token / Authorization Basic / 多段 Cookie，断言落盘日志零残留
+        let secretTmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("crosspet-secret-stderr-\(UUID().uuidString)", isDirectory: true)
+        try! FileManager.default.createDirectory(at: secretTmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: secretTmp) }
 
-        // 4. CodexQuotaSource 窗口匹配（>= 10080 或非 5h 次级长窗）与 usedPercent [0, 100] 夹紧
+        let fakeSecretCodex = secretTmp.appendingPathComponent("fake-secret-codex.sh")
+        let fakeSecretScript = """
+        #!/bin/sh
+        printf '{"access_token":"tok_json_secret_999","refresh_token":"ref_secret_888"}\\n' >&2
+        printf 'Authorization: Basic dXNlcjpwYXNzMTIz\\n' >&2
+        printf 'Cookie: sid=aaa_secret; csrf=bbb_secret; session=ccc_secret\\n' >&2
+        printf 'RAW_STDERR_MARKER_XYZ authentication required\\n' >&2
+        exit 42
+        """
+        try! fakeSecretScript.write(to: fakeSecretCodex, atomically: true, encoding: .utf8)
+        chmod(fakeSecretCodex.path, 0o755)
+
+        let semSecret = DispatchSemaphore(value: 0)
+        var secretRl: [String: Any]?
+        var secretErr: String?
+        var secretCat: SubprocessErrorCategory?
+        var secretExit: Int32?
+        var secretMs = 0
+        CodexQuotaSource.queryLiveDetailed(binary: fakeSecretCodex.path, timeout: 5) { rl, err, cat, code, ms in
+            secretRl = rl; secretErr = err; secretCat = cat; secretExit = code; secretMs = ms
+            semSecret.signal()
+        }
+        precondition(semSecret.wait(timeout: .now() + 5) == .success)
+        precondition(secretRl == nil && secretCat == .codexAuthRequired)
+
+        defaults.setVolatileDomain(["agyQuota": false, "gptQuota": true, "gptQuotaSourceMode": "codex"],
+                                   forName: UserDefaults.argumentDomain)
+        let logApp = App()
+        logApp.applyCodex(rateLimits: secretRl,
+                          error: secretErr,
+                          errorCategory: secretCat,
+                          exitCode: secretExit,
+                          ms: secretMs,
+                          gen: logApp.codexRequestGen,
+                          now: dNow)
+        precondition(logApp.gptSyncState == .failed("需先登录本机 Codex"))
+
+        // 同时触发 Sub2 失败结构化日志
+        defaults.setVolatileDomain(["agyQuota": false, "gptQuota": true, "gptQuotaSourceMode": "sub2", "sub2QuotaHost": "secret-host.internal"],
+                                   forName: UserDefaults.argumentDomain)
+        let sub2FailCat = Sub2WeeklyQuota.classifyErrorCategory(
+            error: nil,
+            exitCode: 255,
+            stderr: #"{"access_token":"tok_json_secret_999"} Authorization: Basic dXNlcjpwYXNzMTIz Cookie: sid=aaa_secret; csrf=bbb_secret Permission denied (publickey)"#,
+            stdoutEmpty: true
+        )
+        precondition(sub2FailCat == .sshAuthFailed)
+        logApp.applySub2QuotaResult(
+            Sub2FetchResult(snapshot: nil, errorKind: .authFailed, errorCategory: sub2FailCat, exitCode: 255, durationMs: 88),
+            host: "secret-host.internal",
+            port: nil,
+            user: nil,
+            gen: logApp.codexRequestGen,
+            now: dNow
+        )
+
+        App.logQueue.sync {}
+        let loggedContent = (try? String(contentsOf: logFile, encoding: .utf8)) ?? ""
+        for forbidden in [
+            "access_token", "tok_json_secret_999", "ref_secret_888",
+            "Authorization", "Basic", "dXNlcjpwYXNzMTIz",
+            "Cookie", "aaa_secret", "bbb_secret", "ccc_secret",
+            "RAW_STDERR_MARKER_XYZ", "secret-host.internal"
+        ] {
+            precondition(!loggedContent.contains(forbidden),
+                         "log file must NEVER contain subprocess/secret text '\(forbidden)', got:\n\(loggedContent)")
+        }
+        precondition(loggedContent.contains("[codex] status=failed category=codex_auth_required"),
+                     "expected whitelist codex structured log, got:\n\(loggedContent)")
+        precondition(loggedContent.contains("[sub2] status=failed category=ssh_auth_failed exit=255 ms=88"),
+                     "expected whitelist sub2 structured log, got:\n\(loggedContent)")
+
+        // 4. Blocker 3：本机 Codex 窗口周期严格匹配与非常规周期（1h / 24h / 14 天）动态展示，严禁塞进 5 小时/本周槽位
+        precondition(MenuQuotaWindow.formatDurationLabel(minutes: 60) == "1 小时")
+        precondition(MenuQuotaWindow.formatDurationLabel(minutes: 240) == "5 小时")
+        precondition(MenuQuotaWindow.formatDurationLabel(minutes: 300) == "5 小时")
+        precondition(MenuQuotaWindow.formatDurationLabel(minutes: 360) == "5 小时")
+        precondition(MenuQuotaWindow.formatDurationLabel(minutes: 1440) == "24 小时")
+        precondition(MenuQuotaWindow.formatDurationLabel(minutes: 9900) == "本周")
+        precondition(MenuQuotaWindow.formatDurationLabel(minutes: 10080) == "本周")
+        precondition(MenuQuotaWindow.formatDurationLabel(minutes: 10260) == "本周")
+        precondition(MenuQuotaWindow.formatDurationLabel(minutes: 20160) == "14 天")
+
+        // 300m + 20160m（14 天）：fiveHour 匹配 300m，weekly 必须为 nil，20160m 落在 others 并标注「GPT 14 天」
         let extLong = CodexQuotaSource.extractWindows(from: [
             "primary": ["windowDurationMins": 300, "usedPercent": -8, "resetsAt": 2_000_000_000],
             "secondary": ["windowDurationMins": 20160, "usedPercent": 112.5, "resetsAt": 2_000_500_000]
         ])
         precondition(extLong.fiveHour?.usedPercent == 0 && extLong.fiveHour?.remaining == 1.0)
-        precondition(extLong.weekly?.usedPercent == 100 && extLong.weekly?.remaining == 0.0)
+        precondition(extLong.weekly == nil, "14-day (20160m) window must NOT impersonate weekly")
+        precondition(extLong.others.count == 1)
+        precondition(extLong.others[0].usedPercent == 100 && extLong.others[0].remaining == 0.0)
+        precondition(extLong.others[0].displayTitle == "GPT 14 天")
 
+        // 300m + 1440m（24 小时）：fiveHour 匹配 300m，weekly 必须为 nil，1440m 落在 others 并标注「GPT 24 小时」
         let extDaily = CodexQuotaSource.extractWindows(from: [
             "primary": ["windowDurationMins": 300, "usedPercent": 25, "resetsAt": 2_000_000_000],
             "secondary": ["windowDurationMins": 1440, "usedPercent": 60, "resetsAt": 2_000_100_000]
         ])
         precondition(extDaily.fiveHour?.usedPercent == 25)
-        precondition(extDaily.weekly?.usedPercent == 60)
+        precondition(extDaily.weekly == nil, "24h (1440m) window must NOT impersonate weekly")
+        precondition(extDaily.others.count == 1 && extDaily.others[0].usedPercent == 60)
+        precondition(extDaily.others[0].displayTitle == "GPT 24 小时")
+
+        // 60m（1 小时）+ 1440m（24 小时）：两者均不塞入 5 小时 / 本周槽位
+        let extHourlyDaily = CodexQuotaSource.extractWindows(from: [
+            "primary": ["windowDurationMins": 60, "usedPercent": 15, "resetsAt": 2_000_000_000],
+            "secondary": ["windowDurationMins": 1440, "usedPercent": 45, "resetsAt": 2_000_100_000]
+        ])
+        precondition(extHourlyDaily.fiveHour == nil && extHourlyDaily.weekly == nil)
+        precondition(extHourlyDaily.others.map(\.displayTitle) == ["GPT 1 小时", "GPT 24 小时"])
+
+        // 边界值校验：239/361 不匹配 5h；9899/10261 不匹配本周；240/360 匹配 5h；9900/10260 匹配本周
+        let extBoundaryIn = CodexQuotaSource.extractWindows(from: [
+            "primary": ["windowDurationMins": 240, "usedPercent": 10],
+            "secondary": ["windowDurationMins": 9900, "usedPercent": 20]
+        ])
+        precondition(extBoundaryIn.fiveHour != nil && extBoundaryIn.weekly != nil && extBoundaryIn.others.isEmpty)
+        let extBoundaryOut = CodexQuotaSource.extractWindows(from: [
+            "primary": ["windowDurationMins": 239, "usedPercent": 10],
+            "secondary": ["windowDurationMins": 10261, "usedPercent": 20]
+        ])
+        precondition(extBoundaryOut.fiveHour == nil && extBoundaryOut.weekly == nil && extBoundaryOut.others.count == 2)
+
+        // 应用 300m + 1440m 到 App：菜单栏周额度保持 GPT --（不把 24h 误当本周），弹层动态展示 GPT 5 小时 + GPT 24 小时
+        defaults.setVolatileDomain(["agyQuota": false, "gptQuota": true, "gptQuotaSourceMode": "codex"],
+                                   forName: UserDefaults.argumentDomain)
+        let cycleApp = App()
+        cycleApp.applyCodex(rateLimits: [
+            "primary": ["windowDurationMins": 300, "usedPercent": 25, "resetsAt": dNow.addingTimeInterval(3600).timeIntervalSince1970],
+            "secondary": ["windowDurationMins": 1440, "usedPercent": 60, "resetsAt": dNow.addingTimeInterval(50000).timeIntervalSince1970]
+        ], error: nil, ms: 80, gen: cycleApp.codexRequestGen, now: dNow)
+        precondition(cycleApp.menuQuotaReadings[.codexFiveHour]?.remaining == 0.75)
+        precondition(cycleApp.menuQuotaReadings[.codexWeekly] == nil)
+        precondition(cycleApp.codexExtraReadings.count == 1 && cycleApp.codexExtraReadings[0].title == "GPT 24 小时")
+        precondition(MenuQuotaWindow.statusBarSummary(readings: cycleApp.menuQuotaReadings, enabled: cycleApp.enabledQuotaWindows(), now: dNow) == "GPT --")
+
+        func allTextFields(in view: NSView) -> [String] {
+            var texts: [String] = []
+            if let tf = view as? NSTextField { texts.append(tf.stringValue) }
+            for sub in view.subviews { texts.append(contentsOf: allTextFields(in: sub)) }
+            return texts
+        }
+        let cyclePop = QuotaPopoverView(onRefreshNow: {}, onOpenPreferences: {}, onQuit: {})
+        cyclePop.update(
+            windows: [.codexFiveHour, .codexWeekly],
+            readings: cycleApp.menuQuotaReadings,
+            codexExtraReadings: cycleApp.codexExtraReadings,
+            agySyncState: .idle,
+            gptSyncState: cycleApp.gptSyncState,
+            now: dNow
+        )
+        let cycleTexts = allTextFields(in: cyclePop)
+        precondition(cycleTexts.contains("GPT 5 小时") && cycleTexts.contains("75%"))
+        precondition(cycleTexts.contains("GPT 24 小时") && cycleTexts.contains("40%"))
+        precondition(!cycleTexts.contains("GPT 本周"), "24h window must NOT render a fake GPT 本周 row, got: \(cycleTexts)")
 
         // 5. CodexQuotaSource 二进制优先级：PATH / Homebrew / usr-local 正式版 > ChatGPT.app 内嵌版
         let bundledPath = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
@@ -1565,28 +1723,37 @@ struct StatusMenuTest {
         )
         precondition(pickedBundledLast == bundledPath)
 
-        // 6. CodexQuotaSource UserDefaults 跨重启持久化缓存
+        // 6. CodexQuotaSource UserDefaults 跨重启持久化缓存（含非常规周期 extras）
         let cacheSuite = "io.github.crosspet.test.codexcache.\(UUID().uuidString)"
         let cacheStore = UserDefaults(suiteName: cacheSuite)!
         defer { cacheStore.removePersistentDomain(forName: cacheSuite) }
         let tCache = Date()
         CodexQuotaSource.saveCachedReadings(
-            fiveHour: MenuQuotaReading(remaining: 0.75, resetsAt: tCache.addingTimeInterval(3600), sampledAt: tCache.addingTimeInterval(-120), stale: false),
-            weekly: MenuQuotaReading(remaining: 0.46, resetsAt: tCache.addingTimeInterval(86400), sampledAt: tCache.addingTimeInterval(-120), stale: false),
+            fiveHour: MenuQuotaReading(remaining: 0.75, resetsAt: tCache.addingTimeInterval(3600), sampledAt: tCache.addingTimeInterval(-120), stale: false, windowDurationMins: 300),
+            weekly: MenuQuotaReading(remaining: 0.46, resetsAt: tCache.addingTimeInterval(86400), sampledAt: tCache.addingTimeInterval(-120), stale: false, windowDurationMins: 10080),
+            extras: [
+                CodexExtraReading(durationMins: 1440, reading: MenuQuotaReading(remaining: 0.40, resetsAt: tCache.addingTimeInterval(43200), sampledAt: tCache.addingTimeInterval(-120), stale: false, windowDurationMins: 1440))
+            ],
             store: cacheStore,
             now: tCache
         )
-        let restoredCodex = CodexQuotaSource.loadCachedReadings(store: cacheStore, now: tCache)
-        precondition(MenuQuotaWindow.codexFiveHour.percent(for: restoredCodex[.codexFiveHour], now: tCache) == 75)
-        precondition(MenuQuotaWindow.codexWeekly.percent(for: restoredCodex[.codexWeekly], now: tCache) == 46)
-        precondition(restoredCodex[.codexWeekly]?.stale == true)
+        let restoredState = CodexQuotaSource.loadCachedState(store: cacheStore, now: tCache)
+        precondition(MenuQuotaWindow.codexFiveHour.percent(for: restoredState.windows[.codexFiveHour], now: tCache) == 75)
+        precondition(MenuQuotaWindow.codexWeekly.percent(for: restoredState.windows[.codexWeekly], now: tCache) == 46)
+        precondition(restoredState.windows[.codexWeekly]?.stale == true)
+        precondition(restoredState.extras.count == 1 && restoredState.extras[0].title == "GPT 24 小时" && restoredState.extras[0].reading.stale == true)
 
-        // 7. Codex 人话错误映射
+        // 7. Codex 扩展人话错误映射（未登录 / 离线 / 超时 / 不支持 / 空窗口）
         precondition(CodexQuotaSource.humanErrorMessage(from: "codex account authentication required") == "需先登录本机 Codex")
+        precondition(CodexQuotaSource.humanErrorMessage(from: "401 unauthorized: not logged in") == "需先登录本机 Codex")
         precondition(CodexQuotaSource.humanErrorMessage(from: "没找到 codex 程序") == "未找到本机 Codex")
         precondition(CodexQuotaSource.humanErrorMessage(from: "超时（15 秒没回）") == "本机 Codex 响应超时")
+        precondition(CodexQuotaSource.humanErrorMessage(from: "request ETIMEDOUT") == "本机 Codex 响应超时")
+        precondition(CodexQuotaSource.humanErrorMessage(from: "fetch failed: ENOTFOUND api.openai.com") == "本机 Codex 网络未连接")
+        precondition(CodexQuotaSource.humanErrorMessage(from: "method not found") == "当前本机 Codex 版本不支持额度查询")
+        precondition(CodexQuotaSource.humanErrorMessage(from: "Codex 服务没给额度") == "未获取到有效额度窗口")
 
-        // 8. runBounded stderr 捕获测试
+        // 8. runBounded stderr 捕获测试（仅用于内存分类）
         let semErr = DispatchSemaphore(value: 0)
         var capturedStderr = ""
         AgyQuotaSource.runBounded(executable: "/bin/sh", arguments: ["-c", "echo err-tail >&2; exit 2"], timeout: 5) { res in
@@ -1607,15 +1774,269 @@ struct StatusMenuTest {
             gptSyncState: .failed("远端连接超时"),
             now: dNow
         )
-        func allTextFields(in view: NSView) -> [String] {
-            var texts: [String] = []
-            if let tf = view as? NSTextField { texts.append(tf.stringValue) }
-            for sub in view.subviews { texts.append(contentsOf: allTextFields(in: sub)) }
-            return texts
-        }
         let texts = allTextFields(in: pop)
         precondition(texts.contains(where: { $0.contains("远端连接超时，暂显上次记录（12/14 15:51）") }),
                      "expected cross-day stale error subtitle, got: \(texts)")
         precondition(texts.contains("远端连接超时"), "expected missing 5h row to show GPT error, got: \(texts)")
+    }
+
+    /// 一审 Blocker 2 及 4 项关键边界风险专项回归测试
+    @MainActor
+    static func checkFirstAuditBlockersAndRisks() {
+        let now = Date()
+
+        // === Blocker 2：远端目标缓存键完整连接身份隔离 + 仅 user==nil && port==nil 允许兼容历史旧键 ===
+        precondition(App.sub2CacheScope(host: "MyVPS.Example", port: nil, user: nil) == "@myvps.example:ssh-config")
+        precondition(App.sub2CacheScope(host: "MyVPS.Example", port: 2222, user: nil) == "@myvps.example:2222")
+        precondition(App.sub2CacheScope(host: "MyVPS.Example", port: nil, user: "ops") == "ops@myvps.example:ssh-config")
+        precondition(App.sub2CacheScope(host: "MyVPS.Example", port: 2222, user: "ops") == "ops@myvps.example:2222")
+
+        let legacyHost = "legacy-box.test"
+        let isoSuite = "io.github.crosspet.test.sub2scope.\(UUID().uuidString)"
+        let isoStore = UserDefaults(suiteName: isoSuite)!
+        defer { isoStore.removePersistentDomain(forName: isoSuite) }
+        isoStore.set(true, forKey: "gptQuota")
+        isoStore.set("sub2", forKey: "gptQuotaSourceMode")
+        isoStore.set(legacyHost, forKey: "sub2QuotaHost")
+        let legacySample = Sub2WeeklyQuota(row: "30|\(now.timeIntervalSince1970 - 60)|\(now.timeIntervalSince1970 + 7200)")!
+        isoStore.set(legacySample.cacheRow, forKey: "sub2FiveHourVerified." + legacyHost)
+        isoStore.set(legacySample.cacheRow, forKey: "sub2WeeklyVerified." + legacyHost)
+
+        // (host, nil, nil) 允许一次性回退兼容读取历史旧键
+        let appLegacy = App()
+        defaults.setVolatileDomain(["gptQuota": true], forName: UserDefaults.argumentDomain)
+        appLegacy.restoreCachedGptQuota(now: now, store: isoStore)
+        precondition(MenuQuotaWindow.codexWeekly.percent(for: appLegacy.menuQuotaReadings[.codexWeekly], now: now) == 70)
+
+        // 显式指定 port 时绝不回读仅含 <host> 的旧键
+        isoStore.set("2222", forKey: "sub2QuotaPort")
+        let appWithPort = App()
+        appWithPort.restoreCachedGptQuota(now: now, store: isoStore)
+        precondition(appWithPort.menuQuotaReadings[.codexFiveHour] == nil && appWithPort.menuQuotaReadings[.codexWeekly] == nil,
+                     "explicit port must NEVER read host-only legacy cache")
+
+        // 显式指定 user 时绝不回读仅含 <host> 的旧键
+        isoStore.removeObject(forKey: "sub2QuotaPort")
+        isoStore.set("alice", forKey: "sub2QuotaUser")
+        let appWithUser = App()
+        appWithUser.restoreCachedGptQuota(now: now, store: isoStore)
+        precondition(appWithUser.menuQuotaReadings[.codexFiveHour] == nil && appWithUser.menuQuotaReadings[.codexWeekly] == nil,
+                     "explicit user must NEVER read host-only legacy cache")
+
+        // 同主机不同 user 完全隔离，且 user 不匹配的回调被拒绝
+        let snapAlice = Sub2QuotaSnapshot(
+            fiveHour: Sub2WeeklyQuota(row: "20|\(now.timeIntervalSince1970 - 30)|\(now.timeIntervalSince1970 + 3600)")!,
+            weekly: Sub2WeeklyQuota(row: "10|\(now.timeIntervalSince1970 - 30)|\(now.timeIntervalSince1970 + 500000)")!
+        )
+        defaults.setVolatileDomain([
+            "gptQuota": true, "gptQuotaSourceMode": "sub2",
+            "sub2QuotaHost": "multi-user.test", "sub2QuotaPort": "2200", "sub2QuotaUser": "alice"
+        ], forName: UserDefaults.argumentDomain)
+        let appUserIso = App()
+        appUserIso.applySub2QuotaResult(
+            Sub2FetchResult(snapshot: snapAlice, errorKind: nil),
+            host: "multi-user.test", port: 2200, user: "alice", gen: appUserIso.codexRequestGen, now: now
+        )
+        precondition(MenuQuotaWindow.codexWeekly.percent(for: appUserIso.menuQuotaReadings[.codexWeekly], now: now) == 90)
+        // 切到 bob：绝不串读 alice 的缓存，且延迟到达的 alice 回调被拒收
+        defaults.setVolatileDomain([
+            "gptQuota": true, "gptQuotaSourceMode": "sub2",
+            "sub2QuotaHost": "multi-user.test", "sub2QuotaPort": "2200", "sub2QuotaUser": "bob"
+        ], forName: UserDefaults.argumentDomain)
+        let appBob = App()
+        appBob.restoreCachedGptQuota(now: now)
+        precondition(appBob.menuQuotaReadings[.codexWeekly] == nil, "bob must not read alice's cached quota")
+        appBob.applySub2QuotaResult(
+            Sub2FetchResult(snapshot: snapAlice, errorKind: nil),
+            host: "multi-user.test", port: 2200, user: "alice", gen: appBob.codexRequestGen, now: now
+        )
+        precondition(appBob.menuQuotaReadings[.codexWeekly] == nil, "callback for alice must be rejected when active user is bob")
+
+        // === Risk 1：先验代次再释放 inFlight / 消费 pending；Gemini & Claude 单关不互吞；GPT 快关快开真实补查 ===
+        // 1a. 旧代次 Sub2/Codex 回调晚到，绝不得提前清空新一代请求的 codexInFlight
+        defaults.setVolatileDomain(["agyQuota": false, "gptQuota": true, "gptQuotaSourceMode": "codex"],
+                                   forName: UserDefaults.argumentDomain)
+        let genApp = App()
+        genApp.codexRequestGen = 10
+        genApp.codexActiveInFlightGen = 10
+        let staleCodexGen: UInt64 = 10
+        // 新一代请求已发起（gen=11）
+        genApp.codexRequestGen = 11
+        genApp.codexActiveInFlightGen = 11
+        genApp.codexPendingFollowUp = true
+        // 旧代次 gen=10 回调晚到
+        genApp.applyCodex(rateLimits: nil, error: "超时", ms: 100, gen: staleCodexGen, now: now)
+        precondition(genApp.codexInFlight && genApp.codexActiveInFlightGen == 11,
+                     "stale callback must NOT clear newer request's codexInFlight")
+        precondition(genApp.codexPendingFollowUp, "stale callback must NOT consume pending follow-up while newer request is active")
+
+        // 1b. 旧代次 Antigravity 回调晚到，绝不得提前清空新一代请求的 agyInFlight
+        defaults.setVolatileDomain(["agyQuota": true, "geminiQuota": true, "claudeQuota": true, "gptQuota": false],
+                                   forName: UserDefaults.argumentDomain)
+        let agyGenApp = App()
+        agyGenApp.agyRequestGen = 20
+        agyGenApp.agyActiveInFlightGen = 20
+        let staleAgyGen: UInt64 = 20
+        agyGenApp.agyRequestGen = 21
+        agyGenApp.agyActiveInFlightGen = 21
+        agyGenApp.agyPendingFollowUpWhy = .now
+        agyGenApp.applyAntigravityQuota(nil, state: .failed("err"), note: "err", gen: staleAgyGen, now: now)
+        precondition(agyGenApp.agyInFlight && agyGenApp.agyActiveInFlightGen == 21,
+                     "stale agy callback must NOT clear newer request's agyInFlight")
+        precondition(agyGenApp.agyPendingFollowUpWhy == .now)
+
+        // 1c. Gemini 与 Claude 同开且在途同步，关闭 Gemini 时 Claude 照常收到在途结果并结束同步态（绝不卡在 syncing）
+        defaults.setVolatileDomain(["gptQuota": false], forName: UserDefaults.argumentDomain)
+        defaults.set(true, forKey: "geminiQuota")
+        defaults.set(true, forKey: "claudeQuota")
+        defaults.set(true, forKey: "agyQuota")
+        setenv("CROSSPET_POWERTOOLS_QUOTA_DIR", "", 1)
+        defer { unsetenv("CROSSPET_POWERTOOLS_QUOTA_DIR") }
+        let dualApp = App()
+        dualApp.agyRequestGen = 30
+        dualApp.agyActiveInFlightGen = 30
+        dualApp.agySyncState = .syncing
+        let inFlightGen = dualApp.agyRequestGen
+        dualApp.setGeminiQuota(false) // 仅关 Gemini，Claude 仍开
+        precondition(!dualApp.geminiQuotaEnabled && dualApp.claudeQuotaEnabled)
+        precondition(dualApp.agyRequestGen == inFlightGen, "disabling one Antigravity platform must not invalidate shared in-flight request")
+        let sharedCliPayload = App.antigravityParse(["status": "SUCCESS", "command": ["name": "usage", "data": ["groups": [
+            ["name": "Gemini Models", "buckets": [
+                ["window": "5h", "remaining_fraction": 0.8, "reset_time": "2099-12-08T06:00:21Z"],
+                ["window": "weekly", "remaining_fraction": 0.7, "reset_time": "2099-12-09T06:00:21Z"]
+            ]],
+            ["name": "Claude and GPT models", "buckets": [
+                ["window": "5h", "remaining_fraction": 0.65, "reset_time": "2099-12-08T06:00:21Z"],
+                ["window": "weekly", "remaining_fraction": 0.55, "reset_time": "2099-12-09T06:00:21Z"]
+            ]]
+        ]]]])!
+        dualApp.applyAntigravityQuota(sharedCliPayload, state: .ok, note: "", gen: inFlightGen, now: now)
+        precondition(dualApp.agySyncState == .ok, "Claude must finish syncing after Gemini was disabled")
+        precondition(dualApp.menuQuotaReadings[.geminiWeekly] == nil)
+        precondition(MenuQuotaWindow.claudeWeekly.percent(for: dualApp.menuQuotaReadings[.claudeWeekly], now: now) == 55)
+
+        // 1d. GPT 快关快开的真实补查回归测试：在途 gen=1 时先关再开，gen=1 结束后自动触发补查拉取真实新读数
+        let fakeCodexPath = FileManager.default.currentDirectoryPath + "/tests/fake_codex.py"
+        if FileManager.default.isExecutableFile(atPath: fakeCodexPath) {
+            setenv("CROSSPET_CODEX_BIN", fakeCodexPath, 1)
+            setenv("FAKE_CODEX_MODE", "ok", 1)
+            defer {
+                unsetenv("CROSSPET_CODEX_BIN")
+                unsetenv("FAKE_CODEX_MODE")
+                CodexQuotaSource.cachedBinary = nil
+            }
+            CodexQuotaSource.cachedBinary = nil
+            defaults.setVolatileDomain(["agyQuota": false, "gptQuotaSourceMode": "codex"], forName: UserDefaults.argumentDomain)
+            defaults.set(true, forKey: "gptQuota")
+            let toggleGptApp = App()
+            toggleGptApp.codexRequestGen = 50
+            toggleGptApp.codexActiveInFlightGen = 50
+            let oldInFlightGen: UInt64 = 50
+            toggleGptApp.setGPTQuota(false)
+            toggleGptApp.setGPTQuota(true)
+            precondition(toggleGptApp.codexPendingFollowUp)
+            // 旧请求 gen=50 结束 -> 丢弃旧数据，但释放 inFlight 并立刻拉起补查请求
+            toggleGptApp.applyCodex(
+                rateLimits: ["primary": ["windowDurationMins": 10080, "usedPercent": 99]],
+                error: nil,
+                ms: 50,
+                gen: oldInFlightGen,
+                now: now
+            )
+            let dl = Date().addingTimeInterval(6)
+            while (toggleGptApp.codexInFlight || toggleGptApp.menuQuotaReadings[.codexWeekly] == nil) && Date() < dl {
+                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+            }
+            precondition(!toggleGptApp.codexInFlight)
+            // fake_codex.py "ok" mode 返回 primary 300m used=3% (剩 97%)、secondary 10080m used=40% (剩 60%)
+            precondition(MenuQuotaWindow.codexFiveHour.percent(for: toggleGptApp.menuQuotaReadings[.codexFiveHour]) == 97,
+                         "expected follow-up codex fetch to populate 97% 5h quota")
+            precondition(MenuQuotaWindow.codexWeekly.percent(for: toggleGptApp.menuQuotaReadings[.codexWeekly]) == 60,
+                         "expected follow-up codex fetch to populate 60% weekly quota")
+        }
+
+        // === Risk 2：LSUIElement 隐藏 Edit 主菜单快捷键 + 切换开关不清空未保存草稿 + GPT 关闭时保存仅提示「已保存」 ===
+        App.installMainMenuIfNeeded()
+        let allMenuItems = (NSApp.mainMenu?.items ?? []).flatMap { $0.submenu?.items ?? [] }
+        let editKeys = Set(allMenuItems.map(\.keyEquivalent))
+        for k in ["z", "Z", "x", "c", "v", "a"] {
+            precondition(editKeys.contains(k), "LSUIElement mainMenu must contain Edit shortcut '\(k)'")
+        }
+
+        defaults.setVolatileDomain([:], forName: UserDefaults.argumentDomain)
+        defaults.set(true, forKey: "geminiQuota")
+        defaults.set(true, forKey: "claudeQuota")
+        defaults.set(false, forKey: "gptQuota")
+        defaults.set("auto", forKey: "gptQuotaSourceMode")
+        defaults.removeObject(forKey: "sub2QuotaHost")
+        defaults.removeObject(forKey: "sub2QuotaPort")
+        defaults.removeObject(forKey: "sub2QuotaUser")
+
+        let prefApp = App()
+        let prefCtrl = PreferencesWindowController(app: prefApp)
+        prefApp.preferencesController = prefCtrl
+        // 用户输入草稿但未点保存
+        prefCtrl.sourcePopup.selectItem(at: GptSourceMode.allCases.firstIndex(of: .sub2)!)
+        prefCtrl.hostField.stringValue = "draft-vps.example"
+        prefCtrl.portField.stringValue = "2222"
+        prefCtrl.userField.stringValue = "deploy"
+        // 切换平台开关不得清空未保存草稿或模式选择
+        prefApp.setGPTQuota(true)
+        prefApp.setGPTQuota(false)
+        prefApp.setGeminiQuota(false)
+        precondition(prefCtrl.hostField.stringValue == "draft-vps.example", "toggling platform must NOT wipe host draft")
+        precondition(prefCtrl.portField.stringValue == "2222", "toggling platform must NOT wipe port draft")
+        precondition(prefCtrl.userField.stringValue == "deploy", "toggling platform must NOT wipe user draft")
+        precondition(prefCtrl.sourcePopup.indexOfSelectedItem == GptSourceMode.allCases.firstIndex(of: .sub2)!)
+        // GPT 关闭状态下保存：仅提示「已保存」，不显示「正在刷新…」
+        prefCtrl.saveAndRefreshTapped()
+        precondition(prefCtrl.statusLabel.stringValue == "已保存",
+                     "saving while GPT is OFF must show '已保存', got: \(prefCtrl.statusLabel.stringValue)")
+
+        // === Risk 3：过期推算满额不篡改 sampledAt 且诚实提示 + Codex 空窗口判错 ===
+        let tz = TimeZone(secondsFromGMT: 8 * 3600)!
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = tz
+        let tSample = cal.date(from: DateComponents(year: 2026, month: 12, day: 17, hour: 10, minute: 15))!
+        let tReset = cal.date(from: DateComponents(year: 2026, month: 12, day: 17, hour: 15, minute: 0))!
+        let tAfterReset = cal.date(from: DateComponents(year: 2026, month: 12, day: 17, hour: 16, minute: 30))!
+        let preReset = MenuQuotaReading(remaining: 0.4, resetsAt: tReset, sampledAt: tSample, stale: false)
+        let rolled = preReset.rolledOver(now: tAfterReset)
+        precondition(rolled.remaining == 1.0 && rolled.resetsAt == nil && rolled.stale == true && rolled.rolledOverFromReset == true)
+        precondition(rolled.sampledAt == tSample, "rolledOver must preserve real sampledAt and NEVER fabricate resetsAt as sampledAt")
+
+        let rollPop = QuotaPopoverView(onRefreshNow: {}, onOpenPreferences: {}, onQuit: {})
+        rollPop.update(
+            windows: [.geminiWeekly],
+            readings: [.geminiWeekly: preReset],
+            agySyncState: .ok,
+            gptSyncState: .idle,
+            now: tAfterReset
+        )
+        func collectTexts(_ view: NSView) -> [String] {
+            var res: [String] = []
+            if let tf = view as? NSTextField { res.append(tf.stringValue) }
+            for sub in view.subviews { res.append(contentsOf: collectTexts(sub)) }
+            return res
+        }
+        let rollTexts = collectTexts(rollPop)
+        let expectedSampleText = MenuQuotaWindow.formatConfirmedTime(tSample, now: tAfterReset)
+        precondition(rollTexts.contains(where: { $0.contains("已过重置点，待刷新确认") && $0.contains(expectedSampleText) }),
+                     "rolled-over popover subtitle must be honest with real sampledAt, got: \(rollTexts)")
+
+        // Codex 返回空窗口字典时不得当作成功，应判错并保留旧读数（标 stale）
+        defaults.setVolatileDomain(["agyQuota": false, "gptQuota": true, "gptQuotaSourceMode": "codex"],
+                                   forName: UserDefaults.argumentDomain)
+        let emptyWinApp = App()
+        emptyWinApp.applyCodex(rateLimits: [
+            "primary": ["windowDurationMins": 300, "usedPercent": 20, "resetsAt": now.addingTimeInterval(3600).timeIntervalSince1970],
+            "secondary": ["windowDurationMins": 10080, "usedPercent": 30, "resetsAt": now.addingTimeInterval(500000).timeIntervalSince1970]
+        ], error: nil, ms: 40, gen: emptyWinApp.codexRequestGen, now: now)
+        precondition(emptyWinApp.gptSyncState == .ok)
+        emptyWinApp.applyCodex(rateLimits: [:], error: nil, ms: 30, gen: emptyWinApp.codexRequestGen, now: now.addingTimeInterval(5))
+        precondition(emptyWinApp.gptSyncState == .failed("未获取到有效额度窗口"),
+                     "empty Codex rateLimits must be treated as failure, got: \(emptyWinApp.gptSyncState)")
+        precondition(MenuQuotaWindow.codexWeekly.percent(for: emptyWinApp.menuQuotaReadings[.codexWeekly]) == 70)
+        precondition(emptyWinApp.menuQuotaReadings[.codexWeekly]?.stale == true)
     }
 }

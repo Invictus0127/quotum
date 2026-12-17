@@ -65,4 +65,5 @@ let app = NSApplication.shared
 let delegate = App()
 app.delegate = delegate
 app.setActivationPolicy(.accessory)
+App.installMainMenuIfNeeded()
 app.run()

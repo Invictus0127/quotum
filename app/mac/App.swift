@@ -20,7 +20,11 @@ final class App: NSObject, NSApplicationDelegate {
     var gptSyncState: GptSyncState = .idle
     var codexLiveAt = Date.distantPast
     var codexBusyAt: Date?
-    var codexInFlight = false
+    var codexActiveInFlightGen: UInt64?
+    var codexInFlight: Bool {
+        get { codexActiveInFlightGen != nil }
+        set { codexActiveInFlightGen = newValue ? codexRequestGen : nil }
+    }
     var codexPendingFollowUp = false
     var codexRequestGen: UInt64 = 0
     var sub2Pending: [String: Sub2WeeklyQuota] = [:]
@@ -28,6 +32,8 @@ final class App: NSObject, NSApplicationDelegate {
     var codexLast: (rateLimits: [String: Any], at: Date)?
     var codexNote = ""
     var lastGptQuota = "还没读过"
+    /// 本机 Codex 返回非常规周期（如 1 小时 / 24 小时 / 14 天）时的动态读数
+    var codexExtraReadings: [CodexExtraReading] = []
 
     // Gemini / Claude（Antigravity）额度状态
     enum AgySyncState: Equatable {
@@ -42,7 +48,11 @@ final class App: NSObject, NSApplicationDelegate {
     var agyConsecutiveFailures = 0
     var agyRequestGen: UInt64 = 0
     var agyBusyAt: Date?
-    var agyInFlight = false
+    var agyActiveInFlightGen: UInt64?
+    var agyInFlight: Bool {
+        get { agyActiveInFlightGen != nil }
+        set { agyActiveInFlightGen = newValue ? agyRequestGen : nil }
+    }
     var agyPendingFollowUpWhy: AgyWhy?
     var agyPendingFollowUp: Bool { agyPendingFollowUpWhy != nil }
     var agySyncState: AgySyncState = .idle
@@ -70,7 +80,43 @@ final class App: NSObject, NSApplicationDelegate {
         return false
     }
 
+    /// 为 `LSUIElement`（accessory）模式安装隐藏标准主菜单，让偏好设置输入框正常支持 Cmd+C/V/X/A/Z/Shift+Cmd+Z 等编辑快捷键。
+    static func installMainMenuIfNeeded() {
+        if let existing = NSApp.mainMenu,
+           existing.items.contains(where: { item in
+               item.submenu?.items.contains(where: { $0.action == #selector(NSText.paste(_:)) }) == true
+           }) {
+            return
+        }
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu(title: "CrossPet")
+        appMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "退出 CrossPet", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        let editMenuItem = NSMenuItem(title: "编辑", action: nil, keyEquivalent: "")
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        let redoItem = NSMenuItem(title: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(redoItem)
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        NSApp.mainMenu = mainMenu
+    }
+
     func applicationDidFinishLaunching(_ note: Notification) {
+        Self.installMainMenuIfNeeded()
         appLog("启动 \(Self.currentVersion)，macOS \(ProcessInfo.processInfo.operatingSystemVersionString)（纯原生菜单栏模式）")
 
         restoreCachedGptQuota()

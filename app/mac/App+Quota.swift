@@ -43,22 +43,45 @@ extension App {
         }
     }
 
-    static func sub2CacheScope(host: String, port: Int?) -> String {
-        if let port { return "\(host):\(port)" }
-        return host
+    static func sub2CacheScope(host: String, port: Int?, user: String? = nil) -> String {
+        let normalizedHost = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedUser = user.flatMap { Sub2WeeklyQuota.validatedUser($0) }
+        let portPart = port.map(String.init) ?? "ssh-config"
+        return "\(normalizedUser ?? "")@\(normalizedHost):\(portPart)"
     }
 
     /// 启动或切换数据源后，先恢复该通道上次已验证缓存（标 stale），避免冷启动期间状态栏显示 `--`。
+    /// 仅当 `user == nil && port == nil` 时允许一次性回退读取历史仅含 `<host>` 的旧缓存键；
+    /// 一旦显式指定了 `user` 或 `port`，严格按完整连接身份隔离，绝不回读旧键。
     func restoreCachedGptQuota(now: Date = Date(), store: UserDefaults = defaults) {
         guard MenuQuotaWindow.codexWeekly.isEnabled(in: store) else { return }
+        codexExtraReadings = []
         switch Self.resolveGptChannel(in: store) {
-        case .sub2(let host, let port, _):
-            let scope = Self.sub2CacheScope(host: host, port: port)
-            let five = store.string(forKey: "sub2FiveHourVerified." + scope).flatMap(Sub2WeeklyQuota.init(row:))
-                ?? (scope != host ? store.string(forKey: "sub2FiveHourVerified." + host).flatMap(Sub2WeeklyQuota.init(row:)) : nil)
-            let week = store.string(forKey: "sub2WeeklyVerified." + scope).flatMap(Sub2WeeklyQuota.init(row:))
-                ?? (scope != host ? store.string(forKey: "sub2WeeklyVerified." + host).flatMap(Sub2WeeklyQuota.init(row:)) : nil)
-                ?? store.string(forKey: "sub2WeeklyQuota." + host).flatMap(Sub2WeeklyQuota.init(row:))
+        case .sub2(let host, let port, let user):
+            let scope = Self.sub2CacheScope(host: host, port: port, user: user)
+            let allowLegacyFallback = (user == nil && port == nil)
+            let fiveKey = "sub2FiveHourVerified." + scope
+            let weekKey = "sub2WeeklyVerified." + scope
+
+            var five = store.string(forKey: fiveKey).flatMap(Sub2WeeklyQuota.init(row:))
+            if five == nil && allowLegacyFallback,
+               let legacyFive = store.string(forKey: "sub2FiveHourVerified." + host).flatMap(Sub2WeeklyQuota.init(row:)) {
+                five = legacyFive
+                store.set(legacyFive.cacheRow, forKey: fiveKey)
+            }
+
+            var week = store.string(forKey: weekKey).flatMap(Sub2WeeklyQuota.init(row:))
+            if week == nil && allowLegacyFallback {
+                if let legacyWeek = store.string(forKey: "sub2WeeklyVerified." + host).flatMap(Sub2WeeklyQuota.init(row:)) {
+                    week = legacyWeek
+                    store.set(legacyWeek.cacheRow, forKey: weekKey)
+                } else if let legacyOld = store.string(forKey: "sub2WeeklyQuota." + host).flatMap(Sub2WeeklyQuota.init(row:)),
+                          legacyOld.used > 0 {
+                    week = legacyOld
+                    store.set(legacyOld.cacheRow, forKey: weekKey)
+                }
+            }
+
             var updates: [(MenuQuotaWindow, Double?, Date?, Date, Bool)] = []
             if let f = five {
                 let pct = Sub2WeeklyQuota.displayPercent(for: f)
@@ -72,16 +95,20 @@ extension App {
                 updateMenuQuotas(updates, now: now)
             }
         case .codex:
-            let cached = CodexQuotaSource.loadCachedReadings(store: store, now: now)
-            var updates: [(MenuQuotaWindow, Double?, Date?, Date, Bool)] = []
-            if let f = cached[.codexFiveHour] {
-                updates.append((.codexFiveHour, f.remaining, f.resetsAt, f.sampledAt, true))
+            let cached = CodexQuotaSource.loadCachedState(store: store, now: now)
+            codexExtraReadings = cached.extras
+            var changed = !cached.extras.isEmpty
+            for window in [MenuQuotaWindow.codexFiveHour, MenuQuotaWindow.codexWeekly] {
+                if let reading = cached.windows[window] {
+                    menuQuotaReadings[window] = reading.rolledOver(now: now)
+                    changed = true
+                }
             }
-            if let w = cached[.codexWeekly] {
-                updates.append((.codexWeekly, w.remaining, w.resetsAt, w.sampledAt, true))
-            }
-            if !updates.isEmpty {
-                updateMenuQuotas(updates, now: now)
+            if changed {
+                updateStatusBarButton(now: now)
+                if quotaPopover?.isShown == true {
+                    refreshQuotaPopover(now: now)
+                }
             }
         case .sub2MissingHost, .sub2InvalidConfig:
             break
@@ -141,32 +168,32 @@ extension App {
             return
         case .sub2(let host, let port, let user):
             codexLiveAt = Date()
-            codexInFlight = true
-            gptSyncState = .syncing
             codexRequestGen &+= 1
             let gen = codexRequestGen
+            codexActiveInFlightGen = gen
+            gptSyncState = .syncing
             if quotaPopover?.isShown == true { refreshQuotaPopover() }
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 let result = Sub2WeeklyQuota.readWindowsDetailed(host: host, port: port, user: user)
                 DispatchQueue.main.async {
-                    self?.applySub2QuotaResult(result, host: host, port: port, gen: gen)
+                    self?.applySub2QuotaResult(result, host: host, port: port, user: user, gen: gen)
                 }
             }
         case .codex:
             codexLiveAt = Date()
-            codexInFlight = true
-            gptSyncState = .syncing
             codexRequestGen &+= 1
             let gen = codexRequestGen
+            codexActiveInFlightGen = gen
+            gptSyncState = .syncing
             if quotaPopover?.isShown == true { refreshQuotaPopover() }
             DispatchQueue.global(qos: .utility).async { [weak self] in
-                let finish = { (rl: [String: Any]?, err: String?, stderrSummary: String?, ms: Int) in
+                let finish = { (rl: [String: Any]?, err: String?, category: SubprocessErrorCategory?, exitCode: Int32?, ms: Int) in
                     DispatchQueue.main.async {
-                        self?.applyCodex(rateLimits: rl, error: err, stderrSummary: stderrSummary, ms: ms, gen: gen)
+                        self?.applyCodex(rateLimits: rl, error: err, errorCategory: category, exitCode: exitCode, ms: ms, gen: gen)
                     }
                 }
                 guard let bin = CodexQuotaSource.findBinary() else {
-                    finish(nil, "没找到 codex 程序", nil, 0)
+                    finish(nil, "没找到 codex 程序", .codexBinaryMissing, nil, 0)
                     return
                 }
                 CodexQuotaSource.queryLiveDetailed(binary: bin, done: finish)
@@ -179,32 +206,50 @@ extension App {
         let result = Sub2FetchResult(
             snapshot: incoming,
             errorKind: incoming == nil ? .remoteCommandFailed : nil,
-            stderrSummary: nil
+            errorCategory: incoming == nil ? .unknownError : nil,
+            exitCode: nil,
+            durationMs: 0
         )
-        applySub2QuotaResult(result, host: host, port: nil, gen: gen, now: now)
+        applySub2QuotaResult(result, host: host, port: nil, user: nil, gen: gen, now: now)
     }
 
     func applySub2QuotaResult(_ result: Sub2FetchResult,
                               host: String,
                               port: Int? = nil,
+                              user: String? = nil,
                               gen: UInt64,
                               now: Date = Date()) {
-        codexInFlight = false
-        defer { consumePendingCodexFollowUp() }
+        let matchesActiveInFlight = (codexActiveInFlightGen == gen)
+        if matchesActiveInFlight {
+            codexActiveInFlightGen = nil
+        }
+        defer {
+            if matchesActiveInFlight {
+                consumePendingCodexFollowUp()
+            }
+        }
         guard codexRequestGen == gen, gptQuotaEnabled else { return }
-        if case .sub2(let currentHost, let currentPort, _) = Self.resolveGptChannel() {
-            guard currentHost == host && currentPort == port else { return }
+        if case .sub2(let currentHost, let currentPort, let currentUser) = Self.resolveGptChannel() {
+            guard currentHost.lowercased() == host.lowercased()
+                && currentPort == port
+                && currentUser == user else { return }
         } else {
             return
         }
 
-        let cacheScope = Self.sub2CacheScope(host: host, port: port)
+        codexExtraReadings = []
+        let cacheScope = Self.sub2CacheScope(host: host, port: port, user: user)
+        let allowLegacyFallback = (user == nil && port == nil)
         let incoming = result.snapshot
         let fetchErrMsg = result.errorKind?.userFacingMessage
 
         if incoming == nil {
-            let detail = result.stderrSummary.map { "（\($0)）" } ?? ""
-            appLog("GPT 远端额度查询失败：\(fetchErrMsg ?? "未知原因")\(detail)")
+            appLogSubprocessFailure(
+                module: .sub2,
+                category: result.errorCategory ?? .unknownError,
+                exitCode: result.exitCode,
+                durationMs: result.durationMs
+            )
         }
 
         func reconcileWindow(
@@ -217,12 +262,16 @@ extension App {
         ) -> (latest: Sub2WeeklyQuota?, warning: String?, updated: Bool) {
             var latest = defaults.string(forKey: cacheKey).flatMap(Sub2WeeklyQuota.init(row:))
             if latest == nil, let fallbackKey {
-                latest = defaults.string(forKey: fallbackKey).flatMap(Sub2WeeklyQuota.init(row:))
+                if let fallback = defaults.string(forKey: fallbackKey).flatMap(Sub2WeeklyQuota.init(row:)) {
+                    latest = fallback
+                    defaults.set(fallback.cacheRow, forKey: cacheKey)
+                }
             }
             if latest == nil, let legacyKey,
                let legacy = defaults.string(forKey: legacyKey).flatMap(Sub2WeeklyQuota.init(row:)),
                legacy.used > 0 {
                 latest = legacy
+                defaults.set(legacy.cacheRow, forKey: cacheKey)
             }
             var warning: String? = fetchErrMsg ?? "暂未取得有效\(label)额度"
             var updated = false
@@ -250,7 +299,7 @@ extension App {
         let fiveRes = reconcileWindow(
             sample: incoming?.fiveHour,
             cacheKey: "sub2FiveHourVerified." + cacheScope,
-            fallbackKey: cacheScope != host ? ("sub2FiveHourVerified." + host) : nil,
+            fallbackKey: allowLegacyFallback ? ("sub2FiveHourVerified." + host) : nil,
             legacyKey: nil,
             pendingMap: &sub2PendingFiveHour,
             label: "5小时"
@@ -258,8 +307,8 @@ extension App {
         let weekRes = reconcileWindow(
             sample: incoming?.weekly,
             cacheKey: "sub2WeeklyVerified." + cacheScope,
-            fallbackKey: cacheScope != host ? ("sub2WeeklyVerified." + host) : nil,
-            legacyKey: "sub2WeeklyQuota." + host,
+            fallbackKey: allowLegacyFallback ? ("sub2WeeklyVerified." + host) : nil,
+            legacyKey: allowLegacyFallback ? ("sub2WeeklyQuota." + host) : nil,
             pendingMap: &sub2Pending,
             label: "周"
         )
@@ -311,49 +360,102 @@ extension App {
 
     func applyCodex(rateLimits: [String: Any]?,
                     error: String?,
-                    stderrSummary: String? = nil,
+                    errorCategory: SubprocessErrorCategory? = nil,
+                    exitCode: Int32? = nil,
                     ms: Int,
                     gen: UInt64? = nil,
                     now: Date = Date()) {
-        codexInFlight = false
-        defer { consumePendingCodexFollowUp() }
+        let matchesActiveInFlight = (gen == nil) || (codexActiveInFlightGen == gen)
+        if matchesActiveInFlight {
+            codexActiveInFlightGen = nil
+        }
+        defer {
+            if matchesActiveInFlight {
+                consumePendingCodexFollowUp()
+            }
+        }
         if let gen, gen != codexRequestGen { return }
         guard gptQuotaEnabled, case .codex = Self.resolveGptChannel() else { return }
 
-        if let rl = rateLimits {
+        let liveExtracted = rateLimits.map { CodexQuotaSource.extractWindows(from: $0) }
+        let liveSucceeded = (liveExtracted?.hasAnyWindow == true)
+
+        if let rl = rateLimits, let extracted = liveExtracted, liveSucceeded {
             codexLast = (rl, now)
             codexNote = ""
             gptSyncState = .ok
-        } else {
-            let friendly = CodexQuotaSource.humanErrorMessage(from: error)
-            codexNote = friendly
-            gptSyncState = .failed(friendly)
-            let cleanErr = Self.sanitizeLogSummary(error ?? "原因不明")
-            let tail = stderrSummary.map { " | \($0)" } ?? ""
-            appLog("GPT 额度查询失败（本机 Codex）：\(cleanErr)\(tail)")
-        }
 
-        let tag = rateLimits != nil ? "Codex 服务，\(String(format: "%.1f", Double(ms) / 1000)) 秒" : "未获取到：\(codexNote)"
-        lastGptQuota = "\(Self.clock(from: now))（\(tag)）"
-            + (codexLast.map { (rateLimits == nil ? "沿用 \(Self.hm($0.at, now: now))：" : "") + CodexQuotaSource.brief($0.rateLimits) } ?? "")
+            if let five = extracted.fiveHour {
+                let r = MenuQuotaReading(
+                    remaining: five.remaining,
+                    resetsAt: five.resetsAt,
+                    sampledAt: now,
+                    stale: false,
+                    windowDurationMins: five.windowDurationMins
+                ).rolledOver(now: now)
+                menuQuotaReadings[.codexFiveHour] = r
+            } else {
+                menuQuotaReadings[.codexFiveHour] = nil
+            }
 
-        let extracted = codexLast.map { CodexQuotaSource.extractWindows(from: $0.rateLimits) }
-        let fiveVal = extracted?.fiveHour
-        let weekVal = extracted?.weekly
-        let sampledAt = codexLast?.at ?? now
+            if let week = extracted.weekly {
+                let r = MenuQuotaReading(
+                    remaining: week.remaining,
+                    resetsAt: week.resetsAt,
+                    sampledAt: now,
+                    stale: false,
+                    windowDurationMins: week.windowDurationMins
+                ).rolledOver(now: now)
+                menuQuotaReadings[.codexWeekly] = r
+            } else {
+                menuQuotaReadings[.codexWeekly] = nil
+            }
 
-        updateMenuQuotas([
-            (.codexFiveHour, fiveVal?.remaining, fiveVal?.resetsAt, sampledAt, rateLimits == nil || fiveVal == nil),
-            (.codexWeekly, weekVal?.remaining, weekVal?.resetsAt, sampledAt, rateLimits == nil || weekVal == nil)
-        ], now: now)
+            codexExtraReadings = extracted.others.map { item in
+                let r = MenuQuotaReading(
+                    remaining: item.remaining,
+                    resetsAt: item.resetsAt,
+                    sampledAt: now,
+                    stale: false,
+                    windowDurationMins: item.windowDurationMins
+                ).rolledOver(now: now)
+                return CodexExtraReading(durationMins: item.windowDurationMins, reading: r)
+            }
 
-        if rateLimits != nil {
+            updateStatusBarButton(now: now)
+            if quotaPopover?.isShown == true {
+                refreshQuotaPopover(now: now)
+            }
+
             CodexQuotaSource.saveCachedReadings(
                 fiveHour: menuQuotaReadings[.codexFiveHour],
                 weekly: menuQuotaReadings[.codexWeekly],
+                extras: codexExtraReadings,
                 now: now
             )
+        } else {
+            let effectiveCategory: SubprocessErrorCategory = (rateLimits != nil)
+                ? .codexEmptyWindows
+                : (errorCategory ?? CodexQuotaSource.classifyErrorCategory(error: error, exitCode: exitCode))
+            let friendly = CodexQuotaSource.humanErrorMessage(for: effectiveCategory)
+            codexNote = friendly
+            gptSyncState = .failed(friendly)
+            appLogSubprocessFailure(module: .codex, category: effectiveCategory, exitCode: exitCode, durationMs: ms)
+
+            codexExtraReadings = codexExtraReadings.map { extra in
+                var rolled = extra.reading.rolledOver(now: now)
+                rolled.stale = true
+                return CodexExtraReading(durationMins: extra.durationMins, reading: rolled)
+            }
+            updateMenuQuotas([
+                (.codexFiveHour, nil, nil, now, true),
+                (.codexWeekly, nil, nil, now, true)
+            ], now: now)
         }
+
+        let tag = liveSucceeded ? "Codex 服务，\(String(format: "%.1f", Double(ms) / 1000)) 秒" : "未获取到：\(codexNote)"
+        lastGptQuota = "\(Self.clock(from: now))（\(tag)）"
+            + (codexLast.map { (!liveSucceeded ? "沿用 \(Self.hm($0.at, now: now))：" : "") + CodexQuotaSource.brief($0.rateLimits) } ?? "")
     }
 
     private func consumePendingCodexFollowUp() {
@@ -779,9 +881,10 @@ extension App {
         guard shouldAsk else { return }
 
         agyLiveAt = now
-        agyInFlight = true
-        agySyncState = .syncing
+        agyRequestGen &+= 1
         let gen = agyRequestGen
+        agyActiveInFlightGen = gen
+        agySyncState = .syncing
         let cliStartedAt = now
         let cliStartIdentity = alignedIdentity
         let cliStartHadScope = hasPowertoolsLastScope
@@ -862,9 +965,12 @@ extension App {
                                startedHadScope: Bool = false,
                                startedScope: String? = nil,
                                now: Date = Date()) {
-        agyInFlight = false
+        let matchesActiveInFlight = (gen == nil) || (agyActiveInFlightGen == gen)
+        if matchesActiveInFlight {
+            agyActiveInFlightGen = nil
+        }
         if let gen, gen != agyRequestGen {
-            if !AgyQuotaSource.isBusy { consumePendingAgyFollowUp() }
+            if matchesActiveInFlight && !AgyQuotaSource.isBusy { consumePendingAgyFollowUp() }
             return
         }
         guard anyAntigravityQuotaEnabled else {
@@ -945,7 +1051,7 @@ extension App {
                         if let d = usableDisk {
                             updates.append((entry.window, d.remaining, d.resetsAt, d.sampledAt, false))
                         } else if canReplaceExisting(entry.window, with: cliObservedAt, now: now) {
-                            updates.append((entry.window, 1.0, nil, min(reset, now), true))
+                            updates.append((entry.window, 1.0, reset, cliObservedAt, true))
                         }
                     } else if let left = bar["left"] as? Double {
                         if let d = usableDisk, d.sampledAt > cliObservedAt {
@@ -1018,13 +1124,22 @@ extension App {
         }
     }
 
-    /// 定时把已过重置时间的窗口转成「满额 100%、待确认」，同步更新菜单栏与已打开弹层。
+    /// 定时把已过重置时间的窗口转成「满额 100%、待刷新确认」，同步更新菜单栏与已打开弹层。
     func purgeExpiredQuotaDisplay(now: Date = Date()) {
         var changed = false
         for window in enabledQuotaWindows() {
             if let r = menuQuotaReadings[window], !window.isFresh(r, now: now) {
                 menuQuotaReadings[window] = r.rolledOver(now: now)
                 changed = true
+            }
+        }
+        if gptQuotaEnabled && !codexExtraReadings.isEmpty {
+            for idx in codexExtraReadings.indices {
+                let r = codexExtraReadings[idx].reading
+                if let reset = r.resetsAt, reset <= now {
+                    codexExtraReadings[idx] = codexExtraReadings[idx].rolledOver(now: now)
+                    changed = true
+                }
             }
         }
         if changed {

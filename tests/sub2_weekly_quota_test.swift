@@ -15,13 +15,10 @@ struct WeeklyQuotaTest {
         precondition(zero.needsConfirmation(after: last, pending: nil))
         precondition(repeated.needsConfirmation(after: last, pending: zero))
         precondition(!confirmed.needsConfirmation(after: last, pending: zero))
-        // 重置时间已推进超过 90 秒的新周期（如重置卡或提前滚窗）直接采纳
         precondition(!advancedCycle.needsConfirmation(after: last, pending: nil))
         precondition(!newWeek.needsConfirmation(after: last, pending: nil))
-        // 非 0 有效读数直接采纳，不卡死在等上游确认
         precondition(!nonZeroDrop.needsConfirmation(after: last, pending: nil))
         precondition(!nonZeroDrop.needsConfirmation(after: nil, pending: nil))
-        // 首次 0% 仍需双样本确认
         precondition(zero.needsConfirmation(after: nil, pending: nil))
         precondition(Sub2WeeklyQuota(row: "35|1000|2000\n0|1000|2000") == nil)
 
@@ -33,7 +30,7 @@ struct WeeklyQuotaTest {
         let underUsed = Sub2WeeklyQuota(row: "-5.2|1000|2000")!
         precondition(underUsed.used == 0 && Sub2WeeklyQuota.displayPercent(for: underUsed) == 100)
 
-        // 3. badge 显示与跨天时间校验
+        // 3. badge 显示与诚实过期推算（不篡改 sampledAt 为 resetsAt，明确提示已过重置点待确认）
         let now = Date(timeIntervalSince1970: 1150)
         let held = Sub2WeeklyQuota.badge(last, warning: "等待上游确认额度", now: now)
         precondition(held["text"] as? String == "上次剩余 65%")
@@ -44,12 +41,16 @@ struct WeeklyQuotaTest {
         let expired = Sub2WeeklyQuota.badge(last, warning: nil, now: newWeek.sampledAt)
         precondition(expired["text"] as? String == "上次剩余 100%")
         precondition(expired["stale"] as? Bool == true)
+        let expiredNote = expired["note"] as? String ?? ""
+        let expectedRealStamp = MenuQuotaWindow.formatConfirmedTime(last.sampledAt, now: newWeek.sampledAt)
+        precondition(expiredNote.contains("已过重置点，待刷新确认") && expiredNote.contains(expectedRealStamp),
+                     "rolled-over badge note must be honest and keep real sampledAt, got: \(expiredNote)")
         let neverSampled = Sub2WeeklyQuota.badge(nil, warning: nil, now: now)
         precondition(neverSampled["text"] as? String == "本周待同步")
         let full = Sub2WeeklyQuota.badge(newWeek, warning: nil, now: newWeek.sampledAt)
         precondition(full["text"] as? String == "本周剩余 100%")
 
-        // 4. 5 小时 + 本周双窗口输出解析与边界校验
+        // 4. 5 小时 + 本周双窗口独立解析（Blocker 4：单窗口异常/过期/重复不得拖累另一正常窗口）
         let bothOut = "300|100|1000|15306\n10080|16.4|1000|602106.5\n"
         let snap = Sub2WeeklyQuota.parseWindows(output: bothOut)!
         precondition(snap.fiveHour?.used == 100 && snap.weekly?.used == 16.4)
@@ -64,6 +65,21 @@ struct WeeklyQuotaTest {
         precondition(Sub2WeeklyQuota.parseWindows(output: "300|10|1000|2000\n300|20|1000|2000\n") == nil)
         precondition(Sub2WeeklyQuota.parseWindows(output: "999|10|1000|2000\n") == nil)
         precondition(Sub2WeeklyQuota(row: "10|1000|1e30") == nil)
+
+        // Blocker 4 回归：5h 过期（reset < sampled）但 7d 正常 -> 保留 7d
+        let fiveExpiredWeekOk = Sub2WeeklyQuota.parseWindows(output: "300|25|2000|1500\n10080|32|2000|602000\n")!
+        precondition(fiveExpiredWeekOk.fiveHour == nil && fiveExpiredWeekOk.weekly?.used == 32)
+        // 7d 过期（reset < sampled）但 5h 正常 -> 保留 5h
+        let weekExpiredFiveOk = Sub2WeeklyQuota.parseWindows(output: "300|40|2000|18000\n10080|32|2000|1999\n")!
+        precondition(weekExpiredFiveOk.fiveHour?.used == 40 && weekExpiredFiveOk.weekly == nil)
+        // 5h 行格式损坏或重复，但 7d 正常 -> 仅作废 5h，保留 7d
+        let corruptFiveWeekOk = Sub2WeeklyQuota.parseWindows(output: "300|NaN|2000\n10080|18|2000|500000\n")!
+        precondition(corruptFiveWeekOk.fiveHour == nil && corruptFiveWeekOk.weekly?.used == 18)
+        let dupFiveWeekOk = Sub2WeeklyQuota.parseWindows(output: "300|10|1000|2000\n300|20|1000|2000\n10080|27|1000|500000\n")!
+        precondition(dupFiveWeekOk.fiveHour == nil && dupFiveWeekOk.weekly?.used == 27)
+        // 含未知周期行 + 正常 7d -> 跳过未知行，保留 7d
+        let unknownAndWeek = Sub2WeeklyQuota.parseWindows(output: "999|10|1000|2000\n10080|45|1000|500000\n")!
+        precondition(unknownAndWeek.fiveHour == nil && unknownAndWeek.weekly?.used == 45)
 
         // 5. SSH host / user / port 校验与防参数注入（绝不硬编码 -p 22 或 root@，始终含 -- 分隔符）
         precondition(Sub2WeeklyQuota.validatedHost("my-vps_01.example.com") == "my-vps_01.example.com")
@@ -90,7 +106,6 @@ struct WeeklyQuotaTest {
         precondition(Sub2WeeklyQuota.isValidPortInput("443"))
         precondition(!Sub2WeeklyQuota.isValidPortInput("-22"))
 
-        // 未填端口/用户时：不含 -p、不含 root@、含 -- 分隔符
         let defaultArgs = Sub2WeeklyQuota.sshArguments(host: "vps-alias", port: nil, user: nil, remoteCommand: "echo ok")!
         precondition(!defaultArgs.contains("-p"))
         precondition(!defaultArgs.contains(where: { $0.contains("root@") }))
@@ -98,24 +113,24 @@ struct WeeklyQuotaTest {
         precondition(defaultArgs[dashIdx + 1] == "vps-alias")
         precondition(defaultArgs[dashIdx + 2] == "echo ok")
 
-        // 显式填端口与用户时：带 -p <port> 与 <user>@<host>
         let customArgs = Sub2WeeklyQuota.sshArguments(host: "example.test", port: 2222, user: "ops", remoteCommand: "echo ok")!
         let pIdx = customArgs.firstIndex(of: "-p")!
         precondition(customArgs[pIdx + 1] == "2222")
         let customDashIdx = customArgs.firstIndex(of: "--")!
         precondition(customArgs[customDashIdx + 1] == "ops@example.test")
 
-        // 非法参数拒绝构造
         precondition(Sub2WeeklyQuota.sshArguments(host: "-oProxyCommand=sh", port: nil, user: nil, remoteCommand: "id") == nil)
         precondition(Sub2WeeklyQuota.sshArguments(host: "example.test", port: 0, user: nil, remoteCommand: "id") == nil)
         precondition(Sub2WeeklyQuota.sshArguments(host: "example.test", port: 2222, user: "-root", remoteCommand: "id") == nil)
 
-        // 6. SQL 与 accounts.extra 字段优先级兼容校验
+        // 6. SQL 选号健壮性、严格 ISO 时间戳正则（Risk 4）与 accounts.extra 字段级独立回退（Blocker 4）
         let sql = Sub2WeeklyQuota.querySQL
         precondition(!sql.contains("id=1"))
+        precondition(!sql.contains("\\"), "querySQL should avoid backslashes so double-quoted SSH psql -c stays shell-safe")
         precondition(sql.contains("platform='openai'"))
         precondition(sql.contains("status='active'"))
         precondition(sql.contains("schedulable=true"))
+        precondition(sql.contains("NULLS LAST"))
         precondition(sql.contains("codex_5h_used_percent"))
         precondition(sql.contains("codex_5h_reset_at"))
         precondition(sql.contains("codex_7d_used_percent"))
@@ -123,6 +138,25 @@ struct WeeklyQuotaTest {
         precondition(sql.contains("codex_primary_used_percent"))
         precondition(sql.contains("codex_secondary_used_percent"))
         precondition(sql.contains("BETWEEN 0 AND"))
+        precondition(sql.contains(Sub2WeeklyQuota.strictISOTimestampRegex))
+
+        // 严格公历 ISO 正则单测：合法时间通过，非法日期/脏字符串全部拦截
+        let isoRegex = try! NSRegularExpression(pattern: Sub2WeeklyQuota.strictISOTimestampRegex)
+        func matchesISO(_ s: String) -> Bool {
+            isoRegex.firstMatch(in: s, range: NSRange(s.startIndex..<s.endIndex, in: s)) != nil
+        }
+        precondition(matchesISO("2026-12-17T09:00:00Z"))
+        precondition(matchesISO("2026-12-17T09:00:00.123456+08:00"))
+        precondition(matchesISO("2026-12-17 09:00:00-0500"))
+        precondition(matchesISO("2024-02-29T23:59:59Z")) // 闰年 2/29
+        precondition(matchesISO("2000-02-29T00:00:00Z")) // 整四百年闰年 2/29
+        precondition(!matchesISO("2026-02-29T00:00:00Z")) // 非闰年 2/29 拒绝
+        precondition(!matchesISO("2100-02-29T00:00:00Z")) // 非闰年 2100 拒绝
+        precondition(!matchesISO("2026-04-31T00:00:00Z")) // 4 月无 31 日
+        precondition(!matchesISO("2026-99-99T00:00:00Z")) // 非法月日
+        precondition(!matchesISO("2026-12-17T25:00:00Z")) // 非法小时
+        precondition(!matchesISO("2026-12-17 garbage"))   // 脏后缀
+        precondition(!matchesISO("0000-01-01T00:00:00Z")) // 年份越界
 
         // 优先读 codex_5h_* / codex_7d_*
         let directExtra: [String: Any] = [
@@ -151,18 +185,70 @@ struct WeeklyQuotaTest {
             "codex_secondary_reset_after_seconds": "12345.5"
         ]
         let fbSnap = Sub2WeeklyQuota.parseExtra(fallbackExtra)!
-        precondition(fbSnap.fiveHour?.used == 100) // clamped from 105
-        precondition(fbSnap.fiveHour?.resetsAt == fbSnap.fiveHour?.sampledAt) // 0 seconds accepted
+        precondition(fbSnap.fiveHour?.used == 100)
+        precondition(fbSnap.fiveHour?.resetsAt == fbSnap.fiveHour?.sampledAt)
         precondition(fbSnap.weekly?.used == 22.5)
         precondition(abs(fbSnap.weekly!.resetsAt.timeIntervalSince(fbSnap.weekly!.sampledAt) - 12345.5) < 0.01)
 
-        // 7. 错误分类校验
+        // Blocker 4 回归：单窗口字段级回退（direct used 非法 / direct reset_at 无效或早于 sampledAt -> 回退 primary/secondary + reset_after_seconds）
+        let fieldFallbackExtra: [String: Any] = [
+            "codex_usage_updated_at": "2026-12-17T09:00:00Z",
+            "codex_5h_used_percent": "not-a-number",
+            "codex_5h_reset_at": "2026-12-17T08:00:00Z", // 早于 sampledAt -> 视为无效并回退
+            "codex_primary_window_minutes": "300",
+            "codex_primary_used_percent": "33",
+            "codex_primary_reset_after_seconds": "7200",
+            "codex_7d_used_percent": "42",
+            "codex_7d_reset_at": "bad-timestamp", // 非法格式 -> 回退至 secondary reset_after_seconds
+            "codex_secondary_window_minutes": "10080",
+            "codex_secondary_reset_after_seconds": "86400"
+        ]
+        let ffSnap = Sub2WeeklyQuota.parseExtra(fieldFallbackExtra)!
+        precondition(ffSnap.fiveHour?.used == 33)
+        precondition(abs(ffSnap.fiveHour!.resetsAt.timeIntervalSince(ffSnap.fiveHour!.sampledAt) - 7200) < 0.01)
+        precondition(ffSnap.weekly?.used == 42)
+        precondition(abs(ffSnap.weekly!.resetsAt.timeIntervalSince(ffSnap.weekly!.sampledAt) - 86400) < 0.01)
+
+        // Blocker 4 回归：5h 彻底过期且无可用回退时，7d 仍照常产出
+        let partialExtra: [String: Any] = [
+            "codex_usage_updated_at": "2026-12-17T09:00:00Z",
+            "codex_5h_used_percent": "50",
+            "codex_5h_reset_at": "2026-12-17T07:00:00Z", // resetsAt < sampledAt，无回退
+            "codex_7d_used_percent": "20",
+            "codex_7d_reset_at": "2026-12-20T09:00:00Z"
+        ]
+        let partialSnap = Sub2WeeklyQuota.parseExtra(partialExtra)!
+        precondition(partialSnap.fiveHour == nil && partialSnap.weekly?.used == 20)
+
+        // Risk 4 回归：统一 SQL 与 Swift 窗口优先级（7d 优先 secondary 再 primary；5h 优先 primary 再 secondary）
+        let prioExtra: [String: Any] = [
+            "codex_usage_updated_at": "2026-12-17T09:00:00Z",
+            "codex_primary_window_minutes": "10080",
+            "codex_primary_used_percent": "11",
+            "codex_primary_reset_after_seconds": "1000",
+            "codex_secondary_window_minutes": "10080",
+            "codex_secondary_used_percent": "77",
+            "codex_secondary_reset_after_seconds": "2000"
+        ]
+        let prioSnap = Sub2WeeklyQuota.parseExtra(prioExtra)!
+        precondition(prioSnap.weekly?.used == 77, "7d fallback priority must check secondary before primary to match SQL")
+
+        // 7. 错误分类与纯白名单日志枚举（Blocker 1）
         precondition(Sub2WeeklyQuota.classifyError(error: "同步超时", exitCode: nil, stderr: "", stdoutEmpty: true) == .timeout)
         precondition(Sub2WeeklyQuota.classifyError(error: nil, exitCode: 255, stderr: "Connection timed out during banner exchange", stdoutEmpty: true) == .timeout)
         precondition(Sub2WeeklyQuota.classifyError(error: nil, exitCode: 255, stderr: "Permission denied (publickey).", stdoutEmpty: true) == .authFailed)
         precondition(Sub2WeeklyQuota.classifyError(error: nil, exitCode: 255, stderr: "ssh: Could not resolve hostname example", stdoutEmpty: true) == .hostUnreachable)
         precondition(Sub2WeeklyQuota.classifyError(error: nil, exitCode: 0, stderr: "", stdoutEmpty: true) == .noData)
 
-        print("PASS weekly & 5h samples, SSH anti-injection, SQL/field compat, reset_after_seconds>=0, needsConfirmation, clamping & error classification")
+        let secretStderr = #"{"access_token":"tok_json_secret_999"} Authorization: Basic dXNlcjpwYXNzMTIz Cookie: sid=aaa_secret; csrf=bbb_secret; session=ccc_secret "#
+        precondition(Sub2WeeklyQuota.classifyErrorCategory(error: nil, exitCode: 255, stderr: secretStderr + "Connection timed out", stdoutEmpty: true) == .sshTimeout)
+        precondition(Sub2WeeklyQuota.classifyErrorCategory(error: nil, exitCode: 255, stderr: secretStderr + "Permission denied (publickey)", stdoutEmpty: true) == .sshAuthFailed)
+        precondition(Sub2WeeklyQuota.classifyErrorCategory(error: nil, exitCode: 255, stderr: secretStderr + "Connection refused", stdoutEmpty: true) == .sshConnectionRefused)
+        precondition(Sub2WeeklyQuota.classifyErrorCategory(error: nil, exitCode: 255, stderr: secretStderr + "Could not resolve hostname hidden-host", stdoutEmpty: true) == .sshHostUnresolved)
+        precondition(Sub2WeeklyQuota.classifyErrorCategory(error: nil, exitCode: 1, stderr: secretStderr + "psql: error: syntax error", stdoutEmpty: true) == .psqlQueryFailed)
+        precondition(Sub2WeeklyQuota.classifyErrorCategory(error: nil, exitCode: 2, stderr: secretStderr, stdoutEmpty: true) == .nonzeroExit)
+        precondition(Sub2WeeklyQuota.classifyErrorCategory(error: nil, exitCode: 0, stderr: secretStderr, stdoutEmpty: false, parseFailed: true) == .invalidOutput)
+
+        print("PASS weekly & 5h independent parsing, field fallback, SSH anti-injection, SQL/ISO regex safety, honest rollover & whitelist error classification")
     }
 }

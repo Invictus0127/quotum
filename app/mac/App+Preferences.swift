@@ -2,19 +2,24 @@ import Cocoa
 import ServiceManagement
 
 extension App {
-    /// 打开纯原生「偏好设置」窗口（单例复用，重复打开直接前置激活不重复创建）。
+    /// 打开纯原生「偏好设置」窗口（单例复用，重复打开直接前置激活不重复创建；窗口已打开时不覆盖未保存草稿）。
     @objc func openPreferences() {
+        Self.installMainMenuIfNeeded()
         if preferencesController == nil {
             preferencesController = PreferencesWindowController(app: self)
+        } else if preferencesController?.window?.isVisible != true {
+            preferencesController?.reloadFromDefaults()
+        } else {
+            preferencesController?.syncTogglesFromDefaults()
         }
-        preferencesController?.reloadFromDefaults()
         NSApp.activate(ignoringOtherApps: true)
         preferencesController?.showWindow(nil)
         preferencesController?.window?.makeKeyAndOrderFront(nil)
     }
 
     func syncPreferencesWindow() {
-        preferencesController?.reloadFromDefaults()
+        // 仅同步开关状态，绝不清空用户尚未点保存的主机/端口/用户名输入草稿或模式选择
+        preferencesController?.syncTogglesFromDefaults()
     }
 
     /// 供偏好设置保存与单元测试调用的远端服务配置校验与持久化入口。
@@ -51,12 +56,13 @@ extension App {
 
         // 切换数据源或远端目标时递增代次，丢弃旧在途回调，并恢复新通道缓存
         codexRequestGen &+= 1
-        codexInFlight = false
+        codexActiveInFlightGen = nil
         codexPendingFollowUp = false
         sub2Pending.removeAll()
         sub2PendingFiveHour.removeAll()
         codexLast = nil
         codexNote = ""
+        codexExtraReadings = []
         gptSyncState = .idle
 
         updateMenuQuotas([
@@ -76,17 +82,17 @@ extension App {
 final class PreferencesWindowController: NSWindowController {
     private weak var app: App?
 
-    private let geminiCheckbox = NSButton(checkboxWithTitle: "Gemini 额度", target: nil, action: nil)
-    private let claudeCheckbox = NSButton(checkboxWithTitle: "Claude 额度", target: nil, action: nil)
-    private let gptCheckbox = NSButton(checkboxWithTitle: "GPT 额度", target: nil, action: nil)
+    let geminiCheckbox = NSButton(checkboxWithTitle: "Gemini 额度", target: nil, action: nil)
+    let claudeCheckbox = NSButton(checkboxWithTitle: "Claude 额度", target: nil, action: nil)
+    let gptCheckbox = NSButton(checkboxWithTitle: "GPT 额度", target: nil, action: nil)
 
-    private let sourcePopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    let sourcePopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let sourceHintLabel = NSTextField(wrappingLabelWithString: "")
 
-    private let hostField = NSTextField(string: "")
-    private let portField = NSTextField(string: "")
-    private let userField = NSTextField(string: "")
-    private let statusLabel = NSTextField(wrappingLabelWithString: "")
+    let hostField = NSTextField(string: "")
+    let portField = NSTextField(string: "")
+    let userField = NSTextField(string: "")
+    let statusLabel = NSTextField(wrappingLabelWithString: "")
     private let clearRemoteButton = NSButton(title: "清空远端配置", target: nil, action: nil)
     private let saveButton = NSButton(title: "保存并刷新", target: nil, action: nil)
 
@@ -94,6 +100,7 @@ final class PreferencesWindowController: NSWindowController {
 
     init(app: App) {
         self.app = app
+        App.installMainMenuIfNeeded()
         let win = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 460, height: 470),
             styleMask: [.titled, .closable],
@@ -264,12 +271,16 @@ final class PreferencesWindowController: NSWindowController {
         return box
     }
 
-    func reloadFromDefaults() {
+    func syncTogglesFromDefaults() {
         guard let app else { return }
         geminiCheckbox.state = app.geminiQuotaEnabled ? .on : .off
         claudeCheckbox.state = app.claudeQuotaEnabled ? .on : .off
         gptCheckbox.state = app.gptQuotaEnabled ? .on : .off
+        loginCheckbox.state = SMAppService.mainApp.status == .enabled ? .on : .off
+    }
 
+    func reloadFromDefaults() {
+        syncTogglesFromDefaults()
         let mode = GptSourceMode.current()
         if let idx = GptSourceMode.allCases.firstIndex(of: mode) {
             sourcePopup.selectItem(at: idx)
@@ -277,7 +288,6 @@ final class PreferencesWindowController: NSWindowController {
         hostField.stringValue = defaults.string(forKey: "sub2QuotaHost") ?? ""
         portField.stringValue = defaults.string(forKey: "sub2QuotaPort") ?? ""
         userField.stringValue = defaults.string(forKey: "sub2QuotaUser") ?? ""
-        loginCheckbox.state = SMAppService.mainApp.status == .enabled ? .on : .off
         updateSourceModeHint(mode)
     }
 
@@ -333,7 +343,7 @@ final class PreferencesWindowController: NSWindowController {
         saveAndRefreshTapped()
     }
 
-    @objc private func saveAndRefreshTapped() {
+    @objc func saveAndRefreshTapped() {
         guard let app else { return }
         let mode = selectedMode()
         if let err = app.saveGptPreferences(
@@ -346,7 +356,7 @@ final class PreferencesWindowController: NSWindowController {
             statusLabel.stringValue = err
         } else {
             statusLabel.textColor = .secondaryLabelColor
-            statusLabel.stringValue = "已保存，正在刷新额度…"
+            statusLabel.stringValue = app.gptQuotaEnabled ? "已保存，正在刷新额度…" : "已保存"
         }
     }
 
