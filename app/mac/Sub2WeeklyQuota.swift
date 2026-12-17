@@ -5,6 +5,14 @@ import Foundation
 struct Sub2QuotaSnapshot: Equatable {
     let fiveHour: Sub2WeeklyQuota?
     let weekly: Sub2WeeklyQuota?
+    /// 远端选定账号的非敏感纯数字标识（用于同连接切换账号时隔离双窗缓存，绝不含邮箱/凭据/主机）
+    let accountId: String?
+
+    init(fiveHour: Sub2WeeklyQuota?, weekly: Sub2WeeklyQuota?, accountId: String? = nil) {
+        self.fiveHour = fiveHour
+        self.weekly = weekly
+        self.accountId = accountId
+    }
 }
 
 /// sub2 远端查询的错误分类（对外仅暴露人话文案，绝不透出主机/端口/用户名等敏感细节）。
@@ -81,6 +89,17 @@ struct Sub2WeeklyQuota: Equatable {
         self.used = max(0.0, min(100.0, rawUsed))
         self.sampledAt = Date(timeIntervalSince1970: sample)
         self.resetsAt = Date(timeIntervalSince1970: reset)
+    }
+
+    /// 校验远端选定账号的非敏感纯数字标识（仅允许 ASCII 数字 `0-9`，绝不接受邮箱/主机/凭据等文本）。
+    static func validatedAccountId(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 32,
+              trimmed.unicodeScalars.allSatisfy({ $0.value >= 0x30 && $0.value <= 0x39 }) else {
+            return nil
+        }
+        return trimmed
     }
 
     // MARK: SSH 参数安全校验（防选项注入，同时遵循 ~/.ssh/config 的 Port / User / IdentityFile）
@@ -237,6 +256,7 @@ struct Sub2WeeklyQuota: Equatable {
            WHERE c.sampled_epoch IS NOT NULL
              AND c.sampled_epoch > 0
              AND c.sampled_epoch <= 8640000000000.0
+             AND c.sampled_epoch <= extract(epoch FROM (NOW() + INTERVAL '60 seconds'))
         ),
         resolved_win AS (
           SELECT id,
@@ -286,7 +306,7 @@ struct Sub2WeeklyQuota: Equatable {
              id ASC
            LIMIT 1
         )
-        SELECT v.minutes, v.used, v.sampled_epoch, v.reset_epoch
+        SELECT v.minutes, v.used, v.sampled_epoch, v.reset_epoch, v.id
           FROM valid_win v
           JOIN picked p ON p.id = v.id
          ORDER BY CASE WHEN v.minutes='300' THEN 0 ELSE 1 END ASC
@@ -406,8 +426,9 @@ struct Sub2WeeklyQuota: Equatable {
         return Sub2QuotaSnapshot(fiveHour: five, weekly: week)
     }
 
-    /// 解析 `minutes|used|sampled|reset` 多行查询结果，5 小时（300）与本周（10080）彼此独立解析：
-    /// 单行异常、过期（`reset < sampled`）或重复仅使对应窗口失效，绝不吞掉另一正常窗口。
+    /// 解析 `minutes|used|sampled|reset[|accountId]` 多行查询结果，5 小时（300）与本周（10080）彼此独立解析：
+    /// - 单行异常、过期（`reset < sampled`）或重复仅使对应窗口失效，绝不吞掉另一正常窗口；
+    /// - 若包含第 5 列非敏感数字账号 `id`，仅接受纯数字；若同一快照内多行账号 `id` 不一致则整体拒收以防跨号混拼。
     static func parseWindows(output: String) -> Sub2QuotaSnapshot? {
         let lines = output.split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -417,13 +438,29 @@ struct Sub2WeeklyQuota: Equatable {
         var weekly: Sub2WeeklyQuota?
         var fiveHourAmbiguous = false
         var weeklyAmbiguous = false
+        var hasSeenAccount = false
+        var seenAccountId: String?
 
         for line in lines {
             let fields = line.split(separator: "|", omittingEmptySubsequences: false)
-            guard fields.count == 4 else { continue }
+            guard fields.count == 4 || fields.count == 5 else { continue }
+            let lineAccountId: String?
+            if fields.count == 5 {
+                guard let aid = validatedAccountId(String(fields[4])) else { continue }
+                lineAccountId = aid
+            } else {
+                lineAccountId = nil
+            }
             let minutes = String(fields[0]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard minutes == "300" || minutes == "10080" else { continue }
             let row = "\(fields[1])|\(fields[2])|\(fields[3])"
             guard let parsed = Sub2WeeklyQuota(row: row) else { continue }
+            if hasSeenAccount {
+                if seenAccountId != lineAccountId { return nil }
+            } else {
+                hasSeenAccount = true
+                seenAccountId = lineAccountId
+            }
             switch minutes {
             case "300":
                 if fiveHour != nil || fiveHourAmbiguous {
@@ -444,7 +481,7 @@ struct Sub2WeeklyQuota: Equatable {
             }
         }
         guard fiveHour != nil || weekly != nil else { return nil }
-        return Sub2QuotaSnapshot(fiveHour: fiveHour, weekly: weekly)
+        return Sub2QuotaSnapshot(fiveHour: fiveHour, weekly: weekly, accountId: seenAccountId)
     }
 
     static func classifyError(error: String?, exitCode: Int32?, stderr: String, stdoutEmpty: Bool) -> Sub2ErrorKind {

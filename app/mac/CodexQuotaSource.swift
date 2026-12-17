@@ -90,10 +90,38 @@ enum CodexQuotaSource {
         return isExecutable(bundled) ? bundled : nil
     }
 
+    /// 严格无损正整数解析（实时 JSON 解析与 v2 缓存恢复共用）：
+    /// - 拒绝 `Bool` / `CFBoolean`、`0`、负数、`NaN`/`Inf`、超界值及任何非整数小数（绝不用 `NSNumber.intValue` 截断 `300.5` / `10080.5`）；
+    /// - 仅接受精确正整数（`Int`、整数型 `CFNumber` 或无小数部分的有限正浮点数 `Int(exactly:)`）。
+    static func strictPositiveInt(_ value: Any?) -> Int? {
+        guard let value else { return nil }
+        if value is Bool { return nil }
+        if type(of: value) == Int.self, let i = value as? Int {
+            return i > 0 ? i : nil
+        }
+        if let num = value as? NSNumber {
+            guard CFGetTypeID(num) != CFBooleanGetTypeID() else { return nil }
+            if CFGetTypeID(num) == CFNumberGetTypeID(), !CFNumberIsFloatType(num) {
+                var v: Int64 = 0
+                if CFNumberGetValue(num, .sInt64Type, &v), v > 0, let exact = Int(exactly: v) {
+                    return exact
+                }
+                return nil
+            }
+            let d = num.doubleValue
+            guard d.isFinite, d > 0, d.rounded(.towardZero) == d, d <= Double(Int.max),
+                  let exact = Int(exactly: d), exact > 0 else {
+                return nil
+            }
+            return exact
+        }
+        return nil
+    }
+
     /// 从 Codex rateLimits 响应中按真实时长严格精确提取窗口：
     /// - `fiveHour` 严格仅匹配 300 分钟窗口；
     /// - `weekly` 严格仅匹配 10080 分钟（7 天）周窗口；
-    /// - 其余一切时长（包括 240 / 360 / 9900 / 10260 / 60 / 1440 / 20160 或未知时长）全部放入 `others`，按真实时长动态展示，绝不冒充「5 小时 / 本周」；
+    /// - 其余一切时长（包括 240 / 360 / 9900 / 10260 / 60 / 1440 / 20160 或未知/非整数时长）全部放入 `others`，按真实时长动态展示，绝不冒充「5 小时 / 本周」；
     /// - `usedPercent` 统一夹紧到 `[0, 100]`。
     static func extractWindows(from rateLimits: [String: Any]) -> ExtractedWindows {
         let maxValidEpochSec = PowertoolsQuotaCache.maxValidEpochMs / 1000.0
@@ -103,10 +131,7 @@ enum CodexQuotaSource {
                   usedNum.doubleValue.isFinite else { return nil }
             let clampedUsed = max(0.0, min(100.0, usedNum.doubleValue))
             let remaining = max(0.0, min(1.0, (100.0 - clampedUsed) / 100.0))
-            let rawMins = (raw["windowDurationMins"] as? NSNumber).flatMap {
-                CFGetTypeID($0) != CFBooleanGetTypeID() ? $0.intValue : nil
-            }
-            let mins = rawMins.flatMap { $0 > 0 ? $0 : nil }
+            let mins = strictPositiveInt(raw["windowDurationMins"])
             let reset = (raw["resetsAt"] as? NSNumber).flatMap { n -> Date? in
                 guard CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
                 let d = n.doubleValue
@@ -212,13 +237,19 @@ enum CodexQuotaSource {
         }
         guard let data = store.data(forKey: cacheDefaultsKey),
               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              (root["version"] as? NSNumber)?.intValue == 2 else { return ([:], []) }
+              strictPositiveInt(root["version"]) == 2 else { return ([:], []) }
         let maxValidEpochSec = PowertoolsQuotaCache.maxValidEpochMs / 1000.0
         func decode(_ item: [String: Any]?) -> MenuQuotaReading? {
             guard let item,
-                  let rawRem = (item["remaining"] as? NSNumber)?.doubleValue, rawRem.isFinite,
-                  let sampledEpoch = (item["sampledAt"] as? NSNumber)?.doubleValue,
-                  sampledEpoch.isFinite, sampledEpoch > 0, sampledEpoch <= maxValidEpochSec else { return nil }
+                  let remNum = item["remaining"] as? NSNumber,
+                  CFGetTypeID(remNum) != CFBooleanGetTypeID(),
+                  remNum.doubleValue.isFinite,
+                  let sampledNum = item["sampledAt"] as? NSNumber,
+                  CFGetTypeID(sampledNum) != CFBooleanGetTypeID(),
+                  sampledNum.doubleValue.isFinite,
+                  sampledNum.doubleValue > 0, sampledNum.doubleValue <= maxValidEpochSec else { return nil }
+            let rawRem = remNum.doubleValue
+            let sampledEpoch = sampledNum.doubleValue
             let sampledAt = Date(timeIntervalSince1970: sampledEpoch)
             guard sampledAt <= now.addingTimeInterval(60) else { return nil }
             var resetsAt: Date? = nil
@@ -227,9 +258,7 @@ enum CodexQuotaSource {
                 guard d.isFinite, d > 0, d <= maxValidEpochSec else { return nil }
                 resetsAt = Date(timeIntervalSince1970: d)
             }
-            let mins = (item["windowDurationMins"] as? NSNumber).flatMap {
-                CFGetTypeID($0) != CFBooleanGetTypeID() && $0.intValue > 0 ? $0.intValue : nil
-            }
+            let mins = strictPositiveInt(item["windowDurationMins"])
             let rolled = (item["rolledOver"] as? Bool) ?? false
             let reading = MenuQuotaReading(
                 remaining: max(0.0, min(1.0, rawRem)),
@@ -447,9 +476,7 @@ enum CodexQuotaSource {
                   CFGetTypeID(u) != CFBooleanGetTypeID(),
                   u.doubleValue.isFinite else { return nil }
             let clamped = max(0.0, min(100.0, u.doubleValue))
-            let mins = (w["windowDurationMins"] as? NSNumber).flatMap {
-                CFGetTypeID($0) != CFBooleanGetTypeID() && $0.intValue > 0 ? $0.intValue : nil
-            } ?? 0
+            let mins = strictPositiveInt(w["windowDurationMins"]) ?? 0
             let label = MenuQuotaWindow.formatDurationLabel(minutes: mins)
             return "\(label)已用 \(Int(clamped.rounded()))%"
         }.joined(separator: "，")

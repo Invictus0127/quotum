@@ -29,6 +29,7 @@ final class App: NSObject, NSApplicationDelegate {
     var codexRequestGen: UInt64 = 0
     var sub2Pending: [String: Sub2WeeklyQuota] = [:]
     var sub2PendingFiveHour: [String: Sub2WeeklyQuota] = [:]
+    var sub2ActiveAccountId: [String: String] = [:]
     var codexLast: (rateLimits: [String: Any], at: Date)?
     var codexNote = ""
     var lastGptQuota = "还没读过"

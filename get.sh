@@ -55,7 +55,7 @@ remove_path_checked() {
   return 0
 }
 
-normalize_dir() {
+strip_trailing_slashes() {
   local p="$1"
   while [ "$p" != "/" ] && [ "${p%/}" != "$p" ]; do
     p="${p%/}"
@@ -63,20 +63,120 @@ normalize_dir() {
   printf '%s' "$p"
 }
 
+normalize_dir() {
+  local p cur tail base parent resolved out
+  p=$(strip_trailing_slashes "$1")
+  if [ -z "$p" ]; then
+    printf ''
+    return 0
+  fi
+  if [ -d "$p" ]; then
+    resolved=$(cd -P "$p" 2>/dev/null && pwd -P) || resolved="$p"
+    strip_trailing_slashes "$resolved"
+    return 0
+  fi
+  cur="$p"
+  tail=""
+  while [ ! -d "$cur" ]; do
+    base="${cur##*/}"
+    parent="${cur%/*}"
+    if [ "$parent" = "$cur" ]; then
+      parent="."
+    elif [ -z "$parent" ]; then
+      parent="/"
+    fi
+    tail="$base${tail:+/$tail}"
+    cur="$parent"
+    if [ "$cur" = "/" ] || [ "$cur" = "." ]; then
+      break
+    fi
+  done
+  if [ -d "$cur" ]; then
+    resolved=$(cd -P "$cur" 2>/dev/null && pwd -P) || resolved="$cur"
+  else
+    resolved="$cur"
+  fi
+  resolved=$(strip_trailing_slashes "$resolved")
+  if [ -n "$tail" ]; then
+    if [ "$resolved" = "/" ]; then
+      out="/$tail"
+    else
+      out="$resolved/$tail"
+    fi
+  else
+    out="$resolved"
+  fi
+  strip_trailing_slashes "$out"
+}
+
+app_bundle_path() {
+  local dir
+  dir=$(normalize_dir "$1")
+  if [ "$dir" = "/" ]; then
+    printf '/CrossPet.app'
+  else
+    printf '%s/CrossPet.app' "$dir"
+  fi
+}
+
+is_same_path() {
+  local a="$1" b="$2"
+  if [ -e "$a" ] && [ -e "$b" ] && [ "$a" -ef "$b" ]; then
+    return 0
+  fi
+  local na nb
+  na=$(normalize_dir "$a")
+  nb=$(normalize_dir "$b")
+  [ -n "$na" ] && [ "$na" = "$nb" ]
+}
+
+APP_DIR=""
+if [ -n "${CROSSPET_APP_DIR:-}" ]; then
+  APP_DIR=$(normalize_dir "$CROSSPET_APP_DIR")
+fi
+
 is_custom_app_dir() {
-  [ -n "${CROSSPET_APP_DIR:-}" ] || return 1
-  local norm_custom norm_home_apps
-  norm_custom=$(normalize_dir "$CROSSPET_APP_DIR")
-  norm_home_apps=$(normalize_dir "$HOME/Applications")
-  [ "$norm_custom" != "$norm_home_apps" ] && [ "$norm_custom" != "/Applications" ]
+  [ -n "${APP_DIR:-}" ] || return 1
+  ! is_same_path "$APP_DIR" "$HOME/Applications" && ! is_same_path "$APP_DIR" "/Applications"
+}
+
+is_crosspet_running() {
+  local rc=0
+  pgrep -x CrossPet >/dev/null 2>&1 || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    1) return 1 ;;
+    *) die "错误：进程检测（pgrep）异常退出（退出码 ${rc}），已中止操作以保护应用与运行锁。" ;;
+  esac
+}
+
+stop_crosspet_checked() {
+  if is_crosspet_running; then
+    pkill -x CrossPet 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      is_crosspet_running || break
+      sleep 0.2
+    done
+    if is_crosspet_running; then
+      pkill -9 -x CrossPet 2>/dev/null || true
+      for _ in 1 2 3 4 5; do
+        is_crosspet_running || break
+        sleep 0.2
+      done
+    fi
+    if is_crosspet_running; then
+      die "错误：无法停止正在运行的 CrossPet 进程，已中止操作以避免损坏运行中的实例。"
+    fi
+  fi
 }
 
 install_app_atomically() {
   local src="$1"
-  local dest_dir="$2"
-  local target="$dest_dir/CrossPet.app"
-  local staging="$dest_dir/CrossPet.app.new.$$"
-  local backup="$dest_dir/CrossPet.app.old.$$"
+  local dest_dir target staging backup
+  dest_dir=$(normalize_dir "$2")
+  target=$(app_bundle_path "$dest_dir")
+  staging="${target}.new.$$"
+  backup="${target}.old.$$"
 
   rm -rf "$staging" "$backup"
   if ! ditto "$src" "$staging"; then
@@ -88,20 +188,25 @@ install_app_atomically() {
   if [ -e "$target" ] || [ -L "$target" ]; then
     if ! mv "$target" "$backup"; then
       rm -rf "$staging"
-      die "错误：无法备份现有 $target，已保留原有应用。"
+      die "错误：无法备份现有 ${target}，已保留原有应用。"
     fi
     if ! mv "$staging" "$target"; then
-      mv "$backup" "$target" 2>/dev/null || true
-      rm -rf "$staging"
-      die "错误：无法替换 $target，已回滚保留原有应用。"
+      rm -rf "$staging" 2>/dev/null || true
+      if mv "$backup" "$target" 2>/dev/null && [ -d "$target" ]; then
+        die "错误：无法替换 ${target}，已回滚恢复原有应用。"
+      else
+        die "错误：无法替换 ${target}，且自动回滚失败！原应用备份仍保存在：${backup}，请手动恢复。"
+      fi
     fi
     rm -rf "$backup"
   else
     if ! mv "$staging" "$target"; then
       rm -rf "$staging"
-      die "错误：无法安装到 $target。"
+      die "错误：无法安装到 ${target}。"
     fi
   fi
+
+  [ -d "$target" ] || die "错误：安装完成后未检测到目标应用 ${target}。"
 }
 
 if [ "$ACTION" = "uninstall" ]; then
@@ -110,38 +215,23 @@ if [ "$ACTION" = "uninstall" ]; then
 
   # 自定义目录卸载：仅删除目标目录下的 CrossPet.app，绝不碰默认运行实例、instance.lock、开机自启项或全局偏好/支持目录
   if is_custom_app_dir; then
-    remove_path_checked "$CROSSPET_APP_DIR/CrossPet.app" || failed=1
+    TARGET_APP=$(app_bundle_path "$APP_DIR")
+    remove_path_checked "$TARGET_APP" || failed=1
     if [ "$failed" -ne 0 ]; then
       die "卸载未完全成功，请检查上方权限报错后重试。"
     fi
-    bold "已卸载指定目录的 CrossPet（$CROSSPET_APP_DIR/CrossPet.app），未改动全局配置与运行状态。"
+    bold "已卸载指定目录的 CrossPet（${TARGET_APP}），未改动全局配置与运行状态。"
     exit 0
   fi
 
-  # 默认目录卸载：若停止进程失败，必须立即中止并非 0 退出，绝不在进程仍存活时删除 instance.lock 或应用目录
-  if pgrep -x CrossPet >/dev/null 2>&1; then
-    pkill -x CrossPet 2>/dev/null || true
-    for _ in 1 2 3 4 5 6 7 8 9 10; do
-      pgrep -x CrossPet >/dev/null 2>&1 || break
-      sleep 0.2
-    done
-    if pgrep -x CrossPet >/dev/null 2>&1; then
-      pkill -9 -x CrossPet 2>/dev/null || true
-      for _ in 1 2 3 4 5; do
-        pgrep -x CrossPet >/dev/null 2>&1 || break
-        sleep 0.2
-      done
-    fi
-    if pgrep -x CrossPet >/dev/null 2>&1; then
-      die "错误：无法停止正在运行的 CrossPet 进程，已中止卸载以避免损坏运行中的实例。"
-    fi
-  fi
+  # 默认目录卸载：若停止进程失败或 pgrep 探测异常，必须立即中止并非 0 退出，绝不在进程仍存活或状态不明时删除 instance.lock 或应用目录
+  stop_crosspet_checked
 
-  if [ -n "${CROSSPET_APP_DIR:-}" ]; then
-    remove_path_checked "$CROSSPET_APP_DIR/CrossPet.app" || failed=1
+  if [ -n "${APP_DIR:-}" ]; then
+    remove_path_checked "$(app_bundle_path "$APP_DIR")" || failed=1
   else
     remove_path_checked "/Applications/CrossPet.app" || failed=1
-    remove_path_checked "$HOME/Applications/CrossPet.app" || failed=1
+    remove_path_checked "$(app_bundle_path "$HOME/Applications")" || failed=1
   fi
 
   remove_path_checked "/tmp/crosspet" || failed=1
@@ -192,44 +282,46 @@ ditto -x -k "$TMP/CrossPet.zip" "$TMP/app"
 [ -d "$TMP/app/CrossPet.app" ] || die "下载的安装包不完整，请重试。"
 
 bold "2/2 安装"
-if [ -n "${CROSSPET_APP_DIR:-}" ]; then
-  DEST="$CROSSPET_APP_DIR"
-elif [ "${CROSSPET_PREFER_DIR:-}" = "/Applications" ] || [ "${CROSSPET_PREFER_DIR:-}" = "$HOME/Applications" ]; then
-  DEST="$CROSSPET_PREFER_DIR"
+if [ -n "${APP_DIR:-}" ]; then
+  DEST="$APP_DIR"
+elif [ -n "${CROSSPET_PREFER_DIR:-}" ] && { is_same_path "$CROSSPET_PREFER_DIR" "/Applications" || is_same_path "$CROSSPET_PREFER_DIR" "$HOME/Applications"; }; then
+  DEST=$(normalize_dir "$CROSSPET_PREFER_DIR")
 elif [ -d "$HOME/Applications/CrossPet.app" ] && [ ! -d /Applications/CrossPet.app ]; then
-  DEST="$HOME/Applications"
+  DEST=$(normalize_dir "$HOME/Applications")
 elif [ -w /Applications ]; then
-  DEST="/Applications"
+  DEST=$(normalize_dir "/Applications")
 else
-  DEST="$HOME/Applications"
+  DEST=$(normalize_dir "$HOME/Applications")
 fi
 mkdir -p "$DEST"
+DEST=$(normalize_dir "$DEST")
+TARGET_APP=$(app_bundle_path "$DEST")
 
 if ! is_custom_app_dir; then
-  pkill -a -x CrossPet 2>/dev/null || true
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
-    pgrep -x CrossPet >/dev/null 2>&1 || break
-    sleep 0.2
-  done
+  stop_crosspet_checked
 fi
 
 install_app_atomically "$TMP/app/CrossPet.app" "$DEST"
 
 if ! is_custom_app_dir; then
   for other in /Applications "$HOME/Applications"; do
-    if [ "$other" != "$DEST" ] && [ -d "$other/CrossPet.app" ]; then
-      rm -rf "$other/CrossPet.app"
-      echo "已删除旧位置的 $other/CrossPet.app"
+    other_norm=$(normalize_dir "$other")
+    candidate=$(app_bundle_path "$other_norm")
+    if [ "$other_norm" != "$DEST" ] && [ ! "$other_norm" -ef "$DEST" ] && { [ -d "$candidate" ] || [ -L "$candidate" ]; } && [ ! "$candidate" -ef "$TARGET_APP" ]; then
+      rm -rf "$candidate"
+      echo "已删除旧位置的 $candidate"
     fi
   done
 fi
 
-echo "已安装到 $DEST/CrossPet.app"
+[ -d "$TARGET_APP" ] || die "错误：安装完成后未检测到目标应用 ${TARGET_APP}。"
+
+echo "已安装到 $TARGET_APP"
 if [ -z "${CROSSPET_NO_OPEN:-}" ]; then
-  open "$DEST/CrossPet.app"
+  open "$TARGET_APP"
   bold "装好了！CrossPet 已在顶部菜单栏启动。"
 else
-  bold "已安装（未自动启动）：$DEST/CrossPet.app"
+  bold "已安装（未自动启动）：$TARGET_APP"
 fi
 echo "· 左键点击菜单栏图标：查看 Gemini / Claude / GPT 实时额度进度条"
 echo "· 右键点击菜单栏图标：立即刷新、开关各平台显示、设置开机自启或打开「偏好设置…」"

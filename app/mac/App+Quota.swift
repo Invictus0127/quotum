@@ -59,7 +59,10 @@ extension App {
         switch Self.resolveGptChannel(in: store) {
         case .sub2(let host, let port, let user):
             let scope = Self.sub2CacheScope(host: host, port: port, user: user)
-            let allowLegacyFallback = (user == nil && port == nil)
+            let accountKey = "sub2AccountId." + scope
+            let cachedAccountId = Sub2WeeklyQuota.validatedAccountId(store.string(forKey: accountKey))
+            sub2ActiveAccountId[scope] = cachedAccountId
+            let allowLegacyFallback = (user == nil && port == nil && cachedAccountId == nil)
             let fiveKey = "sub2FiveHourVerified." + scope
             let weekKey = "sub2WeeklyVerified." + scope
 
@@ -239,7 +242,9 @@ extension App {
 
         codexExtraReadings = []
         let cacheScope = Self.sub2CacheScope(host: host, port: port, user: user)
-        let allowLegacyFallback = (user == nil && port == nil)
+        let accountKey = "sub2AccountId." + cacheScope
+        let fiveKey = "sub2FiveHourVerified." + cacheScope
+        let weekKey = "sub2WeeklyVerified." + cacheScope
         let incoming = result.snapshot
         let fetchErrMsg = result.errorKind?.userFacingMessage
 
@@ -251,6 +256,29 @@ extension App {
                 durationMs: result.durationMs
             )
         }
+
+        let incomingAccountId = Sub2WeeklyQuota.validatedAccountId(incoming?.accountId)
+        let previousAccountId = sub2ActiveAccountId[cacheScope]
+            ?? Sub2WeeklyQuota.validatedAccountId(defaults.string(forKey: accountKey))
+        func isAcceptableSub2Sample(_ sample: Sub2WeeklyQuota?) -> Bool {
+            guard let sample else { return false }
+            return sample.sampledAt <= now.addingTimeInterval(60) && sample.resetsAt >= sample.sampledAt
+        }
+        let hasAcceptableIncoming = isAcceptableSub2Sample(incoming?.fiveHour) || isAcceptableSub2Sample(incoming?.weekly)
+        var accountSwitched = false
+        if let incomingAccountId, hasAcceptableIncoming {
+            if previousAccountId != incomingAccountId {
+                accountSwitched = true
+                defaults.removeObject(forKey: fiveKey)
+                defaults.removeObject(forKey: weekKey)
+                sub2Pending[cacheScope] = nil
+                sub2PendingFiveHour[cacheScope] = nil
+            }
+            sub2ActiveAccountId[cacheScope] = incomingAccountId
+            defaults.set(incomingAccountId, forKey: accountKey)
+        }
+        let effectiveAccountId = sub2ActiveAccountId[cacheScope] ?? previousAccountId
+        let allowLegacyFallback = (user == nil && port == nil && !accountSwitched && effectiveAccountId == nil)
 
         func reconcileWindow(
             sample: Sub2WeeklyQuota?,
@@ -298,7 +326,7 @@ extension App {
 
         let fiveRes = reconcileWindow(
             sample: incoming?.fiveHour,
-            cacheKey: "sub2FiveHourVerified." + cacheScope,
+            cacheKey: fiveKey,
             fallbackKey: allowLegacyFallback ? ("sub2FiveHourVerified." + host) : nil,
             legacyKey: nil,
             pendingMap: &sub2PendingFiveHour,
@@ -306,7 +334,7 @@ extension App {
         )
         let weekRes = reconcileWindow(
             sample: incoming?.weekly,
-            cacheKey: "sub2WeeklyVerified." + cacheScope,
+            cacheKey: weekKey,
             fallbackKey: allowLegacyFallback ? ("sub2WeeklyVerified." + host) : nil,
             legacyKey: allowLegacyFallback ? ("sub2WeeklyQuota." + host) : nil,
             pendingMap: &sub2Pending,
@@ -325,7 +353,7 @@ extension App {
 
         func windowUpdate(_ window: MenuQuotaWindow, res: (latest: Sub2WeeklyQuota?, warning: String?, updated: Bool)) -> (MenuQuotaWindow, Double?, Date?, Date, Bool) {
             guard let sample = res.latest else {
-                return (window, nil, nil, now, true)
+                return (window, nil, nil, now, !accountSwitched)
             }
             let pct = Sub2WeeklyQuota.displayPercent(for: sample)
             let stale = res.warning != nil || sample.resetsAt <= now || now.timeIntervalSince(sample.sampledAt) > 900

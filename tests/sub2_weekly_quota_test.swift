@@ -79,7 +79,26 @@ struct WeeklyQuotaTest {
         precondition(dupFiveWeekOk.fiveHour == nil && dupFiveWeekOk.weekly?.used == 27)
         // 含未知周期行 + 正常 7d -> 跳过未知行，保留 7d
         let unknownAndWeek = Sub2WeeklyQuota.parseWindows(output: "999|10|1000|2000\n10080|45|1000|500000\n")!
-        precondition(unknownAndWeek.fiveHour == nil && unknownAndWeek.weekly?.used == 45)
+        precondition(unknownAndWeek.fiveHour == nil && unknownAndWeek.weekly?.used == 45 && unknownAndWeek.accountId == nil)
+
+        // R3：5 列带非敏感纯数字账号 ID 输出解析与防跨号混拼校验
+        precondition(Sub2WeeklyQuota.validatedAccountId("42") == "42")
+        precondition(Sub2WeeklyQuota.validatedAccountId(" 10086 ") == "10086")
+        precondition(Sub2WeeklyQuota.validatedAccountId("") == nil)
+        precondition(Sub2WeeklyQuota.validatedAccountId("-1") == nil)
+        precondition(Sub2WeeklyQuota.validatedAccountId("user@example.com") == nil)
+        precondition(Sub2WeeklyQuota.validatedAccountId("acct_123") == nil)
+        precondition(Sub2WeeklyQuota.validatedAccountId(String(repeating: "9", count: 33)) == nil)
+
+        let snapWithId = Sub2WeeklyQuota.parseWindows(output: "300|22|1000|15000|101\n10080|48|1000|600000|101\n")!
+        precondition(snapWithId.accountId == "101" && snapWithId.fiveHour?.used == 22 && snapWithId.weekly?.used == 48)
+        // 同快照两行 accountId 冲突 -> 整体拒收，绝不混拼
+        precondition(Sub2WeeklyQuota.parseWindows(output: "300|22|1000|15000|101\n10080|48|1000|600000|202\n") == nil)
+        // 混合 4 列与 5 列输出 -> 整体拒收
+        precondition(Sub2WeeklyQuota.parseWindows(output: "300|22|1000|15000\n10080|48|1000|600000|101\n") == nil)
+        // 非纯数字敏感文本作第 5 列 -> 该行忽略，绝不污染 accountId
+        let badIdOneLine = Sub2WeeklyQuota.parseWindows(output: "300|22|1000|15000|secret@example.com\n10080|48|1000|600000|101\n")!
+        precondition(badIdOneLine.fiveHour == nil && badIdOneLine.weekly?.used == 48 && badIdOneLine.accountId == "101")
 
         // 5. SSH host / user / port 校验与防参数注入（绝不硬编码 -p 22 或 root@，始终含 -- 分隔符）
         precondition(Sub2WeeklyQuota.validatedHost("my-vps_01.example.com") == "my-vps_01.example.com")
@@ -144,6 +163,8 @@ struct WeeklyQuotaTest {
         precondition(sql.contains("codex_primary_used_percent"))
         precondition(sql.contains("codex_secondary_used_percent"))
         precondition(sql.contains("BETWEEN 0 AND"))
+        precondition(sql.contains("NOW() + INTERVAL '60 seconds'"), "R2: querySQL must exclude future >60s samples")
+        precondition(sql.contains("SELECT v.minutes, v.used, v.sampled_epoch, v.reset_epoch, v.id"), "R3: querySQL must emit non-sensitive numeric account id")
         precondition(sql.contains(Sub2WeeklyQuota.strictISOTimestampRegex))
         precondition(sql.contains(Sub2WeeklyQuota.strictPercentNumberRegex))
         precondition(sql.contains(Sub2WeeklyQuota.strictEpochNumberRegex))

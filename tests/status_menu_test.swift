@@ -2205,5 +2205,250 @@ struct StatusMenuTest {
         let resolvedValid = resolveAppDefaults(env: ["CROSSPET_TEST_DEFAULTS_SUITE": validPrefixSuite])
         precondition(resolvedValid !== UserDefaults.standard)
         resolvedValid.removePersistentDomain(forName: validPrefixSuite)
+
+        checkThirdAuditBlockersAndRisks()
+    }
+
+    /// 三审阻塞项（B3 无损正整数校验禁小数截断）与风险项（R3 Sub2 同连接切号隔离双窗缓存正反对照）专项回归测试
+    @MainActor
+    static func checkThirdAuditBlockersAndRisks() {
+        let now = Date()
+
+        // === 1. B3：strictPositiveInt 边界 + 实时解析与 v2 缓存恢复双路径拦截 300.5 / 10080.5 / true ===
+        precondition(CodexQuotaSource.strictPositiveInt(300) == 300)
+        precondition(CodexQuotaSource.strictPositiveInt(10080) == 10080)
+        precondition(CodexQuotaSource.strictPositiveInt(Int.max) == Int.max)
+        precondition(CodexQuotaSource.strictPositiveInt(NSNumber(value: 300.0)) == 300)
+        precondition(CodexQuotaSource.strictPositiveInt(NSNumber(value: 10080.0)) == 10080)
+        precondition(CodexQuotaSource.strictPositiveInt(300.5) == nil)
+        precondition(CodexQuotaSource.strictPositiveInt(10080.5) == nil)
+        precondition(CodexQuotaSource.strictPositiveInt(NSNumber(value: 300.5)) == nil)
+        precondition(CodexQuotaSource.strictPositiveInt(NSNumber(value: 10080.5)) == nil)
+        precondition(CodexQuotaSource.strictPositiveInt(true) == nil)
+        precondition(CodexQuotaSource.strictPositiveInt(false) == nil)
+        precondition(CodexQuotaSource.strictPositiveInt(NSNumber(value: true)) == nil)
+        precondition(CodexQuotaSource.strictPositiveInt(0) == nil)
+        precondition(CodexQuotaSource.strictPositiveInt(-300) == nil)
+        precondition(CodexQuotaSource.strictPositiveInt(Double.nan) == nil)
+        precondition(CodexQuotaSource.strictPositiveInt(Double.infinity) == nil)
+        precondition(CodexQuotaSource.strictPositiveInt(-Double.infinity) == nil)
+        precondition(CodexQuotaSource.strictPositiveInt("300") == nil)
+        precondition(CodexQuotaSource.strictPositiveInt(NSNumber(value: UInt64.max)) == nil)
+
+        // 1a. 实时 JSON 解析：300.5 / 10080.5 / true 绝不截断成 300 / 10080 进入固定 5 小时/本周槽位及状态栏周百分比
+        let fracJsonData = Data(#"""
+        {
+          "primary": { "windowDurationMins": 300.5, "usedPercent": 20, "resetsAt": \#(now.addingTimeInterval(3600).timeIntervalSince1970) },
+          "secondary": { "windowDurationMins": 10080.5, "usedPercent": 45, "resetsAt": \#(now.addingTimeInterval(86400).timeIntervalSince1970) }
+        }
+        """#.utf8)
+        let fracRateLimits = try! JSONSerialization.jsonObject(with: fracJsonData) as! [String: Any]
+        let fracExtracted = CodexQuotaSource.extractWindows(from: fracRateLimits)
+        precondition(fracExtracted.fiveHour == nil, "300.5 must NEVER truncate to 300 / fiveHour")
+        precondition(fracExtracted.weekly == nil, "10080.5 must NEVER truncate to 10080 / weekly")
+        precondition(fracExtracted.others.count == 2)
+        precondition(fracExtracted.others.allSatisfy { $0.windowDurationMins == nil && $0.displayTitle == "GPT 当前周期" })
+        let fracBrief = CodexQuotaSource.brief(fracRateLimits)
+        precondition(!fracBrief.contains("5 小时") && !fracBrief.contains("本周") && fracBrief.contains("当前周期"),
+                     "brief must not truncate 300.5/10080.5 into 5h/weekly, got: \(fracBrief)")
+
+        let boolJsonData = Data(#"""
+        {
+          "primary": { "windowDurationMins": true, "usedPercent": 15, "resetsAt": \#(now.addingTimeInterval(3600).timeIntervalSince1970) },
+          "secondary": { "windowDurationMins": false, "usedPercent": 35, "resetsAt": \#(now.addingTimeInterval(86400).timeIntervalSince1970) }
+        }
+        """#.utf8)
+        let boolRateLimits = try! JSONSerialization.jsonObject(with: boolJsonData) as! [String: Any]
+        let boolExtracted = CodexQuotaSource.extractWindows(from: boolRateLimits)
+        precondition(boolExtracted.fiveHour == nil && boolExtracted.weekly == nil)
+        precondition(boolExtracted.others.count == 2 && boolExtracted.others.allSatisfy { $0.windowDurationMins == nil })
+
+        // 实时 applyCodex 路径：300.5 / 10080.5 不进入 menuQuotaReadings[.codexFiveHour/.codexWeekly]，顶部状态栏 GPT 周百分比为 nil（--）
+        defaults.setVolatileDomain(["agyQuota": false, "gptQuota": true, "gptQuotaSourceMode": "codex"],
+                                   forName: UserDefaults.argumentDomain)
+        let fracApp = App()
+        fracApp.applyCodex(rateLimits: fracRateLimits, error: nil, ms: 25, gen: fracApp.codexRequestGen, now: now)
+        precondition(fracApp.menuQuotaReadings[.codexFiveHour] == nil, "300.5 must not populate codexFiveHour")
+        precondition(fracApp.menuQuotaReadings[.codexWeekly] == nil, "10080.5 must not populate codexWeekly")
+        precondition(fracApp.codexExtraReadings.count == 2 && fracApp.codexExtraReadings.allSatisfy { $0.durationMins == nil && $0.title == "GPT 当前周期" })
+        let fracBarItems = MenuQuotaWindow.statusBarItems(readings: fracApp.menuQuotaReadings, enabled: [.codexFiveHour, .codexWeekly], now: now)
+        precondition(fracBarItems.first(where: { $0.provider == .gpt })?.percent == nil,
+                     "10080.5 must NOT leak into status bar weekly percent")
+
+        // 1b. v2 缓存恢复路径：300.5 / 10080.5 / true 均不得恢复进 5 小时/本周固定槽位或状态栏周百分比
+        let fracCacheSuite = "io.github.crosspet.test.b3frac.\(UUID().uuidString)"
+        guard let fracStore = UserDefaults(suiteName: fracCacheSuite) else {
+            fatalError("failed to create fracStore")
+        }
+        defer { fracStore.removePersistentDomain(forName: fracCacheSuite) }
+
+        let badFracV2Json = Data(#"""
+        {
+          "version": 2,
+          "windows": {
+            "fiveHour": { "remaining": 0.8, "sampledAt": \#(now.addingTimeInterval(-30).timeIntervalSince1970), "windowDurationMins": 300.5 },
+            "weekly": { "remaining": 0.6, "sampledAt": \#(now.addingTimeInterval(-30).timeIntervalSince1970), "windowDurationMins": 10080.5 }
+          },
+          "others": [
+            { "remaining": 0.7, "sampledAt": \#(now.addingTimeInterval(-30).timeIntervalSince1970), "windowDurationMins": 300.5 }
+          ]
+        }
+        """#.utf8)
+        fracStore.set(badFracV2Json, forKey: CodexQuotaSource.cacheDefaultsKey)
+        let badFracLoaded = CodexQuotaSource.loadCachedState(store: fracStore, now: now)
+        precondition(badFracLoaded.windows.isEmpty, "v2 cache with 300.5/10080.5 must NEVER restore into fixed slots")
+        precondition(badFracLoaded.extras.count == 1 && badFracLoaded.extras[0].durationMins == nil && badFracLoaded.extras[0].title == "GPT 当前周期")
+
+        let badBoolV2Json = Data(#"""
+        {
+          "version": 2,
+          "windows": {
+            "fiveHour": { "remaining": 0.8, "sampledAt": \#(now.addingTimeInterval(-30).timeIntervalSince1970), "windowDurationMins": true },
+            "weekly": { "remaining": 0.6, "sampledAt": \#(now.addingTimeInterval(-30).timeIntervalSince1970), "windowDurationMins": true }
+          }
+        }
+        """#.utf8)
+        fracStore.set(badBoolV2Json, forKey: CodexQuotaSource.cacheDefaultsKey)
+        let badBoolLoaded = CodexQuotaSource.loadCachedState(store: fracStore, now: now)
+        precondition(badBoolLoaded.windows.isEmpty && badBoolLoaded.extras.isEmpty,
+                     "v2 cache with boolean windowDurationMins must NEVER restore into fixed slots")
+
+        let badVerV2Json = Data(#"""
+        {
+          "version": 2.5,
+          "windows": {
+            "weekly": { "remaining": 0.6, "sampledAt": \#(now.addingTimeInterval(-30).timeIntervalSince1970), "windowDurationMins": 10080 }
+          }
+        }
+        """#.utf8)
+        fracStore.set(badVerV2Json, forKey: CodexQuotaSource.cacheDefaultsKey)
+        let badVerLoaded = CodexQuotaSource.loadCachedState(store: fracStore, now: now)
+        precondition(badVerLoaded.windows.isEmpty && badVerLoaded.extras.isEmpty,
+                     "v2 cache with fractional version 2.5 must be rejected")
+
+        // restoreCachedGptQuota 集成验证：损坏小数时长 v2 缓存不进入状态栏周百分比
+        fracStore.set(badFracV2Json, forKey: CodexQuotaSource.cacheDefaultsKey)
+        fracStore.set(true, forKey: "gptQuota")
+        fracStore.set("codex", forKey: "gptQuotaSourceMode")
+        let restoreFracApp = App()
+        restoreFracApp.restoreCachedGptQuota(now: now, store: fracStore)
+        precondition(restoreFracApp.menuQuotaReadings[.codexFiveHour] == nil)
+        precondition(restoreFracApp.menuQuotaReadings[.codexWeekly] == nil)
+        let restoreBarItems = MenuQuotaWindow.statusBarItems(readings: restoreFracApp.menuQuotaReadings, enabled: [.codexFiveHour, .codexWeekly], now: now)
+        precondition(restoreBarItems.first(where: { $0.provider == .gpt })?.percent == nil)
+
+        // === 2. R3：Sub2 同连接换账号隔离双窗缓存（单窗切号清旧另一侧 + 同号单窗保留另一侧正反对照） ===
+        let sub2Host = "sub2-r3-isolation.example"
+        let sub2Scope = App.sub2CacheScope(host: sub2Host, port: nil, user: nil)
+        let fiveKey = "sub2FiveHourVerified." + sub2Scope
+        let weekKey = "sub2WeeklyVerified." + sub2Scope
+        let accountKey = "sub2AccountId." + sub2Scope
+        let legacyFiveKey = "sub2FiveHourVerified." + sub2Host
+        let legacyWeekKey = "sub2WeeklyVerified." + sub2Host
+        defer {
+            defaults.removeObject(forKey: fiveKey)
+            defaults.removeObject(forKey: weekKey)
+            defaults.removeObject(forKey: accountKey)
+            defaults.removeObject(forKey: legacyFiveKey)
+            defaults.removeObject(forKey: legacyWeekKey)
+            defaults.removeObject(forKey: "sub2QuotaHost")
+            defaults.removeObject(forKey: "sub2QuotaPort")
+            defaults.removeObject(forKey: "sub2QuotaUser")
+        }
+        defaults.removeObject(forKey: fiveKey)
+        defaults.removeObject(forKey: weekKey)
+        defaults.removeObject(forKey: accountKey)
+        defaults.removeObject(forKey: legacyFiveKey)
+        defaults.removeObject(forKey: legacyWeekKey)
+        defaults.setVolatileDomain(["agyQuota": false, "gptQuota": true, "gptQuotaSourceMode": "sub2"],
+                                   forName: UserDefaults.argumentDomain)
+        defaults.set(sub2Host, forKey: "sub2QuotaHost")
+        defaults.removeObject(forKey: "sub2QuotaPort")
+        defaults.removeObject(forKey: "sub2QuotaUser")
+
+        let t0 = now.addingTimeInterval(-120).timeIntervalSince1970
+        let t1 = now.addingTimeInterval(-60).timeIntervalSince1970
+        let t2 = now.addingTimeInterval(-30).timeIntervalSince1970
+        let r5 = now.addingTimeInterval(3600).timeIntervalSince1970
+        let r7 = now.addingTimeInterval(86400).timeIntervalSince1970
+
+        let sub2App = App()
+        // 2a. 账号 101 首次同步双窗（5h 用 20% 剩 80%，7d 用 40% 剩 60%）
+        let acct101Both = Sub2QuotaSnapshot(
+            fiveHour: Sub2WeeklyQuota(row: "20|\(t0)|\(r5)")!,
+            weekly: Sub2WeeklyQuota(row: "40|\(t0)|\(r7)")!,
+            accountId: "101"
+        )
+        sub2App.applySub2QuotaResult(
+            Sub2FetchResult(snapshot: acct101Both, errorKind: nil),
+            host: sub2Host, port: nil, user: nil, gen: sub2App.codexRequestGen, now: now
+        )
+        precondition(sub2App.sub2ActiveAccountId[sub2Scope] == "101")
+        precondition(defaults.string(forKey: accountKey) == "101")
+        precondition(MenuQuotaWindow.codexFiveHour.percent(for: sub2App.menuQuotaReadings[.codexFiveHour], now: now) == 80)
+        precondition(MenuQuotaWindow.codexWeekly.percent(for: sub2App.menuQuotaReadings[.codexWeekly], now: now) == 60)
+
+        // 2b. 反对照（同账号 101 单窗返回，仅返回 7d 用 45% 剩 55%，缺失 5h）：保留同账号 101 的 5h 旧缓存（标 stale），不清空！
+        let acct101WeekOnly = Sub2QuotaSnapshot(
+            fiveHour: nil,
+            weekly: Sub2WeeklyQuota(row: "45|\(t1)|\(r7)")!,
+            accountId: "101"
+        )
+        sub2App.applySub2QuotaResult(
+            Sub2FetchResult(snapshot: acct101WeekOnly, errorKind: nil),
+            host: sub2Host, port: nil, user: nil, gen: sub2App.codexRequestGen, now: now
+        )
+        precondition(sub2App.sub2ActiveAccountId[sub2Scope] == "101")
+        precondition(MenuQuotaWindow.codexFiveHour.percent(for: sub2App.menuQuotaReadings[.codexFiveHour], now: now) == 80,
+                     "same account single-window update must keep its own cached 5h window")
+        precondition(sub2App.menuQuotaReadings[.codexFiveHour]?.stale == true)
+        precondition(MenuQuotaWindow.codexWeekly.percent(for: sub2App.menuQuotaReadings[.codexWeekly], now: now) == 55)
+        precondition(sub2App.menuQuotaReadings[.codexWeekly]?.stale == false)
+
+        // 预先种一个旧版无账号 legacy 5h 键，验证切号与重启后绝不会把旧键复活混拼到新账号
+        defaults.set("20|\(t0)|\(r5)", forKey: legacyFiveKey)
+
+        // 2c. 正对照（同连接切换到账号 202，仅返回 7d 用 10% 剩 90%，缺失 5h）：必须清空账号 101 遗留的 5h 缓存与内存读数！
+        let acct202WeekOnly = Sub2QuotaSnapshot(
+            fiveHour: nil,
+            weekly: Sub2WeeklyQuota(row: "10|\(t2)|\(r7)")!,
+            accountId: "202"
+        )
+        sub2App.applySub2QuotaResult(
+            Sub2FetchResult(snapshot: acct202WeekOnly, errorKind: nil),
+            host: sub2Host, port: nil, user: nil, gen: sub2App.codexRequestGen, now: now
+        )
+        precondition(sub2App.sub2ActiveAccountId[sub2Scope] == "202")
+        precondition(defaults.string(forKey: accountKey) == "202")
+        precondition(defaults.string(forKey: fiveKey) == nil, "switching account must clear previous account's 5h cache")
+        precondition(sub2App.menuQuotaReadings[.codexFiveHour] == nil,
+                     "switching to account 202 (7d-only) must clear account 101's 5h in-memory reading")
+        precondition(MenuQuotaWindow.codexWeekly.percent(for: sub2App.menuQuotaReadings[.codexWeekly], now: now) == 90)
+        precondition(sub2App.menuQuotaReadings[.codexWeekly]?.stale == false)
+        precondition(sub2App.gptSyncState == .ok)
+
+        // 2d. 模拟重启恢复（restoreCachedGptQuota）：仅有账号 202 的 7d，绝不从 legacyFiveKey 复活账号 101 的 5h
+        let restartedSub2App = App()
+        restartedSub2App.restoreCachedGptQuota(now: now, store: defaults)
+        precondition(restartedSub2App.sub2ActiveAccountId[sub2Scope] == "202")
+        precondition(restartedSub2App.menuQuotaReadings[.codexFiveHour] == nil,
+                     "restarted app must NOT resurrect unattributed legacy 5h cache when accountId is recorded")
+        precondition(MenuQuotaWindow.codexWeekly.percent(for: restartedSub2App.menuQuotaReadings[.codexWeekly], now: now) == 90)
+
+        // 2e. 反向切号对照：从账号 202（有 7d）切到账号 303（仅返回 5h 用 30% 剩 70%，缺失 7d）-> 清空账号 202 的 7d！
+        let acct303FiveOnly = Sub2QuotaSnapshot(
+            fiveHour: Sub2WeeklyQuota(row: "30|\(t2)|\(r5)")!,
+            weekly: nil,
+            accountId: "303"
+        )
+        restartedSub2App.applySub2QuotaResult(
+            Sub2FetchResult(snapshot: acct303FiveOnly, errorKind: nil),
+            host: sub2Host, port: nil, user: nil, gen: restartedSub2App.codexRequestGen, now: now
+        )
+        precondition(restartedSub2App.sub2ActiveAccountId[sub2Scope] == "303")
+        precondition(defaults.string(forKey: weekKey) == nil, "switching to 5h-only account 303 must clear account 202's 7d cache")
+        precondition(restartedSub2App.menuQuotaReadings[.codexWeekly] == nil,
+                     "switching to 5h-only account 303 must clear account 202's 7d in-memory reading")
+        precondition(MenuQuotaWindow.codexFiveHour.percent(for: restartedSub2App.menuQuotaReadings[.codexFiveHour], now: now) == 70)
     }
 }

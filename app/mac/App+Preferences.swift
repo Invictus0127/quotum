@@ -60,6 +60,7 @@ extension App {
         codexPendingFollowUp = false
         sub2Pending.removeAll()
         sub2PendingFiveHour.removeAll()
+        sub2ActiveAccountId.removeAll()
         codexLast = nil
         codexNote = ""
         codexExtraReadings = []
