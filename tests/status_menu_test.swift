@@ -2215,6 +2215,8 @@ struct StatusMenuTest {
         let now = Date()
 
         // === 1. B3：strictPositiveInt 边界 + 实时解析与 v2 缓存恢复双路径拦截 300.5 / 10080.5 / true ===
+        precondition(CodexQuotaSource.strictPositiveInt(1) == 1)
+        precondition(CodexQuotaSource.strictPositiveInt(NSNumber(value: 1)) == 1)
         precondition(CodexQuotaSource.strictPositiveInt(300) == 300)
         precondition(CodexQuotaSource.strictPositiveInt(10080) == 10080)
         precondition(CodexQuotaSource.strictPositiveInt(Int.max) == Int.max)
@@ -2234,6 +2236,38 @@ struct StatusMenuTest {
         precondition(CodexQuotaSource.strictPositiveInt(-Double.infinity) == nil)
         precondition(CodexQuotaSource.strictPositiveInt("300") == nil)
         precondition(CodexQuotaSource.strictPositiveInt(NSNumber(value: UInt64.max)) == nil)
+
+        // Foundation JSONSerialization 桥接专项：JSON 整数 1（__NSCFNumber）不得被误判为 Bool；JSON true / false 必须返回 nil
+        let bridgeJsonData = Data(#"{"one":1,"zero":0,"t":true,"f":false}"#.utf8)
+        let bridgeObj = try! JSONSerialization.jsonObject(with: bridgeJsonData) as! [String: Any]
+        precondition(CodexQuotaSource.strictPositiveInt(bridgeObj["one"]) == 1,
+                     "JSON integer 1 must NOT be misclassified as Bool")
+        precondition(CodexQuotaSource.strictPositiveInt(bridgeObj["zero"]) == nil)
+        precondition(CodexQuotaSource.strictPositiveInt(bridgeObj["t"]) == nil,
+                     "JSON true must return nil")
+        precondition(CodexQuotaSource.strictPositiveInt(bridgeObj["f"]) == nil,
+                     "JSON false must return nil")
+
+        let oneMinJsonData = Data(#"""
+        {
+          "primary": { "windowDurationMins": 1, "usedPercent": 12, "resetsAt": \#(now.addingTimeInterval(60).timeIntervalSince1970) },
+          "secondary": { "windowDurationMins": true, "usedPercent": 24, "resetsAt": \#(now.addingTimeInterval(3600).timeIntervalSince1970) }
+        }
+        """#.utf8)
+        let oneMinRateLimits = try! JSONSerialization.jsonObject(with: oneMinJsonData) as! [String: Any]
+        let oneMinExtracted = CodexQuotaSource.extractWindows(from: oneMinRateLimits)
+        precondition(oneMinExtracted.fiveHour == nil && oneMinExtracted.weekly == nil,
+                     "1-minute and boolean windows must NOT populate 5h/weekly fixed slots")
+        precondition(oneMinExtracted.others.count == 2)
+        precondition(oneMinExtracted.others[0].windowDurationMins == 1
+                     && oneMinExtracted.others[0].periodLabel == "1 分钟"
+                     && oneMinExtracted.others[0].displayTitle == "GPT 1 分钟",
+                     "JSON integer 1 must enter others with 1 分钟 label")
+        precondition(oneMinExtracted.others[1].windowDurationMins == nil
+                     && oneMinExtracted.others[1].displayTitle == "GPT 当前周期")
+        let oneMinBrief = CodexQuotaSource.brief(oneMinRateLimits)
+        precondition(oneMinBrief.contains("1 分钟已用 12%") && !oneMinBrief.contains("5 小时") && !oneMinBrief.contains("本周"),
+                     "brief must show '1 分钟已用 12%', got: \(oneMinBrief)")
 
         // 1a. 实时 JSON 解析：300.5 / 10080.5 / true 绝不截断成 300 / 10080 进入固定 5 小时/本周槽位及状态栏周百分比
         let fracJsonData = Data(#"""

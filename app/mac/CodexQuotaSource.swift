@@ -95,12 +95,12 @@ enum CodexQuotaSource {
     /// - 仅接受精确正整数（`Int`、整数型 `CFNumber` 或无小数部分的有限正浮点数 `Int(exactly:)`）。
     static func strictPositiveInt(_ value: Any?) -> Int? {
         guard let value else { return nil }
-        if value is Bool { return nil }
+        if type(of: value) == Bool.self { return nil }
         if type(of: value) == Int.self, let i = value as? Int {
             return i > 0 ? i : nil
         }
         if let num = value as? NSNumber {
-            guard CFGetTypeID(num) != CFBooleanGetTypeID() else { return nil }
+            guard CFGetTypeID(num as CFTypeRef) != CFBooleanGetTypeID() else { return nil }
             if CFGetTypeID(num) == CFNumberGetTypeID(), !CFNumberIsFloatType(num) {
                 var v: Int64 = 0
                 if CFNumberGetValue(num, .sInt64Type, &v), v > 0, let exact = Int(exactly: v) {
