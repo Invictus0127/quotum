@@ -55,10 +55,71 @@ remove_path_checked() {
   return 0
 }
 
+normalize_dir() {
+  local p="$1"
+  while [ "$p" != "/" ] && [ "${p%/}" != "$p" ]; do
+    p="${p%/}"
+  done
+  printf '%s' "$p"
+}
+
+is_custom_app_dir() {
+  [ -n "${CROSSPET_APP_DIR:-}" ] || return 1
+  local norm_custom norm_home_apps
+  norm_custom=$(normalize_dir "$CROSSPET_APP_DIR")
+  norm_home_apps=$(normalize_dir "$HOME/Applications")
+  [ "$norm_custom" != "$norm_home_apps" ] && [ "$norm_custom" != "/Applications" ]
+}
+
+install_app_atomically() {
+  local src="$1"
+  local dest_dir="$2"
+  local target="$dest_dir/CrossPet.app"
+  local staging="$dest_dir/CrossPet.app.new.$$"
+  local backup="$dest_dir/CrossPet.app.old.$$"
+
+  rm -rf "$staging" "$backup"
+  if ! ditto "$src" "$staging"; then
+    rm -rf "$staging"
+    die "错误：复制新版本到临时目录失败，已保留原有应用。"
+  fi
+  xattr -dr com.apple.quarantine "$staging" 2>/dev/null || true
+
+  if [ -e "$target" ] || [ -L "$target" ]; then
+    if ! mv "$target" "$backup"; then
+      rm -rf "$staging"
+      die "错误：无法备份现有 $target，已保留原有应用。"
+    fi
+    if ! mv "$staging" "$target"; then
+      mv "$backup" "$target" 2>/dev/null || true
+      rm -rf "$staging"
+      die "错误：无法替换 $target，已回滚保留原有应用。"
+    fi
+    rm -rf "$backup"
+  else
+    if ! mv "$staging" "$target"; then
+      rm -rf "$staging"
+      die "错误：无法安装到 $target。"
+    fi
+  fi
+}
+
 if [ "$ACTION" = "uninstall" ]; then
   bold "卸载 CrossPet"
   failed=0
-  if [ -z "${CROSSPET_APP_DIR:-}" ] && pgrep -x CrossPet >/dev/null 2>&1; then
+
+  # 自定义目录卸载：仅删除目标目录下的 CrossPet.app，绝不碰默认运行实例、instance.lock、开机自启项或全局偏好/支持目录
+  if is_custom_app_dir; then
+    remove_path_checked "$CROSSPET_APP_DIR/CrossPet.app" || failed=1
+    if [ "$failed" -ne 0 ]; then
+      die "卸载未完全成功，请检查上方权限报错后重试。"
+    fi
+    bold "已卸载指定目录的 CrossPet（$CROSSPET_APP_DIR/CrossPet.app），未改动全局配置与运行状态。"
+    exit 0
+  fi
+
+  # 默认目录卸载：若停止进程失败，必须立即中止并非 0 退出，绝不在进程仍存活时删除 instance.lock 或应用目录
+  if pgrep -x CrossPet >/dev/null 2>&1; then
     pkill -x CrossPet 2>/dev/null || true
     for _ in 1 2 3 4 5 6 7 8 9 10; do
       pgrep -x CrossPet >/dev/null 2>&1 || break
@@ -66,11 +127,13 @@ if [ "$ACTION" = "uninstall" ]; then
     done
     if pgrep -x CrossPet >/dev/null 2>&1; then
       pkill -9 -x CrossPet 2>/dev/null || true
-      sleep 0.2
+      for _ in 1 2 3 4 5; do
+        pgrep -x CrossPet >/dev/null 2>&1 || break
+        sleep 0.2
+      done
     fi
     if pgrep -x CrossPet >/dev/null 2>&1; then
-      echo "错误：无法停止正在运行的 CrossPet 进程" >&2
-      failed=1
+      die "错误：无法停止正在运行的 CrossPet 进程，已中止卸载以避免损坏运行中的实例。"
     fi
   fi
 
@@ -142,16 +205,17 @@ else
 fi
 mkdir -p "$DEST"
 
-if [ -z "${CROSSPET_APP_DIR:-}" ]; then
+if ! is_custom_app_dir; then
   pkill -a -x CrossPet 2>/dev/null || true
-  sleep 0.5
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    pgrep -x CrossPet >/dev/null 2>&1 || break
+    sleep 0.2
+  done
 fi
 
-rm -rf "$DEST/CrossPet.app"
-ditto "$TMP/app/CrossPet.app" "$DEST/CrossPet.app"
-xattr -dr com.apple.quarantine "$DEST/CrossPet.app" 2>/dev/null || true
+install_app_atomically "$TMP/app/CrossPet.app" "$DEST"
 
-if [ -z "${CROSSPET_APP_DIR:-}" ]; then
+if ! is_custom_app_dir; then
   for other in /Applications "$HOME/Applications"; do
     if [ "$other" != "$DEST" ] && [ -d "$other/CrossPet.app" ]; then
       rm -rf "$other/CrossPet.app"
@@ -161,9 +225,12 @@ if [ -z "${CROSSPET_APP_DIR:-}" ]; then
 fi
 
 echo "已安装到 $DEST/CrossPet.app"
-[ -n "${CROSSPET_NO_OPEN:-}" ] || open "$DEST/CrossPet.app"
-
-bold "装好了！CrossPet 已在顶部菜单栏启动。"
+if [ -z "${CROSSPET_NO_OPEN:-}" ]; then
+  open "$DEST/CrossPet.app"
+  bold "装好了！CrossPet 已在顶部菜单栏启动。"
+else
+  bold "已安装（未自动启动）：$DEST/CrossPet.app"
+fi
 echo "· 左键点击菜单栏图标：查看 Gemini / Claude / GPT 实时额度进度条"
 echo "· 右键点击菜单栏图标：立即刷新、开关各平台显示、设置开机自启或打开「偏好设置…」"
 echo "· 以后更新：再运行一次同一条安装命令"

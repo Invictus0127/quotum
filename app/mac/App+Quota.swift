@@ -817,7 +817,7 @@ extension App {
         return fullyCovered
     }
 
-    private func enqueueAgyFollowUp(_ why: AgyWhy) {
+    func enqueueAgyFollowUp(_ why: AgyWhy) {
         if agyPendingFollowUpWhy == .now { return }
         agyPendingFollowUpWhy = why
     }

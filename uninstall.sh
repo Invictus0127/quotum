@@ -41,22 +41,50 @@ remove_path_checked() {
   return 0
 }
 
-# 1. 停止正在运行的 CrossPet（仅操作默认位置时）
-if [ -z "${CROSSPET_APP_DIR:-}" ]; then
+normalize_dir() {
+  local p="$1"
+  while [ "$p" != "/" ] && [ "${p%/}" != "$p" ]; do
+    p="${p%/}"
+  done
+  printf '%s' "$p"
+}
+
+is_custom_app_dir() {
+  [ -n "${CROSSPET_APP_DIR:-}" ] || return 1
+  local norm_custom norm_home_apps
+  norm_custom=$(normalize_dir "$CROSSPET_APP_DIR")
+  norm_home_apps=$(normalize_dir "$HOME/Applications")
+  [ "$norm_custom" != "$norm_home_apps" ] && [ "$norm_custom" != "/Applications" ]
+}
+
+# 自定义目录卸载：仅移除指定目录下的 CrossPet.app，绝不碰默认运行实例、instance.lock、开机自启项或全局偏好/支持目录
+if is_custom_app_dir; then
+  remove_path_checked "$CROSSPET_APP_DIR/CrossPet.app"
+  if [ "$failed" -ne 0 ]; then
+    echo "CrossPet 卸载未完全成功，请根据上方错误提示检查权限后重试。" >&2
+    exit 1
+  fi
+  echo "已卸载指定目录的 CrossPet（$CROSSPET_APP_DIR/CrossPet.app），未改动全局配置与运行状态。"
+  exit 0
+fi
+
+# 1. 停止正在运行的 CrossPet（仅默认目录卸载；若无法停止必须立即中止，绝不在进程存活时删除 instance.lock 或应用目录）
+if pgrep -x CrossPet >/dev/null 2>&1; then
+  pkill -x CrossPet 2>/dev/null || true
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    pgrep -x CrossPet >/dev/null 2>&1 || break
+    sleep 0.2
+  done
   if pgrep -x CrossPet >/dev/null 2>&1; then
-    pkill -x CrossPet 2>/dev/null || true
-    for _ in 1 2 3 4 5 6 7 8 9 10; do
+    pkill -9 -x CrossPet 2>/dev/null || true
+    for _ in 1 2 3 4 5; do
       pgrep -x CrossPet >/dev/null 2>&1 || break
       sleep 0.2
     done
-    if pgrep -x CrossPet >/dev/null 2>&1; then
-      pkill -9 -x CrossPet 2>/dev/null || true
-      sleep 0.2
-    fi
-    if pgrep -x CrossPet >/dev/null 2>&1; then
-      echo "错误：无法停止正在运行的 CrossPet 进程" >&2
-      failed=1
-    fi
+  fi
+  if pgrep -x CrossPet >/dev/null 2>&1; then
+    echo "错误：无法停止正在运行的 CrossPet 进程，已中止卸载以避免损坏运行中的实例。" >&2
+    exit 1
   fi
 fi
 

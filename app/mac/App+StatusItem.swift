@@ -235,7 +235,12 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
             agyNextRetryAt = .distantPast
             for w in enabledWindowsChanged { agyNotReportedWindows.remove(w) }
             if agyInFlight {
-                // 另一平台已触发共用的 Antigravity 刷新且仍在途：不推进代次，等在途回调落地同时更新两家
+                if agyActiveInFlightGen != agyRequestGen {
+                    // 在途请求属于全关前已作废的旧代次：排队补查，待旧请求结束后立即拉起新代次刷新
+                    agySyncState = .syncing
+                    enqueueAgyFollowUp(.now)
+                }
+                // 另一平台已触发同一有效代次的共用刷新且仍在途：不推进代次，等在途回调落地同时更新两家
                 updateStatusBarButton()
                 if quotaPopover?.isShown == true { refreshQuotaPopover() }
             } else {

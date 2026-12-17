@@ -53,10 +53,17 @@ struct Sub2FetchResult: Equatable {
 struct Sub2WeeklyQuota: Equatable {
     static let maxValidEpochSeconds: Double = 8_640_000_000_000
 
-    /// 严格公历 ISO-8601 时间戳正则（无反斜杠、校验大小月与闰年 2/29 及合法时分秒与时区），
-    /// 在 PostgreSQL `::timestamptz` 强转前兜底，防止单条脏数据令整条 SQL 报错。
+    /// 严格公历 ISO-8601 时间戳正则（无反斜杠、校验大小月与闰年 2/29、合法时分秒及 `Z` / `±00:00..±14:00` 合法时区），
+    /// 在 PostgreSQL `::timestamptz` 强转前兜底，防止单条脏数据或 `+23:59` 非法时区令整条 SQL 报错。
     static let strictISOTimestampRegex =
-        "^((19[7-9][0-9]|2[0-9]{3})-((0[13578]|1[02])-(0[1-9]|[12][0-9]|3[01])|(0[469]|11)-(0[1-9]|[12][0-9]|30)|02-(0[1-9]|1[0-9]|2[0-8]))|(19(7[26]|8[048]|9[26])|2[0-9](0[48]|[2468][048]|[13579][26])|2[048]00)-02-29)[T ]([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,9})?(Z|[+-]([01][0-9]|2[0-3]):?[0-5][0-9])?$"
+        "^((19[7-9][0-9]|2[0-9]{3})-((0[13578]|1[02])-(0[1-9]|[12][0-9]|3[01])|(0[469]|11)-(0[1-9]|[12][0-9]|30)|02-(0[1-9]|1[0-9]|2[0-8]))|(19(7[26]|8[048]|9[26])|2[0-9](0[48]|[2468][048]|[13579][26])|2[048]00)-02-29)[T ]([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,9})?(Z|[+-]((0[0-9]|1[0-3]):?[0-5][0-9]|14:?00))?$"
+
+    /// 百分比数值正则（限制整数与小数位数，防超长数字强转 `double precision` / `numeric` 溢出报错）
+    static let strictPercentNumberRegex = "^-?[0-9]{1,6}([.][0-9]{1,12})?$"
+    /// Unix 秒/毫秒时间戳正则（限制 1~15 位整数，防 400 位超长整数强转溢出）
+    static let strictEpochNumberRegex = "^[0-9]{1,15}([.][0-9]{1,6})?$"
+    /// 剩余重置秒数正则（限制 1~9 位非负整数，防超长整数强转溢出）
+    static let strictDurationNumberRegex = "^[0-9]{1,9}([.][0-9]{1,6})?$"
 
     let used: Double
     let sampledAt: Date
@@ -170,84 +177,70 @@ struct Sub2WeeklyQuota: Equatable {
     }
 
     // MARK: 健壮的只读 SQL 查询
-    // - 选号优先排在有合法 `codex_*` 额度数据的活跃可调度 OpenAI 账号前面（NULLS LAST 覆盖空账号）
-    // - 所有 `::timestamptz` 强转前先用严格公历 ISO-8601 正则校验，防单条脏数据令整条 SQL 报错
+    // - 先对所有活跃可调度 OpenAI 候选账号逐行计算经过完整校验（合法 sampled_at、合法 used_percent、合法 reset_at 且 reset_at >= sampled_at）的 valid_5h / valid_7d
+    // - 过滤掉双窗全无效的残缺账号（WHERE valid_5h IS NOT NULL OR valid_7d IS NOT NULL），再按完整度优先级 + 最新采样时间 + id 确定性 LIMIT 1，保持双窗同源
+    // - 所有 `::timestamptz` 与 `::double precision` 强转前均先通过单分支 CASE + 严格长度/范围正则校验，避开 PG AND 不短路与超长数字/非法时区报错
     // - 5 小时与 7 天双窗口独立解析、字段级回退（300: direct -> primary -> secondary；10080: direct -> secondary -> primary），与 Swift `parseExtra` 优先级完全一致
 
     static let querySQL: String = """
-        WITH acct AS (
-          SELECT extra,
+        WITH candidates AS (
+          SELECT id,
+                 extra,
                  CASE
                    WHEN extra->>'codex_usage_updated_at' ~ '\(strictISOTimestampRegex)'
                    THEN extract(epoch FROM (extra->>'codex_usage_updated_at')::timestamptz)
                  END AS sampled_epoch
             FROM accounts
            WHERE platform='openai' AND deleted_at IS NULL AND status='active' AND schedulable=true
-           ORDER BY
-             CASE WHEN extra->>'codex_usage_updated_at' ~ '\(strictISOTimestampRegex)'
-                   AND (
-                     extra->>'codex_5h_used_percent' ~ '^-?[0-9]+([.][0-9]+)?$'
-                     OR extra->>'codex_7d_used_percent' ~ '^-?[0-9]+([.][0-9]+)?$'
-                     OR extra->>'codex_primary_used_percent' ~ '^-?[0-9]+([.][0-9]+)?$'
-                     OR extra->>'codex_secondary_used_percent' ~ '^-?[0-9]+([.][0-9]+)?$'
-                   )
-                  THEN 0 ELSE 1 END ASC,
-             (CASE WHEN extra->>'codex_usage_updated_at' ~ '\(strictISOTimestampRegex)'
-                   THEN (extra->>'codex_usage_updated_at')::timestamptz END) DESC NULLS LAST,
-             id ASC
-           LIMIT 1
         ),
         raw_win AS (
-          SELECT w.minutes,
-                 acct.sampled_epoch,
+          SELECT c.id,
+                 w.minutes,
+                 c.sampled_epoch,
                  COALESCE(
-                   CASE WHEN w.direct_used ~ '^-?[0-9]+([.][0-9]+)?$' THEN w.direct_used END,
-                   CASE WHEN w.fb1_used ~ '^-?[0-9]+([.][0-9]+)?$' THEN w.fb1_used END,
-                   CASE WHEN w.fb2_used ~ '^-?[0-9]+([.][0-9]+)?$' THEN w.fb2_used END
+                   CASE WHEN w.direct_used ~ '\(strictPercentNumberRegex)' THEN w.direct_used END,
+                   CASE WHEN w.fb1_used ~ '\(strictPercentNumberRegex)' THEN w.fb1_used END,
+                   CASE WHEN w.fb2_used ~ '\(strictPercentNumberRegex)' THEN w.fb2_used END
                  ) AS used,
                  CASE
-                   WHEN w.direct_reset_at ~ '^[0-9]+([.][0-9]+)?$' THEN
+                   WHEN w.direct_reset_at ~ '\(strictEpochNumberRegex)' THEN
                      CASE WHEN w.direct_reset_at::double precision > 100000000000
                           THEN w.direct_reset_at::double precision / 1000.0
                           ELSE w.direct_reset_at::double precision END
                    WHEN w.direct_reset_at ~ '\(strictISOTimestampRegex)' THEN
                      extract(epoch FROM w.direct_reset_at::timestamptz)
                  END AS direct_reset_epoch,
-                 COALESCE(
-                   CASE WHEN w.direct_sec ~ '^[0-9]+([.][0-9]+)?$'
-                         AND w.direct_sec::double precision BETWEEN 0 AND w.max_sec
-                        THEN w.direct_sec::double precision END,
-                   CASE WHEN w.fb1_sec ~ '^[0-9]+([.][0-9]+)?$'
-                         AND w.fb1_sec::double precision BETWEEN 0 AND w.max_sec
-                        THEN w.fb1_sec::double precision END,
-                   CASE WHEN w.fb2_sec ~ '^[0-9]+([.][0-9]+)?$'
-                         AND w.fb2_sec::double precision BETWEEN 0 AND w.max_sec
-                        THEN w.fb2_sec::double precision END
-                 ) AS fallback_sec
-            FROM acct CROSS JOIN LATERAL (VALUES
+                 CASE WHEN w.direct_sec ~ '\(strictDurationNumberRegex)' THEN w.direct_sec::double precision END AS direct_sec_num,
+                 CASE WHEN w.fb1_sec ~ '\(strictDurationNumberRegex)' THEN w.fb1_sec::double precision END AS fb1_sec_num,
+                 CASE WHEN w.fb2_sec ~ '\(strictDurationNumberRegex)' THEN w.fb2_sec::double precision END AS fb2_sec_num,
+                 w.max_sec
+            FROM candidates c CROSS JOIN LATERAL (VALUES
               ('300',
-               acct.extra->>'codex_5h_used_percent',
-               CASE WHEN acct.extra->>'codex_primary_window_minutes'='300' THEN acct.extra->>'codex_primary_used_percent' END,
-               CASE WHEN acct.extra->>'codex_secondary_window_minutes'='300' THEN acct.extra->>'codex_secondary_used_percent' END,
-               acct.extra->>'codex_5h_reset_at',
-               acct.extra->>'codex_5h_reset_after_seconds',
-               CASE WHEN acct.extra->>'codex_primary_window_minutes'='300' THEN acct.extra->>'codex_primary_reset_after_seconds' END,
-               CASE WHEN acct.extra->>'codex_secondary_window_minutes'='300' THEN acct.extra->>'codex_secondary_reset_after_seconds' END,
+               c.extra->>'codex_5h_used_percent',
+               CASE WHEN c.extra->>'codex_primary_window_minutes'='300' THEN c.extra->>'codex_primary_used_percent' END,
+               CASE WHEN c.extra->>'codex_secondary_window_minutes'='300' THEN c.extra->>'codex_secondary_used_percent' END,
+               c.extra->>'codex_5h_reset_at',
+               c.extra->>'codex_5h_reset_after_seconds',
+               CASE WHEN c.extra->>'codex_primary_window_minutes'='300' THEN c.extra->>'codex_primary_reset_after_seconds' END,
+               CASE WHEN c.extra->>'codex_secondary_window_minutes'='300' THEN c.extra->>'codex_secondary_reset_after_seconds' END,
                18000.0),
               ('10080',
-               acct.extra->>'codex_7d_used_percent',
-               CASE WHEN acct.extra->>'codex_secondary_window_minutes'='10080' THEN acct.extra->>'codex_secondary_used_percent' END,
-               CASE WHEN acct.extra->>'codex_primary_window_minutes'='10080' THEN acct.extra->>'codex_primary_used_percent' END,
-               acct.extra->>'codex_7d_reset_at',
-               acct.extra->>'codex_7d_reset_after_seconds',
-               CASE WHEN acct.extra->>'codex_secondary_window_minutes'='10080' THEN acct.extra->>'codex_secondary_reset_after_seconds' END,
-               CASE WHEN acct.extra->>'codex_primary_window_minutes'='10080' THEN acct.extra->>'codex_primary_reset_after_seconds' END,
+               c.extra->>'codex_7d_used_percent',
+               CASE WHEN c.extra->>'codex_secondary_window_minutes'='10080' THEN c.extra->>'codex_secondary_used_percent' END,
+               CASE WHEN c.extra->>'codex_primary_window_minutes'='10080' THEN c.extra->>'codex_primary_used_percent' END,
+               c.extra->>'codex_7d_reset_at',
+               c.extra->>'codex_7d_reset_after_seconds',
+               CASE WHEN c.extra->>'codex_secondary_window_minutes'='10080' THEN c.extra->>'codex_secondary_reset_after_seconds' END,
+               CASE WHEN c.extra->>'codex_primary_window_minutes'='10080' THEN c.extra->>'codex_primary_reset_after_seconds' END,
                604800.0)
             ) AS w(minutes, direct_used, fb1_used, fb2_used, direct_reset_at, direct_sec, fb1_sec, fb2_sec, max_sec)
-           WHERE acct.sampled_epoch IS NOT NULL
+           WHERE c.sampled_epoch IS NOT NULL
+             AND c.sampled_epoch > 0
+             AND c.sampled_epoch <= 8640000000000.0
         ),
-        win AS (
-          SELECT minutes,
+        resolved_win AS (
+          SELECT id,
+                 minutes,
                  used,
                  sampled_epoch,
                  CASE
@@ -255,15 +248,48 @@ struct Sub2WeeklyQuota: Equatable {
                     AND direct_reset_epoch >= sampled_epoch
                     AND direct_reset_epoch <= 8640000000000.0
                    THEN direct_reset_epoch
-                   WHEN fallback_sec IS NOT NULL
-                   THEN sampled_epoch + fallback_sec
+                   ELSE sampled_epoch + COALESCE(
+                     CASE WHEN direct_sec_num BETWEEN 0 AND max_sec THEN direct_sec_num END,
+                     CASE WHEN fb1_sec_num BETWEEN 0 AND max_sec THEN fb1_sec_num END,
+                     CASE WHEN fb2_sec_num BETWEEN 0 AND max_sec THEN fb2_sec_num END
+                   )
                  END AS reset_epoch
             FROM raw_win
            WHERE used IS NOT NULL
+        ),
+        valid_win AS (
+          SELECT id, minutes, used, sampled_epoch, reset_epoch
+            FROM resolved_win
+           WHERE reset_epoch IS NOT NULL
+             AND reset_epoch >= sampled_epoch
+             AND reset_epoch <= 8640000000000.0
+        ),
+        acct_summary AS (
+          SELECT id,
+                 MAX(sampled_epoch) AS sampled_epoch,
+                 MAX(CASE WHEN minutes='300' THEN used END) AS valid_5h,
+                 MAX(CASE WHEN minutes='10080' THEN used END) AS valid_7d
+            FROM valid_win
+           GROUP BY id
+        ),
+        picked AS (
+          SELECT id
+            FROM acct_summary
+           WHERE valid_5h IS NOT NULL OR valid_7d IS NOT NULL
+           ORDER BY
+             CASE
+               WHEN valid_5h IS NOT NULL AND valid_7d IS NOT NULL THEN 0
+               WHEN valid_7d IS NOT NULL THEN 1
+               ELSE 2
+             END ASC,
+             sampled_epoch DESC NULLS LAST,
+             id ASC
+           LIMIT 1
         )
-        SELECT minutes, used, sampled_epoch, reset_epoch
-          FROM win
-         WHERE reset_epoch IS NOT NULL AND reset_epoch >= sampled_epoch
+        SELECT v.minutes, v.used, v.sampled_epoch, v.reset_epoch
+          FROM valid_win v
+          JOIN picked p ON p.id = v.id
+         ORDER BY CASE WHEN v.minutes='300' THEN 0 ELSE 1 END ASC
         """
 
     /// 纯 Swift 解析 `accounts.extra` 字典（与 `querySQL` 优先级与字段级回退口径 100% 一致）：

@@ -38,20 +38,35 @@ enum SingleInstanceLock {
         } catch {
             return .failed(errnoCode: errno != 0 ? errno : EIO)
         }
-        let fd = Darwin.open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
-        guard fd >= 0 else {
-            return .failed(errnoCode: errno)
-        }
-        if !tryLockFD(fd) {
-            let err = errno
+        var attempt = 0
+        while attempt < 3 {
+            attempt += 1
+            let fd = Darwin.open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+            guard fd >= 0 else {
+                return .failed(errnoCode: errno)
+            }
+            if !tryLockFD(fd) {
+                let err = errno
+                Darwin.close(fd)
+                return (err == EWOULDBLOCK || err == EAGAIN) ? .alreadyRunning : .failed(errnoCode: err)
+            }
+            // 防止锁文件在 open 与 flock 之间被外部删除/重建导致双实例持有不同 inode
+            var fdStat = stat()
+            var pathStat = stat()
+            if fstat(fd, &fdStat) == 0,
+               stat(lockURL.path, &pathStat) == 0,
+               fdStat.st_dev == pathStat.st_dev,
+               fdStat.st_ino == pathStat.st_ino {
+                _ = Darwin.ftruncate(fd, 0)
+                let pidText = "\(ProcessInfo.processInfo.processIdentifier)\n"
+                _ = pidText.withCString { Darwin.write(fd, $0, strlen($0)) }
+                lockedFD = fd
+                return .acquired
+            }
+            unlockFD(fd)
             Darwin.close(fd)
-            return (err == EWOULDBLOCK || err == EAGAIN) ? .alreadyRunning : .failed(errnoCode: err)
         }
-        _ = Darwin.ftruncate(fd, 0)
-        let pidText = "\(ProcessInfo.processInfo.processIdentifier)\n"
-        _ = pidText.withCString { Darwin.write(fd, $0, strlen($0)) }
-        lockedFD = fd
-        return .acquired
+        return .failed(errnoCode: EAGAIN)
     }
 
     /// 供单元测试显式释放锁

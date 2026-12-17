@@ -61,16 +61,16 @@ enum MenuQuotaWindow: String, CaseIterable {
     case codexFiveHour = "GPT 5 小时"
     case codexWeekly = "GPT 本周"
 
-    /// 固定「5 小时」标签仅允许匹配约 5 小时窗口（240...360 分钟）
-    static let fiveHourDurationRange = 240...360
-    /// 固定「本周」标签仅允许匹配约 7 天周窗口（9900...10260 分钟）
-    static let weeklyDurationRange = 9900...10260
+    /// 固定「5 小时」标签严格精确匹配 300 分钟窗口
+    static let fiveHourDurationMins = 300
+    /// 固定「本周」标签严格精确匹配 10080 分钟（7 天）窗口
+    static let weeklyDurationMins = 10080
 
-    /// 按真实窗口分钟数生成准确中文周期文案，杜绝把 1 小时 / 24 小时 / 14 天冒充为「5 小时」或「本周」
+    /// 按真实窗口分钟数生成准确中文周期文案，杜绝把 4 小时 / 6 小时 / 24 小时 / 14 天冒充为「5 小时」或「本周」
     static func formatDurationLabel(minutes: Int) -> String {
         guard minutes > 0 else { return "当前周期" }
-        if fiveHourDurationRange.contains(minutes) { return "5 小时" }
-        if weeklyDurationRange.contains(minutes) { return "本周" }
+        if minutes == fiveHourDurationMins { return "5 小时" }
+        if minutes == weeklyDurationMins { return "本周" }
         if minutes == 1440 { return "24 小时" }
         if minutes > 1440 && minutes % 1440 == 0 {
             return "\(minutes / 1440) 天"
@@ -218,7 +218,7 @@ enum MenuQuotaWindow: String, CaseIterable {
             let rawReading = readings[window]
             if window == .codexWeekly,
                let mins = rawReading?.windowDurationMins,
-               !weeklyDurationRange.contains(mins) {
+               mins != weeklyDurationMins {
                 items.append(MenuQuotaBarItem(provider: provider, percent: nil, stale: false))
                 continue
             }

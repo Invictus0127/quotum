@@ -123,13 +123,19 @@ struct WeeklyQuotaTest {
         precondition(Sub2WeeklyQuota.sshArguments(host: "example.test", port: 0, user: nil, remoteCommand: "id") == nil)
         precondition(Sub2WeeklyQuota.sshArguments(host: "example.test", port: 2222, user: "-root", remoteCommand: "id") == nil)
 
-        // 6. SQL 选号健壮性、严格 ISO 时间戳正则（Risk 4）与 accounts.extra 字段级独立回退（Blocker 4）
+        // 6. SQL 选号健壮性（先逐候选算 valid_5h/valid_7d，过滤双窗全无效账号后再 LIMIT 1）、严格 ISO 时区与数值长度正则及 accounts.extra 字段级独立回退
         let sql = Sub2WeeklyQuota.querySQL
         precondition(!sql.contains("id=1"))
         precondition(!sql.contains("\\"), "querySQL should avoid backslashes so double-quoted SSH psql -c stays shell-safe")
+        precondition(sql.contains("WITH candidates AS"))
         precondition(sql.contains("platform='openai'"))
         precondition(sql.contains("status='active'"))
         precondition(sql.contains("schedulable=true"))
+        precondition(sql.contains("AS valid_5h"))
+        precondition(sql.contains("AS valid_7d"))
+        precondition(sql.contains("WHERE valid_5h IS NOT NULL OR valid_7d IS NOT NULL"))
+        precondition(sql.contains("LIMIT 1"))
+        precondition(sql.contains("JOIN picked"))
         precondition(sql.contains("NULLS LAST"))
         precondition(sql.contains("codex_5h_used_percent"))
         precondition(sql.contains("codex_5h_reset_at"))
@@ -139,8 +145,11 @@ struct WeeklyQuotaTest {
         precondition(sql.contains("codex_secondary_used_percent"))
         precondition(sql.contains("BETWEEN 0 AND"))
         precondition(sql.contains(Sub2WeeklyQuota.strictISOTimestampRegex))
+        precondition(sql.contains(Sub2WeeklyQuota.strictPercentNumberRegex))
+        precondition(sql.contains(Sub2WeeklyQuota.strictEpochNumberRegex))
+        precondition(sql.contains(Sub2WeeklyQuota.strictDurationNumberRegex))
 
-        // 严格公历 ISO 正则单测：合法时间通过，非法日期/脏字符串全部拦截
+        // 严格公历 ISO 正则单测：合法时间与合法时区（Z / ±00:00..±14:00）通过，非法日期/非法时区全部拦截
         let isoRegex = try! NSRegularExpression(pattern: Sub2WeeklyQuota.strictISOTimestampRegex)
         func matchesISO(_ s: String) -> Bool {
             isoRegex.firstMatch(in: s, range: NSRange(s.startIndex..<s.endIndex, in: s)) != nil
@@ -148,8 +157,18 @@ struct WeeklyQuotaTest {
         precondition(matchesISO("2026-12-17T09:00:00Z"))
         precondition(matchesISO("2026-12-17T09:00:00.123456+08:00"))
         precondition(matchesISO("2026-12-17 09:00:00-0500"))
+        precondition(matchesISO("2026-12-17T09:00:00+13:59"))
+        precondition(matchesISO("2026-12-17T09:00:00-13:59"))
+        precondition(matchesISO("2026-12-17T09:00:00+14:00"))
+        precondition(matchesISO("2026-12-17T09:00:00-14:00"))
+        precondition(matchesISO("2026-12-17T09:00:00+1400"))
         precondition(matchesISO("2024-02-29T23:59:59Z")) // 闰年 2/29
         precondition(matchesISO("2000-02-29T00:00:00Z")) // 整四百年闰年 2/29
+        precondition(!matchesISO("2026-12-17T09:00:00+14:01")) // 超出 +14:00 边界拒绝
+        precondition(!matchesISO("2026-12-17T09:00:00+14:59")) // 超出 +14:00 边界拒绝
+        precondition(!matchesISO("2026-12-17T09:00:00+15:00")) // 非法时区拒绝
+        precondition(!matchesISO("2026-12-17T09:00:00+23:59")) // 非法时区 +23:59 拒绝
+        precondition(!matchesISO("2026-12-17T09:00:00-23:59")) // 非法时区 -23:59 拒绝
         precondition(!matchesISO("2026-02-29T00:00:00Z")) // 非闰年 2/29 拒绝
         precondition(!matchesISO("2100-02-29T00:00:00Z")) // 非闰年 2100 拒绝
         precondition(!matchesISO("2026-04-31T00:00:00Z")) // 4 月无 31 日
@@ -157,6 +176,21 @@ struct WeeklyQuotaTest {
         precondition(!matchesISO("2026-12-17T25:00:00Z")) // 非法小时
         precondition(!matchesISO("2026-12-17 garbage"))   // 脏后缀
         precondition(!matchesISO("0000-01-01T00:00:00Z")) // 年份越界
+
+        // 数值字符串长度上限正则单测（防 400 位超长数字强转 double precision / numeric 溢出报错）
+        let pctRegex = try! NSRegularExpression(pattern: Sub2WeeklyQuota.strictPercentNumberRegex)
+        let epochRegex = try! NSRegularExpression(pattern: Sub2WeeklyQuota.strictEpochNumberRegex)
+        let durRegex = try! NSRegularExpression(pattern: Sub2WeeklyQuota.strictDurationNumberRegex)
+        func matches(_ re: NSRegularExpression, _ s: String) -> Bool {
+            re.firstMatch(in: s, range: NSRange(s.startIndex..<s.endIndex, in: s)) != nil
+        }
+        let big400 = String(repeating: "9", count: 400)
+        precondition(matches(pctRegex, "0") && matches(pctRegex, "-5.2") && matches(pctRegex, "118.456789"))
+        precondition(!matches(pctRegex, big400) && !matches(pctRegex, "1234567") && !matches(pctRegex, "NaN"))
+        precondition(matches(epochRegex, "1765962000") && matches(epochRegex, "1765962000000") && matches(epochRegex, "1765962000.5"))
+        precondition(!matches(epochRegex, big400) && !matches(epochRegex, "1234567890123456") && !matches(epochRegex, "-100"))
+        precondition(matches(durRegex, "0") && matches(durRegex, "18000") && matches(durRegex, "604800.5"))
+        precondition(!matches(durRegex, big400) && !matches(durRegex, "1234567890") && !matches(durRegex, "-1"))
 
         // 优先读 codex_5h_* / codex_7d_*
         let directExtra: [String: Any] = [

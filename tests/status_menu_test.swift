@@ -5,8 +5,11 @@ import Darwin
 struct StatusMenuTest {
     @MainActor
     static func main() {
-        // Risk 4: 全程在独立临时偏好域运行单测，绝不污染本机生产 io.github.crosspet UserDefaults
+        // 全程在独立临时偏好域运行单测，绝不污染本机生产 io.github.crosspet UserDefaults；创建失败直接 fatalError 绝不回退 standard
         let testDefaultsSuite = "io.github.crosspet.test.\(UUID().uuidString)"
+        guard UserDefaults(suiteName: testDefaultsSuite) != nil else {
+            fatalError("failed to create isolated UserDefaults suite: \(testDefaultsSuite)")
+        }
         setenv("CROSSPET_TEST_DEFAULTS_SUITE", testDefaultsSuite, 1)
         defer {
             defaults.removePersistentDomain(forName: testDefaultsSuite)
@@ -16,7 +19,9 @@ struct StatusMenuTest {
             try? FileManager.default.removeItem(at: plistPath)
             unsetenv("CROSSPET_TEST_DEFAULTS_SUITE")
         }
-        precondition(defaults !== UserDefaults.standard, "tests must run against isolated UserDefaults suite")
+        guard defaults !== UserDefaults.standard else {
+            fatalError("tests must run against isolated UserDefaults suite, refusing to touch UserDefaults.standard")
+        }
 
         _ = NSApplication.shared
         // 隔离单元测试日志，避免污染宿主机真实的 ~/Library/Logs/CrossPet.log
@@ -1612,15 +1617,15 @@ struct StatusMenuTest {
         precondition(loggedContent.contains("[sub2] status=failed category=ssh_auth_failed exit=255 ms=88"),
                      "expected whitelist sub2 structured log, got:\n\(loggedContent)")
 
-        // 4. Blocker 3：本机 Codex 窗口周期严格匹配与非常规周期（1h / 24h / 14 天）动态展示，严禁塞进 5 小时/本周槽位
+        // 4. Blocker 1（二审收严）：本机 Codex 固定标签严格精确匹配 300 / 10080 分钟；其余一切时长（240/360/9900/10260/60/1440/20160）全部归入 others 按真实时长渲染
         precondition(MenuQuotaWindow.formatDurationLabel(minutes: 60) == "1 小时")
-        precondition(MenuQuotaWindow.formatDurationLabel(minutes: 240) == "5 小时")
+        precondition(MenuQuotaWindow.formatDurationLabel(minutes: 240) == "4 小时")
         precondition(MenuQuotaWindow.formatDurationLabel(minutes: 300) == "5 小时")
-        precondition(MenuQuotaWindow.formatDurationLabel(minutes: 360) == "5 小时")
+        precondition(MenuQuotaWindow.formatDurationLabel(minutes: 360) == "6 小时")
         precondition(MenuQuotaWindow.formatDurationLabel(minutes: 1440) == "24 小时")
-        precondition(MenuQuotaWindow.formatDurationLabel(minutes: 9900) == "本周")
+        precondition(MenuQuotaWindow.formatDurationLabel(minutes: 9900) == "165 小时")
         precondition(MenuQuotaWindow.formatDurationLabel(minutes: 10080) == "本周")
-        precondition(MenuQuotaWindow.formatDurationLabel(minutes: 10260) == "本周")
+        precondition(MenuQuotaWindow.formatDurationLabel(minutes: 10260) == "171 小时")
         precondition(MenuQuotaWindow.formatDurationLabel(minutes: 20160) == "14 天")
 
         // 300m + 20160m（14 天）：fiveHour 匹配 300m，weekly 必须为 nil，20160m 落在 others 并标注「GPT 14 天」
@@ -1652,17 +1657,32 @@ struct StatusMenuTest {
         precondition(extHourlyDaily.fiveHour == nil && extHourlyDaily.weekly == nil)
         precondition(extHourlyDaily.others.map(\.displayTitle) == ["GPT 1 小时", "GPT 24 小时"])
 
-        // 边界值校验：239/361 不匹配 5h；9899/10261 不匹配本周；240/360 匹配 5h；9900/10260 匹配本周
-        let extBoundaryIn = CodexQuotaSource.extractWindows(from: [
+        // 严格精确匹配校验：仅 300 -> 5h、10080 -> 本周；240/360/9900/10260 全部归入 others 按真实时长显示
+        let extExact = CodexQuotaSource.extractWindows(from: [
+            "primary": ["windowDurationMins": 300, "usedPercent": 10],
+            "secondary": ["windowDurationMins": 10080, "usedPercent": 20]
+        ])
+        precondition(extExact.fiveHour?.windowDurationMins == 300 && extExact.weekly?.windowDurationMins == 10080 && extExact.others.isEmpty)
+
+        let extNearLow = CodexQuotaSource.extractWindows(from: [
             "primary": ["windowDurationMins": 240, "usedPercent": 10],
             "secondary": ["windowDurationMins": 9900, "usedPercent": 20]
         ])
-        precondition(extBoundaryIn.fiveHour != nil && extBoundaryIn.weekly != nil && extBoundaryIn.others.isEmpty)
-        let extBoundaryOut = CodexQuotaSource.extractWindows(from: [
-            "primary": ["windowDurationMins": 239, "usedPercent": 10],
-            "secondary": ["windowDurationMins": 10261, "usedPercent": 20]
+        precondition(extNearLow.fiveHour == nil && extNearLow.weekly == nil)
+        precondition(extNearLow.others.map(\.displayTitle) == ["GPT 4 小时", "GPT 165 小时"])
+
+        let extNearHigh = CodexQuotaSource.extractWindows(from: [
+            "primary": ["windowDurationMins": 360, "usedPercent": 15],
+            "secondary": ["windowDurationMins": 10260, "usedPercent": 25]
         ])
-        precondition(extBoundaryOut.fiveHour == nil && extBoundaryOut.weekly == nil && extBoundaryOut.others.count == 2)
+        precondition(extNearHigh.fiveHour == nil && extNearHigh.weekly == nil)
+        precondition(extNearHigh.others.map(\.displayTitle) == ["GPT 6 小时", "GPT 171 小时"])
+
+        // 非 10080 时长即便强行放入 .codexWeekly 读数，状态栏也绝不冒充本周百分比
+        let fakeWeeklyReadings: [MenuQuotaWindow: MenuQuotaReading] = [
+            .codexWeekly: MenuQuotaReading(remaining: 0.8, resetsAt: dNow.addingTimeInterval(3600), sampledAt: dNow, stale: false, windowDurationMins: 9900)
+        ]
+        precondition(MenuQuotaWindow.statusBarSummary(readings: fakeWeeklyReadings, enabled: [.codexWeekly], now: dNow) == "GPT --")
 
         // 应用 300m + 1440m 到 App：菜单栏周额度保持 GPT --（不把 24h 误当本周），弹层动态展示 GPT 5 小时 + GPT 24 小时
         defaults.setVolatileDomain(["agyQuota": false, "gptQuota": true, "gptQuotaSourceMode": "codex"],
@@ -1723,9 +1743,11 @@ struct StatusMenuTest {
         )
         precondition(pickedBundledLast == bundledPath)
 
-        // 6. CodexQuotaSource UserDefaults 跨重启持久化缓存（含非常规周期 extras）
+        // 6. CodexQuotaSource UserDefaults 跨重启持久化缓存 v2（含非常规周期 extras）
         let cacheSuite = "io.github.crosspet.test.codexcache.\(UUID().uuidString)"
-        let cacheStore = UserDefaults(suiteName: cacheSuite)!
+        guard let cacheStore = UserDefaults(suiteName: cacheSuite) else {
+            fatalError("failed to create isolated cacheStore: \(cacheSuite)")
+        }
         defer { cacheStore.removePersistentDomain(forName: cacheSuite) }
         let tCache = Date()
         CodexQuotaSource.saveCachedReadings(
@@ -1793,7 +1815,9 @@ struct StatusMenuTest {
 
         let legacyHost = "legacy-box.test"
         let isoSuite = "io.github.crosspet.test.sub2scope.\(UUID().uuidString)"
-        let isoStore = UserDefaults(suiteName: isoSuite)!
+        guard let isoStore = UserDefaults(suiteName: isoSuite) else {
+            fatalError("failed to create isolated isoStore: \(isoSuite)")
+        }
         defer { isoStore.removePersistentDomain(forName: isoSuite) }
         isoStore.set(true, forKey: "gptQuota")
         isoStore.set("sub2", forKey: "gptQuotaSourceMode")
@@ -2038,5 +2062,148 @@ struct StatusMenuTest {
                      "empty Codex rateLimits must be treated as failure, got: \(emptyWinApp.gptSyncState)")
         precondition(MenuQuotaWindow.codexWeekly.percent(for: emptyWinApp.menuQuotaReadings[.codexWeekly]) == 70)
         precondition(emptyWinApp.menuQuotaReadings[.codexWeekly]?.stale == true)
+
+        checkSecondAuditBlockersAndRisks()
+    }
+
+    /// 二审剩余阻塞项（Blocker 1）与轻量风险（Antigravity 全关重开排队补查、测试偏好域前缀强校验）专项回归测试
+    @MainActor
+    static func checkSecondAuditBlockersAndRisks() {
+        let now = Date()
+
+        // === 1. Blocker 1：codexQuotaCache.v2 读写校验 + 冷启动忽略并自动清理无时长 v1 旧缓存 ===
+        let v2Suite = "io.github.crosspet.test.codexv2.\(UUID().uuidString)"
+        guard let v2Store = UserDefaults(suiteName: v2Suite) else {
+            fatalError("failed to create isolated v2Store: \(v2Suite)")
+        }
+        defer { v2Store.removePersistentDomain(forName: v2Suite) }
+
+        // 1a. 写入无 windowDurationMins 的旧版 v1 缓存 -> 冷启动读取必须忽略并从 UserDefaults 彻底删除
+        let legacyV1Payload: [String: Any] = [
+            "version": 1,
+            "windows": [
+                "fiveHour": ["remaining": 0.65, "sampledAt": now.addingTimeInterval(-60).timeIntervalSince1970, "resetsAt": now.addingTimeInterval(3600).timeIntervalSince1970],
+                "weekly": ["remaining": 0.42, "sampledAt": now.addingTimeInterval(-60).timeIntervalSince1970, "resetsAt": now.addingTimeInterval(86400).timeIntervalSince1970]
+            ]
+        ]
+        v2Store.set(try! JSONSerialization.data(withJSONObject: legacyV1Payload), forKey: CodexQuotaSource.legacyV1CacheDefaultsKey)
+        precondition(v2Store.object(forKey: CodexQuotaSource.legacyV1CacheDefaultsKey) != nil)
+        let afterV1Read = CodexQuotaSource.loadCachedState(store: v2Store, now: now)
+        precondition(afterV1Read.windows.isEmpty && afterV1Read.extras.isEmpty,
+                     "legacy v1 cache without verified duration must NEVER restore into 5h/weekly")
+        precondition(v2Store.object(forKey: CodexQuotaSource.legacyV1CacheDefaultsKey) == nil,
+                     "legacy v1 cache key must be removed on cold-start load")
+
+        // 1b. 即使 v2 缓存中出现缺 windowDurationMins 或非 300/10080 时长条目，也不得恢复进 5h/本周固定槽位
+        let tamperedV2Payload: [String: Any] = [
+            "version": 2,
+            "windows": [
+                "fiveHour": ["remaining": 0.5, "sampledAt": now.addingTimeInterval(-30).timeIntervalSince1970], // 缺失时长 -> 必须丢弃
+                "weekly": ["remaining": 0.3, "sampledAt": now.addingTimeInterval(-30).timeIntervalSince1970, "windowDurationMins": 9900] // 非 10080 -> 归入 others
+            ]
+        ]
+        v2Store.set(try! JSONSerialization.data(withJSONObject: tamperedV2Payload), forKey: CodexQuotaSource.cacheDefaultsKey)
+        let tamperedRead = CodexQuotaSource.loadCachedState(store: v2Store, now: now)
+        precondition(tamperedRead.windows.isEmpty, "missing-duration or non-10080 entries must not populate fixed slots")
+        precondition(tamperedRead.extras.count == 1 && tamperedRead.extras[0].title == "GPT 165 小时")
+
+        // 1c. saveCachedReadings 写 v2、携带真实时长，并顺带清理残留 v1；无时长读数不写入固定槽位
+        v2Store.set(try! JSONSerialization.data(withJSONObject: legacyV1Payload), forKey: CodexQuotaSource.legacyV1CacheDefaultsKey)
+        CodexQuotaSource.saveCachedReadings(
+            fiveHour: MenuQuotaReading(remaining: 0.88, resetsAt: now.addingTimeInterval(3600), sampledAt: now.addingTimeInterval(-20), stale: false, windowDurationMins: 300),
+            weekly: MenuQuotaReading(remaining: 0.62, resetsAt: now.addingTimeInterval(86400), sampledAt: now.addingTimeInterval(-20), stale: false, windowDurationMins: 10080),
+            extras: [
+                CodexExtraReading(durationMins: 360, reading: MenuQuotaReading(remaining: 0.55, resetsAt: now.addingTimeInterval(7200), sampledAt: now.addingTimeInterval(-20), stale: false, windowDurationMins: 360))
+            ],
+            store: v2Store,
+            now: now
+        )
+        precondition(v2Store.object(forKey: CodexQuotaSource.legacyV1CacheDefaultsKey) == nil)
+        let savedV2Data = v2Store.data(forKey: CodexQuotaSource.cacheDefaultsKey)!
+        let savedV2Root = try! JSONSerialization.jsonObject(with: savedV2Data) as! [String: Any]
+        precondition((savedV2Root["version"] as? NSNumber)?.intValue == 2)
+        let v2Restored = CodexQuotaSource.loadCachedState(store: v2Store, now: now)
+        precondition(MenuQuotaWindow.codexFiveHour.percent(for: v2Restored.windows[.codexFiveHour], now: now) == 88)
+        precondition(v2Restored.windows[.codexFiveHour]?.windowDurationMins == 300)
+        precondition(MenuQuotaWindow.codexWeekly.percent(for: v2Restored.windows[.codexWeekly], now: now) == 62)
+        precondition(v2Restored.windows[.codexWeekly]?.windowDurationMins == 10080)
+        precondition(v2Restored.extras.count == 1 && v2Restored.extras[0].title == "GPT 6 小时")
+
+        // === 2. 轻量风险 1：Antigravity 在途期间全关 Gemini+Claude 再立刻重开其一，自动排队补查不卡死 ===
+        let ptTmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("crosspet-pt-reopen-\(UUID().uuidString)")
+        try! FileManager.default.createDirectory(at: ptTmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: ptTmpDir) }
+        let nowMs = now.timeIntervalSince1970 * 1000.0
+        let ptTimeline: [[String: Any]] = [
+            ["email": "reopen@example.com", "sinceMs": 2000]
+        ]
+        try! JSONSerialization.data(withJSONObject: ptTimeline).write(to: ptTmpDir.appendingPathComponent("account-timeline.json"))
+        let ptSamples: [[String: Any]] = [
+            ["id": "reopen@example.com::gemini-5h", "active": true, "resetTimeMs": nowMs + 3600_000, "lastAt": nowMs - 5_000,
+             "checkpoints": [["atMs": nowMs - 5_000, "fraction": 0.91]]],
+            ["id": "reopen@example.com::gemini-weekly", "active": true, "resetTimeMs": nowMs + 86400_000, "lastAt": nowMs - 5_000,
+             "checkpoints": [["atMs": nowMs - 5_000, "fraction": 0.83]]],
+            ["id": "reopen@example.com::3p-5h", "active": true, "resetTimeMs": nowMs + 3600_000, "lastAt": nowMs - 5_000,
+             "checkpoints": [["atMs": nowMs - 5_000, "fraction": 0.76]]],
+            ["id": "reopen@example.com::3p-weekly", "active": true, "resetTimeMs": nowMs + 86400_000, "lastAt": nowMs - 5_000,
+             "checkpoints": [["atMs": nowMs - 5_000, "fraction": 0.64]]]
+        ]
+        try! JSONSerialization.data(withJSONObject: ptSamples).write(to: ptTmpDir.appendingPathComponent("quota-samples.json"))
+        setenv("CROSSPET_POWERTOOLS_QUOTA_DIR", ptTmpDir.path, 1)
+        defer { unsetenv("CROSSPET_POWERTOOLS_QUOTA_DIR") }
+
+        // 2a. 全关后立刻重开 Gemini
+        defaults.setVolatileDomain(["gptQuota": false], forName: UserDefaults.argumentDomain)
+        defaults.set(true, forKey: "geminiQuota")
+        defaults.set(true, forKey: "claudeQuota")
+        defaults.set(true, forKey: "agyQuota")
+        let reopenGeminiApp = App()
+        reopenGeminiApp.agyRequestGen = 40
+        reopenGeminiApp.agyActiveInFlightGen = 40
+        reopenGeminiApp.agySyncState = .syncing
+        let staleGenA: UInt64 = 40
+        reopenGeminiApp.setGeminiQuota(false)
+        reopenGeminiApp.setClaudeQuota(false)
+        precondition(reopenGeminiApp.agyRequestGen == 41 && reopenGeminiApp.agyActiveInFlightGen == 40)
+        reopenGeminiApp.setGeminiQuota(true)
+        precondition(reopenGeminiApp.agyPendingFollowUpWhy == .now,
+                     "re-enabling Gemini while stale agy request is in-flight must enqueue follow-up refresh")
+        precondition(reopenGeminiApp.agySyncState == .syncing)
+        // 旧代次 gen=40 结束 -> 丢弃旧结果，立即消费 pending 补查并从隔离缓存/新请求落地最新 83% 读数
+        reopenGeminiApp.applyAntigravityQuota(nil, state: .failed("stale"), note: "stale", gen: staleGenA, now: now)
+        precondition(!reopenGeminiApp.agyPendingFollowUp, "pending follow-up must be consumed once stale in-flight completes")
+        precondition(reopenGeminiApp.agySyncState == .ok, "Gemini must recover from syncing after stale in-flight ends")
+        precondition(MenuQuotaWindow.geminiWeekly.percent(for: reopenGeminiApp.menuQuotaReadings[.geminiWeekly], now: now) == 83)
+
+        // 2b. 全关后立刻重开 Claude
+        defaults.set(true, forKey: "geminiQuota")
+        defaults.set(true, forKey: "claudeQuota")
+        defaults.set(true, forKey: "agyQuota")
+        let reopenClaudeApp = App()
+        reopenClaudeApp.agyRequestGen = 60
+        reopenClaudeApp.agyActiveInFlightGen = 60
+        reopenClaudeApp.agySyncState = .syncing
+        let staleGenB: UInt64 = 60
+        reopenClaudeApp.setGeminiQuota(false)
+        reopenClaudeApp.setClaudeQuota(false)
+        reopenClaudeApp.setClaudeQuota(true)
+        precondition(reopenClaudeApp.agyPendingFollowUpWhy == .now,
+                     "re-enabling Claude while stale agy request is in-flight must enqueue follow-up refresh")
+        reopenClaudeApp.applyAntigravityQuota(nil, state: .failed("stale"), note: "stale", gen: staleGenB, now: now)
+        precondition(!reopenClaudeApp.agyPendingFollowUp)
+        precondition(reopenClaudeApp.agySyncState == .ok)
+        precondition(MenuQuotaWindow.claudeWeekly.percent(for: reopenClaudeApp.menuQuotaReadings[.claudeWeekly], now: now) == 64)
+
+        // === 3. 轻量风险 3：CROSSPET_TEST_DEFAULTS_SUITE 前缀强校验（仅允许 io.github.crosspet.test.<non-empty>） ===
+        precondition(resolveAppDefaults(env: [:]) === UserDefaults.standard)
+        precondition(resolveAppDefaults(env: ["CROSSPET_TEST_DEFAULTS_SUITE": ""]) === UserDefaults.standard)
+        precondition(resolveAppDefaults(env: ["CROSSPET_TEST_DEFAULTS_SUITE": "   "]) === UserDefaults.standard)
+        precondition(resolveAppDefaults(env: ["CROSSPET_TEST_DEFAULTS_SUITE": "io.github.crosspet"]) === UserDefaults.standard)
+        precondition(resolveAppDefaults(env: ["CROSSPET_TEST_DEFAULTS_SUITE": "io.github.crosspet.test."]) === UserDefaults.standard)
+        precondition(resolveAppDefaults(env: ["CROSSPET_TEST_DEFAULTS_SUITE": "com.apple.finder"]) === UserDefaults.standard)
+        let validPrefixSuite = "io.github.crosspet.test.guard.\(UUID().uuidString)"
+        let resolvedValid = resolveAppDefaults(env: ["CROSSPET_TEST_DEFAULTS_SUITE": validPrefixSuite])
+        precondition(resolvedValid !== UserDefaults.standard)
+        resolvedValid.removePersistentDomain(forName: validPrefixSuite)
     }
 }

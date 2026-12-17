@@ -33,7 +33,8 @@ enum CodexQuotaSource {
         }
     }
 
-    static let cacheDefaultsKey = "codexQuotaCache.v1"
+    static let legacyV1CacheDefaultsKey = "codexQuotaCache.v1"
+    static let cacheDefaultsKey = "codexQuotaCache.v2"
     static var cachedBinary: String?
 
     /// 找 codex 程序：测试覆盖 → 缓存 → PATH → Homebrew/usr-local 正式版 → 登录 shell → ChatGPT.app 内嵌兜底
@@ -89,10 +90,10 @@ enum CodexQuotaSource {
         return isExecutable(bundled) ? bundled : nil
     }
 
-    /// 从 Codex rateLimits 响应中按真实时长严格提取窗口：
-    /// - `fiveHour` 仅匹配约 5 小时窗口（`240...360` 分钟）；
-    /// - `weekly` 仅匹配约 7 天周窗口（`9900...10260` 分钟）；
-    /// - 其余合法周期（如 60m、1440m、20160m 或未知时长）放入 `others`，按真实时长动态展示，绝不塞进「5 小时 / 本周」固定槽位；
+    /// 从 Codex rateLimits 响应中按真实时长严格精确提取窗口：
+    /// - `fiveHour` 严格仅匹配 300 分钟窗口；
+    /// - `weekly` 严格仅匹配 10080 分钟（7 天）周窗口；
+    /// - 其余一切时长（包括 240 / 360 / 9900 / 10260 / 60 / 1440 / 20160 或未知时长）全部放入 `others`，按真实时长动态展示，绝不冒充「5 小时 / 本周」；
     /// - `usedPercent` 统一夹紧到 `[0, 100]`。
     static func extractWindows(from rateLimits: [String: Any]) -> ExtractedWindows {
         let maxValidEpochSec = PowertoolsQuotaCache.maxValidEpochMs / 1000.0
@@ -125,17 +126,9 @@ enum CodexQuotaSource {
             return ExtractedWindows(fiveHour: nil, weekly: nil, others: [])
         }
 
-        let fiveMatch = parsedPools.first(where: { $0.reading.windowDurationMins == 300 })
-            ?? parsedPools.first(where: {
-                guard let m = $0.reading.windowDurationMins else { return false }
-                return MenuQuotaWindow.fiveHourDurationRange.contains(m)
-            })
-
+        let fiveMatch = parsedPools.first(where: { $0.reading.windowDurationMins == MenuQuotaWindow.fiveHourDurationMins })
         let weeklyMatch = parsedPools.first(where: {
-            $0.index != fiveMatch?.index && $0.reading.windowDurationMins == 10080
-        }) ?? parsedPools.first(where: {
-            guard $0.index != fiveMatch?.index, let m = $0.reading.windowDurationMins else { return false }
-            return MenuQuotaWindow.weeklyDurationRange.contains(m)
+            $0.index != fiveMatch?.index && $0.reading.windowDurationMins == MenuQuotaWindow.weeklyDurationMins
         })
 
         let usedIndices = Set([fiveMatch?.index, weeklyMatch?.index].compactMap { $0 })
@@ -150,13 +143,17 @@ enum CodexQuotaSource {
         )
     }
 
-    /// 跨重启持久化缓存（仅存数值、时长与时间戳，绝不存账号标识或凭据）。
+    /// 跨重启持久化缓存 v2（仅存数值、经校验的真实时长与时间戳，绝不存账号标识或凭据；顺带清理旧版 v1 无时长缓存）。
     static func saveCachedReadings(fiveHour: MenuQuotaReading?,
                                    weekly: MenuQuotaReading?,
                                    extras: [CodexExtraReading] = [],
                                    store: UserDefaults = defaults,
                                    now: Date = Date()) {
+        if store.object(forKey: legacyV1CacheDefaultsKey) != nil {
+            store.removeObject(forKey: legacyV1CacheDefaultsKey)
+        }
         var winPayload: [String: [String: Any]] = [:]
+        var encodedExtras: [[String: Any]] = []
         func encode(_ r: MenuQuotaReading?, durationOverride: Int? = nil) -> [String: Any]? {
             guard let r, r.remaining.isFinite, r.sampledAt <= now.addingTimeInterval(60) else { return nil }
             var dict: [String: Any] = [
@@ -174,15 +171,31 @@ enum CodexQuotaSource {
             }
             return dict
         }
-        if let f = encode(fiveHour) { winPayload["fiveHour"] = f }
-        if let w = encode(weekly) { winPayload["weekly"] = w }
-        let encodedExtras: [[String: Any]] = extras.compactMap { encode($0.reading, durationOverride: $0.durationMins) }
+        if let f = fiveHour, let mins = f.windowDurationMins, mins > 0 {
+            if mins == MenuQuotaWindow.fiveHourDurationMins {
+                if let encoded = encode(f, durationOverride: mins) {
+                    winPayload["fiveHour"] = encoded
+                }
+            } else if let encoded = encode(f, durationOverride: mins) {
+                encodedExtras.append(encoded)
+            }
+        }
+        if let w = weekly, let mins = w.windowDurationMins, mins > 0 {
+            if mins == MenuQuotaWindow.weeklyDurationMins {
+                if let encoded = encode(w, durationOverride: mins) {
+                    winPayload["weekly"] = encoded
+                }
+            } else if let encoded = encode(w, durationOverride: mins) {
+                encodedExtras.append(encoded)
+            }
+        }
+        encodedExtras.append(contentsOf: extras.compactMap { encode($0.reading, durationOverride: $0.durationMins) })
 
         if winPayload.isEmpty && encodedExtras.isEmpty {
             store.removeObject(forKey: cacheDefaultsKey)
             return
         }
-        var payload: [String: Any] = ["version": 1, "windows": winPayload]
+        var payload: [String: Any] = ["version": 2, "windows": winPayload]
         if !encodedExtras.isEmpty {
             payload["others"] = encodedExtras
         }
@@ -193,9 +206,13 @@ enum CodexQuotaSource {
 
     static func loadCachedState(store: UserDefaults = defaults,
                                 now: Date = Date()) -> (windows: [MenuQuotaWindow: MenuQuotaReading], extras: [CodexExtraReading]) {
+        // 冷启动遇到旧版无验证时长的 v1 缓存直接忽略并清理，绝不恢复进「5 小时 / 本周」固定槽位
+        if store.object(forKey: legacyV1CacheDefaultsKey) != nil {
+            store.removeObject(forKey: legacyV1CacheDefaultsKey)
+        }
         guard let data = store.data(forKey: cacheDefaultsKey),
               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              (root["version"] as? NSNumber)?.intValue == 1 else { return ([:], []) }
+              (root["version"] as? NSNumber)?.intValue == 2 else { return ([:], []) }
         let maxValidEpochSec = PowertoolsQuotaCache.maxValidEpochMs / 1000.0
         func decode(_ item: [String: Any]?) -> MenuQuotaReading? {
             guard let item,
@@ -227,18 +244,18 @@ enum CodexQuotaSource {
         var out: [MenuQuotaWindow: MenuQuotaReading] = [:]
         var extras: [CodexExtraReading] = []
         if let windows = root["windows"] as? [String: [String: Any]] {
-            if let f = decode(windows["fiveHour"]) {
-                if let m = f.windowDurationMins, !MenuQuotaWindow.fiveHourDurationRange.contains(m) {
-                    extras.append(CodexExtraReading(durationMins: m, reading: f))
-                } else {
+            if let f = decode(windows["fiveHour"]), let m = f.windowDurationMins {
+                if m == MenuQuotaWindow.fiveHourDurationMins {
                     out[.codexFiveHour] = f
+                } else {
+                    extras.append(CodexExtraReading(durationMins: m, reading: f))
                 }
             }
-            if let w = decode(windows["weekly"]) {
-                if let m = w.windowDurationMins, !MenuQuotaWindow.weeklyDurationRange.contains(m) {
-                    extras.append(CodexExtraReading(durationMins: m, reading: w))
-                } else {
+            if let w = decode(windows["weekly"]), let m = w.windowDurationMins {
+                if m == MenuQuotaWindow.weeklyDurationMins {
                     out[.codexWeekly] = w
+                } else {
+                    extras.append(CodexExtraReading(durationMins: m, reading: w))
                 }
             }
         }
