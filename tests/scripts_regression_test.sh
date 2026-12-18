@@ -6,6 +6,10 @@
 # - R1：get.sh / install.sh / update.sh 替换与回滚双重 mv 失败时如实报错并打印备份路径，绝不谎称已回滚
 set -euo pipefail
 
+# 清空外层 shell 继承的覆盖环境变量，仅在各测试用例内按需显式注入
+unset CROSSPET_APP_DIR CROSSPET_SYSTEM_APP_DIR CROSSPET_TMP_DIR CROSSPET_NO_OPEN \
+  CROSSPET_PREFER_DIR CROSSPET_TAG CROSSPET_PURGE_DATA CROSSPET_PROGRESS_FILE CROSSPET_SKIP_PULL
+
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TMP_ROOT="$(mktemp -d)"
 TMP_ROOT_REAL="$(cd -P "$TMP_ROOT" && pwd -P)"
@@ -14,7 +18,6 @@ trap '/bin/rm -rf "$TMP_ROOT_REAL"' EXIT
 
 ISOLATED_TMPDIR="$WORK/tmp"
 DEFAULT_SYSTEM_APP_DIR="$WORK/SystemApplications"
-DEFAULT_LEGACY_TMP_DIR="$WORK/tmp-crosspet"
 mkdir -p "$ISOLATED_TMPDIR" "$DEFAULT_SYSTEM_APP_DIR"
 
 export PYTHONDONTWRITEBYTECODE=1
@@ -142,13 +145,12 @@ if command -v sandbox-exec >/dev/null 2>&1; then
 fi
 [ "$USE_SANDBOX" -eq 1 ] || fail "sandbox-exec write-boundary profile failed to initialize on macOS"
 
-# 统一受保护执行入口：双层防护（sandbox-exec + GUARD_BIN），强制隔离 TMPDIR / CROSSPET_SYSTEM_APP_DIR / CROSSPET_TMP_DIR
+# 统一受保护执行入口：双层防护（sandbox-exec + GUARD_BIN），强制隔离 TMPDIR / CROSSPET_SYSTEM_APP_DIR
 run_guarded() {
   local stub_dir="$1"
   shift
   TMPDIR="$ISOLATED_TMPDIR" \
   CROSSPET_SYSTEM_APP_DIR="${CROSSPET_SYSTEM_APP_DIR:-$DEFAULT_SYSTEM_APP_DIR}" \
-  CROSSPET_TMP_DIR="${CROSSPET_TMP_DIR:-$DEFAULT_LEGACY_TMP_DIR}" \
   PATH="$stub_dir:$GUARD_BIN:$PATH" \
   sandbox-exec -f "$SANDBOX_PROFILE" "$@"
 }
@@ -306,6 +308,57 @@ for umode in uninstall-sh get-sh-uninstall; do
   [ ! -e "$B0_UN_HOME/Library/Application Support/CrossPet/instance.lock" ] || fail "B0-3 ($umode) instance.lock not removed"
 done
 pass "B0-3 uninstall.sh & get.sh uninstall remove isolated CROSSPET_SYSTEM_APP_DIR and user app cleanly"
+
+# === B0-5：恶意 CROSSPET_TMP_DIR（目录 / 软链接 / 尾斜杠软链接）在卸载路径中绝不被删除 ===
+for umode in uninstall-sh get-sh-uninstall; do
+  for tcase in dir symlink symlink-slash; do
+    B0_TMP_HOME="$WORK/b0-tmp-$umode-$tcase-home"
+    B0_TMP_SYS="$WORK/b0-tmp-$umode-$tcase-sys"
+    B0_VICTIM_DIR="$WORK/b0-tmp-$umode-$tcase-victim"
+    B0_VICTIM_LINK="$WORK/b0-tmp-$umode-$tcase-link"
+    mkdir -p "$B0_TMP_HOME/Applications/CrossPet.app/Contents" "$B0_TMP_SYS/CrossPet.app/Contents" \
+      "$B0_TMP_HOME/Library/Application Support/CrossPet" "$B0_VICTIM_DIR"
+    printf 'lock\n' > "$B0_TMP_HOME/Library/Application Support/CrossPet/instance.lock"
+    printf 'do-not-delete\n' > "$B0_VICTIM_DIR/sentinel.txt"
+
+    case "$tcase" in
+      dir)
+        MALICIOUS_TMP="$B0_VICTIM_DIR"
+        ;;
+      symlink)
+        ln -s "$B0_VICTIM_DIR" "$B0_VICTIM_LINK"
+        MALICIOUS_TMP="$B0_VICTIM_LINK"
+        ;;
+      symlink-slash)
+        ln -s "$B0_VICTIM_DIR" "$B0_VICTIM_LINK"
+        MALICIOUS_TMP="$B0_VICTIM_LINK/"
+        ;;
+    esac
+
+    if [ "$umode" = "uninstall-sh" ]; then
+      OUT=$(HOME="$B0_TMP_HOME" CROSSPET_SYSTEM_APP_DIR="$B0_TMP_SYS" CROSSPET_TMP_DIR="$MALICIOUS_TMP" CROSSPET_PURGE_DATA=0 run_guarded "$B0_STUBS" bash "$ROOT/uninstall.sh" 2>&1) || {
+        echo "$OUT" >&2
+        fail "B0-5 ($umode/$tcase) failed"
+      }
+    else
+      OUT=$(HOME="$B0_TMP_HOME" CROSSPET_SYSTEM_APP_DIR="$B0_TMP_SYS" CROSSPET_TMP_DIR="$MALICIOUS_TMP" CROSSPET_PURGE_DATA=0 run_guarded "$B0_STUBS" bash "$ROOT/get.sh" uninstall 2>&1) || {
+        echo "$OUT" >&2
+        fail "B0-5 ($umode/$tcase) failed"
+      }
+    fi
+
+    [ ! -e "$B0_TMP_HOME/Applications/CrossPet.app" ] || fail "B0-5 ($umode/$tcase) user app not removed"
+    [ ! -e "$B0_TMP_SYS/CrossPet.app" ] || fail "B0-5 ($umode/$tcase) isolated system app not removed"
+    [ ! -e "$B0_TMP_HOME/Library/Application Support/CrossPet/instance.lock" ] || fail "B0-5 ($umode/$tcase) instance.lock not removed"
+    [ -d "$B0_VICTIM_DIR" ] || fail "B0-5 ($umode/$tcase) victim directory was deleted!"
+    [ -f "$B0_VICTIM_DIR/sentinel.txt" ] || fail "B0-5 ($umode/$tcase) victim sentinel file was deleted!"
+    [ "$(cat "$B0_VICTIM_DIR/sentinel.txt")" = "do-not-delete" ] || fail "B0-5 ($umode/$tcase) victim sentinel file corrupted!"
+    if [ "$tcase" != "dir" ]; then
+      [ -L "$B0_VICTIM_LINK" ] || fail "B0-5 ($umode/$tcase) symlink itself was deleted!"
+    fi
+  done
+done
+pass "B0-5 uninstall.sh & get.sh uninstall completely ignore malicious CROSSPET_TMP_DIR (dir / symlink / symlink-slash)"
 
 # === B1-1：get.sh 带尾斜杠 CROSSPET_APP_DIR="$TMP_HOME/Applications/" 防误删 + 无多余斜杠 ===
 B1_HOME="$WORK/b1-trailing-home"

@@ -137,8 +137,6 @@ is_same_path() {
 
 SYSTEM_APP_DIR=$(normalize_dir "${CROSSPET_SYSTEM_APP_DIR:-/Applications}")
 [ -n "$SYSTEM_APP_DIR" ] || SYSTEM_APP_DIR="/Applications"
-LEGACY_TMP_DIR=$(normalize_dir "${CROSSPET_TMP_DIR:-/tmp/crosspet}")
-[ -n "$LEGACY_TMP_DIR" ] || LEGACY_TMP_DIR="/tmp/crosspet"
 
 APP_DIR=""
 if [ -n "${CROSSPET_APP_DIR:-}" ]; then
@@ -244,7 +242,6 @@ if [ "$ACTION" = "uninstall" ]; then
     remove_path_checked "$(app_bundle_path "$HOME/Applications")" || failed=1
   fi
 
-  remove_path_checked "$LEGACY_TMP_DIR" || failed=1
   remove_path_checked "$HOME/Library/Application Support/CrossPet/instance.lock" || failed=1
 
   should_purge=0
