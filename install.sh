@@ -96,6 +96,9 @@ is_same_path() {
   [ -n "$na" ] && [ "$na" = "$nb" ]
 }
 
+SYSTEM_APP_DIR=$(normalize_dir "${CROSSPET_SYSTEM_APP_DIR:-/Applications}")
+[ -n "$SYSTEM_APP_DIR" ] || SYSTEM_APP_DIR="/Applications"
+
 APP_DIR=""
 if [ -n "${CROSSPET_APP_DIR:-}" ]; then
   APP_DIR=$(normalize_dir "$CROSSPET_APP_DIR")
@@ -103,7 +106,7 @@ fi
 
 is_custom_app_dir() {
   [ -n "${APP_DIR:-}" ] || return 1
-  ! is_same_path "$APP_DIR" "$HOME/Applications" && ! is_same_path "$APP_DIR" "/Applications"
+  ! is_same_path "$APP_DIR" "$HOME/Applications" && ! is_same_path "$APP_DIR" "$SYSTEM_APP_DIR"
 }
 
 is_crosspet_running() {

@@ -5,8 +5,9 @@
 #   卸载：      curl -fsSL https://raw.githubusercontent.com/lokicorvus/crosspet/main/get.sh | bash -s -- uninstall
 #
 # 可选环境变量：
-#   CROSSPET_APP_DIR=/path     装到指定目录（此时不关闭正在运行的默认位置 CrossPet，也不动其他位置旧版）
-#   CROSSPET_PREFER_DIR=/path  优先安装目录（/Applications 或 $HOME/Applications）
+#   CROSSPET_APP_DIR=/path         装到指定目录（此时不关闭正在运行的默认位置 CrossPet，也不动其他位置旧版）
+#   CROSSPET_PREFER_DIR=/path      优先安装目录（系统应用目录或 $HOME/Applications）
+#   CROSSPET_SYSTEM_APP_DIR=/path  覆写系统应用目录（默认 /Applications，供测试/隔离环境使用）
 #   CROSSPET_NO_OPEN=1         装完不自动启动
 #   CROSSPET_TAG=vX.Y.Z        安装指定版本标签；默认最新正式版
 #   CROSSPET_PURGE_DATA=1|0    卸载时是否自动清理偏好设置与日志（1=清理，0=保留，未设则终端询问）
@@ -32,7 +33,11 @@ ask() {
 major=$(sw_vers -productVersion | cut -d. -f1)
 [ "$major" -ge 13 ] || die "CrossPet 需要 macOS 13 或以上（你的是 $(sw_vers -productVersion)）。"
 
-TMP=$(mktemp -d)
+if [ -n "${TMPDIR:-}" ]; then
+  TMP=$(mktemp -d "${TMPDIR%/}/crosspet.XXXXXXXXXX")
+else
+  TMP=$(mktemp -d)
+fi
 trap 'rm -rf "$TMP"' EXIT
 
 latest_tag() {
@@ -130,6 +135,11 @@ is_same_path() {
   [ -n "$na" ] && [ "$na" = "$nb" ]
 }
 
+SYSTEM_APP_DIR=$(normalize_dir "${CROSSPET_SYSTEM_APP_DIR:-/Applications}")
+[ -n "$SYSTEM_APP_DIR" ] || SYSTEM_APP_DIR="/Applications"
+LEGACY_TMP_DIR=$(normalize_dir "${CROSSPET_TMP_DIR:-/tmp/crosspet}")
+[ -n "$LEGACY_TMP_DIR" ] || LEGACY_TMP_DIR="/tmp/crosspet"
+
 APP_DIR=""
 if [ -n "${CROSSPET_APP_DIR:-}" ]; then
   APP_DIR=$(normalize_dir "$CROSSPET_APP_DIR")
@@ -137,7 +147,7 @@ fi
 
 is_custom_app_dir() {
   [ -n "${APP_DIR:-}" ] || return 1
-  ! is_same_path "$APP_DIR" "$HOME/Applications" && ! is_same_path "$APP_DIR" "/Applications"
+  ! is_same_path "$APP_DIR" "$HOME/Applications" && ! is_same_path "$APP_DIR" "$SYSTEM_APP_DIR"
 }
 
 is_crosspet_running() {
@@ -230,11 +240,11 @@ if [ "$ACTION" = "uninstall" ]; then
   if [ -n "${APP_DIR:-}" ]; then
     remove_path_checked "$(app_bundle_path "$APP_DIR")" || failed=1
   else
-    remove_path_checked "/Applications/CrossPet.app" || failed=1
+    remove_path_checked "$(app_bundle_path "$SYSTEM_APP_DIR")" || failed=1
     remove_path_checked "$(app_bundle_path "$HOME/Applications")" || failed=1
   fi
 
-  remove_path_checked "/tmp/crosspet" || failed=1
+  remove_path_checked "$LEGACY_TMP_DIR" || failed=1
   remove_path_checked "$HOME/Library/Application Support/CrossPet/instance.lock" || failed=1
 
   should_purge=0
@@ -284,12 +294,12 @@ ditto -x -k "$TMP/CrossPet.zip" "$TMP/app"
 bold "2/2 安装"
 if [ -n "${APP_DIR:-}" ]; then
   DEST="$APP_DIR"
-elif [ -n "${CROSSPET_PREFER_DIR:-}" ] && { is_same_path "$CROSSPET_PREFER_DIR" "/Applications" || is_same_path "$CROSSPET_PREFER_DIR" "$HOME/Applications"; }; then
+elif [ -n "${CROSSPET_PREFER_DIR:-}" ] && { is_same_path "$CROSSPET_PREFER_DIR" "$SYSTEM_APP_DIR" || is_same_path "$CROSSPET_PREFER_DIR" "$HOME/Applications"; }; then
   DEST=$(normalize_dir "$CROSSPET_PREFER_DIR")
-elif [ -d "$HOME/Applications/CrossPet.app" ] && [ ! -d /Applications/CrossPet.app ]; then
+elif [ -d "$(app_bundle_path "$HOME/Applications")" ] && [ ! -d "$(app_bundle_path "$SYSTEM_APP_DIR")" ]; then
   DEST=$(normalize_dir "$HOME/Applications")
-elif [ -w /Applications ]; then
-  DEST=$(normalize_dir "/Applications")
+elif [ -w "$SYSTEM_APP_DIR" ]; then
+  DEST=$(normalize_dir "$SYSTEM_APP_DIR")
 else
   DEST=$(normalize_dir "$HOME/Applications")
 fi
@@ -304,10 +314,10 @@ fi
 install_app_atomically "$TMP/app/CrossPet.app" "$DEST"
 
 if ! is_custom_app_dir; then
-  for other in /Applications "$HOME/Applications"; do
+  for other in "$SYSTEM_APP_DIR" "$HOME/Applications"; do
     other_norm=$(normalize_dir "$other")
     candidate=$(app_bundle_path "$other_norm")
-    if [ "$other_norm" != "$DEST" ] && [ ! "$other_norm" -ef "$DEST" ] && { [ -d "$candidate" ] || [ -L "$candidate" ]; } && [ ! "$candidate" -ef "$TARGET_APP" ]; then
+    if ! is_same_path "$other_norm" "$DEST" && { [ -d "$candidate" ] || [ -L "$candidate" ]; } && [ ! "$candidate" -ef "$TARGET_APP" ]; then
       rm -rf "$candidate"
       echo "已删除旧位置的 $candidate"
     fi

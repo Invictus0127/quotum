@@ -1,13 +1,23 @@
 #!/usr/bin/env bash
-# 隔离脚本回归测试（零修改本机真实环境）：
+# 隔离脚本回归测试（强制双层宿主机写边界防护：PATH 级受限 wrapper + macOS sandbox-exec，100% 零宿主机副作用）：
+# - B0（四审 Blocker）：CROSSPET_SYSTEM_APP_DIR 参数化隔离、旧系统包清理、同路径（含尾斜杠/软链接）防误删、强制越界写/删拦截
 # - B1：get.sh / install.sh / update.sh / uninstall.sh 尾斜杠与软链接目录规范化 + -ef 同对象保护 + 安装后 [ -d "$TARGET_APP" ] 校验
 # - B2：uninstall.sh 与 get.sh 严格区分 pgrep 退出码 0 / 1 / >=2（stub pgrep 返回 3 时立即非 0 中止且保留应用包与 instance.lock）
 # - R1：get.sh / install.sh / update.sh 替换与回滚双重 mv 失败时如实报错并打印备份路径，绝不谎称已回滚
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+TMP_ROOT="$(mktemp -d)"
+TMP_ROOT_REAL="$(cd -P "$TMP_ROOT" && pwd -P)"
+WORK="$TMP_ROOT_REAL"
+trap '/bin/rm -rf "$TMP_ROOT_REAL"' EXIT
+
+ISOLATED_TMPDIR="$WORK/tmp"
+DEFAULT_SYSTEM_APP_DIR="$WORK/SystemApplications"
+DEFAULT_LEGACY_TMP_DIR="$WORK/tmp-crosspet"
+mkdir -p "$ISOLATED_TMPDIR" "$DEFAULT_SYSTEM_APP_DIR"
+
+export PYTHONDONTWRITEBYTECODE=1
 
 pass() { printf "PASS %s\n" "$1"; }
 fail() { printf "FAIL %s\n" "$1" >&2; exit 1; }
@@ -18,6 +28,131 @@ for s in get.sh install.sh update.sh uninstall.sh; do
 done
 pass "bash -n syntax check (get.sh / install.sh / update.sh / uninstall.sh)"
 
+# === 构造强制宿主机边界防护层（Layer 1: PATH 级受限 wrapper；Layer 2: macOS sandbox-exec 内核写隔离）===
+GUARD_BIN="$WORK/guard-bin"
+mkdir -p "$GUARD_BIN"
+
+cat > "$GUARD_BIN/_assert_in_root.py" <<'PY'
+import os
+import sys
+
+root = os.path.realpath(sys.argv[1])
+cmd = sys.argv[2]
+mode = sys.argv[3]  # "all" | "dest"
+raw_args = sys.argv[4:]
+
+def is_strictly_within(path: str, base: str) -> bool:
+    return path.startswith(base + "/")
+
+def is_at_or_within(path: str, base: str) -> bool:
+    return path == base or path.startswith(base + "/")
+
+paths = []
+end_opts = False
+for arg in raw_args:
+    if not end_opts and arg == "--":
+        end_opts = True
+        continue
+    if not end_opts and arg.startswith("-") and arg != "-":
+        continue
+    paths.append(arg)
+
+if mode == "dest":
+    targets = paths[-1:] if paths else []
+else:
+    targets = paths
+
+for raw in targets:
+    if not raw:
+        continue
+    abs_p = os.path.abspath(raw)
+    real_p = os.path.realpath(raw)
+    stripped = abs_p.rstrip("/") or "/"
+    parent_real = os.path.realpath(os.path.dirname(stripped) or "/")
+    if not (is_strictly_within(real_p, root) and is_at_or_within(parent_real, root)):
+        sys.stderr.write(
+            f"HOST_BOUNDARY_VIOLATION: {cmd} attempted to touch '{raw}' "
+            f"(resolved='{real_p}', parent='{parent_real}') outside '{root}'\n"
+        )
+        sys.exit(99)
+PY
+
+cat > "$GUARD_BIN/rm" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+/usr/bin/python3 "$GUARD_BIN/_assert_in_root.py" "$WORK" "rm" "all" "\$@"
+exec /bin/rm "\$@"
+EOF
+
+cat > "$GUARD_BIN/mv" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+/usr/bin/python3 "$GUARD_BIN/_assert_in_root.py" "$WORK" "mv" "all" "\$@"
+exec /bin/mv "\$@"
+EOF
+
+cat > "$GUARD_BIN/cp" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+/usr/bin/python3 "$GUARD_BIN/_assert_in_root.py" "$WORK" "cp" "dest" "\$@"
+exec /bin/cp "\$@"
+EOF
+
+cat > "$GUARD_BIN/mkdir" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+/usr/bin/python3 "$GUARD_BIN/_assert_in_root.py" "$WORK" "mkdir" "all" "\$@"
+exec /bin/mkdir "\$@"
+EOF
+
+cat > "$GUARD_BIN/ditto" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+/usr/bin/python3 "$GUARD_BIN/_assert_in_root.py" "$WORK" "ditto" "dest" "\$@"
+exec /usr/bin/ditto "\$@"
+EOF
+
+cat > "$GUARD_BIN/mktemp" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "\$#" -eq 1 ] && [ "\$1" = "-d" ]; then
+  exec /usr/bin/mktemp -d "$ISOLATED_TMPDIR/tmp.XXXXXXXXXX"
+fi
+exec /usr/bin/mktemp "\$@"
+EOF
+
+chmod +x "$GUARD_BIN/rm" "$GUARD_BIN/mv" "$GUARD_BIN/cp" "$GUARD_BIN/mkdir" "$GUARD_BIN/ditto" "$GUARD_BIN/mktemp"
+
+SANDBOX_PROFILE="$WORK/write-boundary.sb"
+cat > "$SANDBOX_PROFILE" <<EOF
+(version 1)
+(allow default)
+(deny file-write*)
+(allow file-write*
+  (subpath "$WORK")
+  (literal "/dev/null")
+  (literal "/dev/tty"))
+EOF
+
+USE_SANDBOX=0
+if command -v sandbox-exec >/dev/null 2>&1; then
+  if sandbox-exec -f "$SANDBOX_PROFILE" /bin/echo ok >/dev/null 2>&1; then
+    USE_SANDBOX=1
+  fi
+fi
+[ "$USE_SANDBOX" -eq 1 ] || fail "sandbox-exec write-boundary profile failed to initialize on macOS"
+
+# 统一受保护执行入口：双层防护（sandbox-exec + GUARD_BIN），强制隔离 TMPDIR / CROSSPET_SYSTEM_APP_DIR / CROSSPET_TMP_DIR
+run_guarded() {
+  local stub_dir="$1"
+  shift
+  TMPDIR="$ISOLATED_TMPDIR" \
+  CROSSPET_SYSTEM_APP_DIR="${CROSSPET_SYSTEM_APP_DIR:-$DEFAULT_SYSTEM_APP_DIR}" \
+  CROSSPET_TMP_DIR="${CROSSPET_TMP_DIR:-$DEFAULT_LEGACY_TMP_DIR}" \
+  PATH="$stub_dir:$GUARD_BIN:$PATH" \
+  sandbox-exec -f "$SANDBOX_PROFILE" "$@"
+}
+
 # 构造最小假 CrossPet.app 与发布 zip（供 get.sh / install.sh / update.sh 离线隔离测试）
 FAKE_SRC="$WORK/fake-src"
 mkdir -p "$FAKE_SRC/CrossPet.app/Contents/MacOS"
@@ -26,7 +161,7 @@ chmod +x "$FAKE_SRC/CrossPet.app/Contents/MacOS/CrossPet"
 printf 'new-version\n' > "$FAKE_SRC/CrossPet.app/Contents/marker.txt"
 (cd "$FAKE_SRC" && ditto -c -k --norsrc --noextattr --keepParent CrossPet.app "$WORK/CrossPet-macOS.zip")
 
-# 构造通用无害 stub：pgrep 默认返回 1（无运行实例）、curl 返回本地 zip、open 禁止真拉起
+# 构造通用无害 stub：pgrep 默认返回 1（无运行实例）、curl 返回本地 zip、open/defaults 禁止碰宿主机
 make_base_stubs() {
   local stub_dir="$1"
   mkdir -p "$stub_dir"
@@ -41,6 +176,10 @@ EOF
   cat > "$stub_dir/open" <<'EOF'
 #!/usr/bin/env bash
 exit 0
+EOF
+  cat > "$stub_dir/defaults" <<'EOF'
+#!/usr/bin/env bash
+exit 1
 EOF
   cat > "$stub_dir/curl" <<EOF
 #!/usr/bin/env bash
@@ -67,8 +206,106 @@ if [ -n "\$out" ] && [ "\$out" != "/dev/null" ]; then
 fi
 exit 0
 EOF
-  chmod +x "$stub_dir/pgrep" "$stub_dir/pkill" "$stub_dir/open" "$stub_dir/curl"
+  chmod +x "$stub_dir/pgrep" "$stub_dir/pkill" "$stub_dir/open" "$stub_dir/defaults" "$stub_dir/curl"
 }
+
+# === B0-0：越界防护自检（验证 PATH wrapper 与 sandbox-exec 均真实生效且绝不放行宿主机路径）===
+GUARD_SELF_STUBS="$WORK/guard-self-stubs"
+make_base_stubs "$GUARD_SELF_STUBS"
+
+rc=0
+OUT=$(run_guarded "$GUARD_SELF_STUBS" bash -c 'rm -rf /Applications/CrossPet.app' 2>&1) || rc=$?
+[ "$rc" -eq 99 ] || fail "B0-0a guarded rm did not reject /Applications/CrossPet.app (rc=$rc): $OUT"
+printf '%s' "$OUT" | grep -q "HOST_BOUNDARY_VIOLATION" || fail "B0-0a missing HOST_BOUNDARY_VIOLATION: $OUT"
+
+rc=0
+OUT=$(run_guarded "$GUARD_SELF_STUBS" bash -c "rm -rf '$WORK/../../../Applications/CrossPet.app'" 2>&1) || rc=$?
+[ "$rc" -eq 99 ] || fail "B0-0b guarded rm did not reject .. traversal (rc=$rc): $OUT"
+
+rc=0
+OUT=$(run_guarded "$GUARD_SELF_STUBS" /bin/mkdir "/tmp/crosspet-sandbox-escape-$$" 2>&1) || rc=$?
+[ "$rc" -ne 0 ] || fail "B0-0c sandbox-exec failed to block direct /bin/mkdir outside TMP_ROOT"
+[ ! -e "/tmp/crosspet-sandbox-escape-$$" ] || fail "B0-0c direct /bin/mkdir created file on host"
+
+# 模拟漏设/错设 CROSSPET_SYSTEM_APP_DIR=/Applications 且命中系统目录写入时，强制捕获并失败
+MISCFG_HOME="$WORK/b0-miscfg-home"
+mkdir -p "$MISCFG_HOME/Applications"
+rc=0
+OUT=$(HOME="$MISCFG_HOME" CROSSPET_SYSTEM_APP_DIR="/Applications" CROSSPET_PREFER_DIR="/Applications" CROSSPET_NO_OPEN=1 run_guarded "$GUARD_SELF_STUBS" bash "$ROOT/get.sh" 2>&1) || rc=$?
+[ "$rc" -ne 0 ] || fail "B0-0d misconfigured /Applications target was NOT caught by host boundary guard"
+printf '%s' "$OUT" | grep -q "HOST_BOUNDARY_VIOLATION" || fail "B0-0d expected HOST_BOUNDARY_VIOLATION, got: $OUT"
+pass "B0-0 host write boundary guard (PATH wrapper + sandbox-exec) catches /Applications and .. escape attempts"
+
+# === B0-1：对照用例 ① —— CROSSPET_SYSTEM_APP_DIR/CrossPet.app 存在旧包时，装入默认用户目录后旧包被正常清理 ===
+B0_CLEAN_HOME="$WORK/b0-clean-home"
+B0_CLEAN_SYS="$WORK/b0-clean-sysapps"
+B0_STUBS="$WORK/b0-stubs"
+mkdir -p "$B0_CLEAN_HOME/Applications" "$B0_CLEAN_SYS/CrossPet.app/Contents"
+printf 'old-system-bundle\n' > "$B0_CLEAN_SYS/CrossPet.app/Contents/marker.txt"
+make_base_stubs "$B0_STUBS"
+
+OUT=$(HOME="$B0_CLEAN_HOME" CROSSPET_SYSTEM_APP_DIR="$B0_CLEAN_SYS" CROSSPET_APP_DIR="$B0_CLEAN_HOME/Applications" CROSSPET_NO_OPEN=1 run_guarded "$B0_STUBS" bash "$ROOT/get.sh" 2>&1) || {
+  echo "$OUT" >&2
+  fail "B0-1 get.sh user-dir install with old system bundle failed"
+}
+[ -d "$B0_CLEAN_HOME/Applications/CrossPet.app" ] || fail "B0-1 user-dir target app missing"
+[ "$(cat "$B0_CLEAN_HOME/Applications/CrossPet.app/Contents/marker.txt")" = "new-version" ] || fail "B0-1 user-dir target marker mismatch"
+[ ! -e "$B0_CLEAN_SYS/CrossPet.app" ] || fail "B0-1 old bundle in CROSSPET_SYSTEM_APP_DIR was NOT cleaned up"
+printf '%s' "$OUT" | grep -q "已删除旧位置的" || fail "B0-1 expected cleanup log message: $OUT"
+pass "B0-1 get.sh cleans up old CROSSPET_SYSTEM_APP_DIR/CrossPet.app after installing into user Applications"
+
+# === B0-2：对照用例 ② —— CROSSPET_SYSTEM_APP_DIR 与目标安装目录为同一路径（尾斜杠 + 软链接）时，目标新包绝不被误删 ===
+# 2a: 同路径 + 尾斜杠
+B0_SAME_HOME="$WORK/b0-same-home"
+B0_SAME_SYS="$WORK/b0-same-sysapps"
+mkdir -p "$B0_SAME_HOME/Applications" "$B0_SAME_SYS"
+OUT=$(HOME="$B0_SAME_HOME" CROSSPET_SYSTEM_APP_DIR="$B0_SAME_SYS/" CROSSPET_APP_DIR="$B0_SAME_SYS///" CROSSPET_NO_OPEN=1 run_guarded "$B0_STUBS" bash "$ROOT/get.sh" 2>&1) || {
+  echo "$OUT" >&2
+  fail "B0-2a get.sh same system/target dir with trailing slashes failed"
+}
+[ -d "$B0_SAME_SYS/CrossPet.app" ] || fail "B0-2a target app was mistakenly deleted when SYSTEM_APP_DIR == TARGET"
+[ "$(cat "$B0_SAME_SYS/CrossPet.app/Contents/marker.txt")" = "new-version" ] || fail "B0-2a marker mismatch"
+if printf '%s' "$OUT" | grep -q "已删除旧位置的"; then
+  fail "B0-2a should not attempt old-location deletion when SYSTEM_APP_DIR == TARGET: $OUT"
+fi
+
+# 2b: CROSSPET_SYSTEM_APP_DIR 通过软链接指向 $HOME/Applications（带尾斜杠）
+B0_SYMLINK_HOME="$WORK/b0-symlink-home"
+mkdir -p "$B0_SYMLINK_HOME/Applications"
+ln -s "$B0_SYMLINK_HOME/Applications" "$WORK/b0-sys-link"
+OUT=$(HOME="$B0_SYMLINK_HOME" CROSSPET_SYSTEM_APP_DIR="$WORK/b0-sys-link/" CROSSPET_APP_DIR="$B0_SYMLINK_HOME/Applications/" CROSSPET_NO_OPEN=1 run_guarded "$B0_STUBS" bash "$ROOT/get.sh" 2>&1) || {
+  echo "$OUT" >&2
+  fail "B0-2b get.sh symlinked SYSTEM_APP_DIR -> user Applications failed"
+}
+[ -d "$B0_SYMLINK_HOME/Applications/CrossPet.app" ] || fail "B0-2b target app deleted when SYSTEM_APP_DIR symlinked to target"
+[ "$(cat "$B0_SYMLINK_HOME/Applications/CrossPet.app/Contents/marker.txt")" = "new-version" ] || fail "B0-2b marker mismatch"
+if printf '%s' "$OUT" | grep -q "已删除旧位置的"; then
+  fail "B0-2b should not delete target when SYSTEM_APP_DIR is a symlink to target: $OUT"
+fi
+pass "B0-2 get.sh preserves target app when CROSSPET_SYSTEM_APP_DIR matches target (trailing slashes & symlink)"
+
+# === B0-3：uninstall.sh 与 get.sh uninstall 在隔离 CROSSPET_SYSTEM_APP_DIR 下完整卸载 ===
+for umode in uninstall-sh get-sh-uninstall; do
+  B0_UN_HOME="$WORK/b0-un-$umode-home"
+  B0_UN_SYS="$WORK/b0-un-$umode-sys"
+  mkdir -p "$B0_UN_HOME/Applications/CrossPet.app/Contents" "$B0_UN_SYS/CrossPet.app/Contents" "$B0_UN_HOME/Library/Application Support/CrossPet"
+  printf 'lock\n' > "$B0_UN_HOME/Library/Application Support/CrossPet/instance.lock"
+  if [ "$umode" = "uninstall-sh" ]; then
+    OUT=$(HOME="$B0_UN_HOME" CROSSPET_SYSTEM_APP_DIR="$B0_UN_SYS" CROSSPET_PURGE_DATA=0 run_guarded "$B0_STUBS" bash "$ROOT/uninstall.sh" 2>&1) || {
+      echo "$OUT" >&2
+      fail "B0-3 ($umode) failed"
+    }
+  else
+    OUT=$(HOME="$B0_UN_HOME" CROSSPET_SYSTEM_APP_DIR="$B0_UN_SYS" CROSSPET_PURGE_DATA=0 run_guarded "$B0_STUBS" bash "$ROOT/get.sh" uninstall 2>&1) || {
+      echo "$OUT" >&2
+      fail "B0-3 ($umode) failed"
+    }
+  fi
+  [ ! -e "$B0_UN_HOME/Applications/CrossPet.app" ] || fail "B0-3 ($umode) user app not removed"
+  [ ! -e "$B0_UN_SYS/CrossPet.app" ] || fail "B0-3 ($umode) isolated system app not removed"
+  [ ! -e "$B0_UN_HOME/Library/Application Support/CrossPet/instance.lock" ] || fail "B0-3 ($umode) instance.lock not removed"
+done
+pass "B0-3 uninstall.sh & get.sh uninstall remove isolated CROSSPET_SYSTEM_APP_DIR and user app cleanly"
 
 # === B1-1：get.sh 带尾斜杠 CROSSPET_APP_DIR="$TMP_HOME/Applications/" 防误删 + 无多余斜杠 ===
 B1_HOME="$WORK/b1-trailing-home"
@@ -76,7 +313,7 @@ B1_STUBS="$WORK/b1-stubs"
 mkdir -p "$B1_HOME/Applications"
 make_base_stubs "$B1_STUBS"
 
-OUT=$(HOME="$B1_HOME" CROSSPET_APP_DIR="$B1_HOME/Applications/" CROSSPET_NO_OPEN=1 PATH="$B1_STUBS:$PATH" bash "$ROOT/get.sh" 2>&1) || {
+OUT=$(HOME="$B1_HOME" CROSSPET_APP_DIR="$B1_HOME/Applications/" CROSSPET_NO_OPEN=1 run_guarded "$B1_STUBS" bash "$ROOT/get.sh" 2>&1) || {
   echo "$OUT" >&2
   fail "B1-1 get.sh with trailing slash failed"
 }
@@ -92,7 +329,7 @@ B1_LINK_HOME="$WORK/b1-symlink-home"
 mkdir -p "$B1_LINK_HOME/Applications"
 ln -s "$B1_LINK_HOME/Applications" "$B1_LINK_HOME/AppsAlias"
 
-OUT=$(HOME="$B1_LINK_HOME" CROSSPET_APP_DIR="$B1_LINK_HOME/AppsAlias/" CROSSPET_NO_OPEN=1 PATH="$B1_STUBS:$PATH" bash "$ROOT/get.sh" 2>&1) || {
+OUT=$(HOME="$B1_LINK_HOME" CROSSPET_APP_DIR="$B1_LINK_HOME/AppsAlias/" CROSSPET_NO_OPEN=1 run_guarded "$B1_STUBS" bash "$ROOT/get.sh" 2>&1) || {
   echo "$OUT" >&2
   fail "B1-2 get.sh with symlink alias failed"
 }
@@ -104,7 +341,7 @@ pass "B1-2 get.sh symlink alias CROSSPET_APP_DIR preserves installed app via can
 # === B1-3：get.sh 尚未创建的带多重尾斜杠自定义目录规范化 ===
 B1_NEW_HOME="$WORK/b1-newdir-home"
 mkdir -p "$B1_NEW_HOME"
-OUT=$(HOME="$B1_NEW_HOME" CROSSPET_APP_DIR="$B1_NEW_HOME/Custom/Sub///" CROSSPET_NO_OPEN=1 PATH="$B1_STUBS:$PATH" bash "$ROOT/get.sh" 2>&1) || {
+OUT=$(HOME="$B1_NEW_HOME" CROSSPET_APP_DIR="$B1_NEW_HOME/Custom/Sub///" CROSSPET_NO_OPEN=1 run_guarded "$B1_STUBS" bash "$ROOT/get.sh" 2>&1) || {
   echo "$OUT" >&2
   fail "B1-3 get.sh non-existent custom dir with trailing slashes failed"
 }
@@ -131,13 +368,13 @@ EOF
   rc=0
   case "$mode" in
     uninstall-sh)
-      OUT=$(HOME="$B2_HOME" CROSSPET_PURGE_DATA=0 PATH="$B2_STUBS:$PATH" bash "$ROOT/uninstall.sh" 2>&1) || rc=$?
+      OUT=$(HOME="$B2_HOME" CROSSPET_PURGE_DATA=0 run_guarded "$B2_STUBS" bash "$ROOT/uninstall.sh" 2>&1) || rc=$?
       ;;
     get-sh-uninstall)
-      OUT=$(HOME="$B2_HOME" CROSSPET_PURGE_DATA=0 PATH="$B2_STUBS:$PATH" bash "$ROOT/get.sh" uninstall 2>&1) || rc=$?
+      OUT=$(HOME="$B2_HOME" CROSSPET_PURGE_DATA=0 run_guarded "$B2_STUBS" bash "$ROOT/get.sh" uninstall 2>&1) || rc=$?
       ;;
     get-sh-install)
-      OUT=$(HOME="$B2_HOME" CROSSPET_APP_DIR="$B2_HOME/Applications" CROSSPET_NO_OPEN=1 PATH="$B2_STUBS:$PATH" bash "$ROOT/get.sh" install 2>&1) || rc=$?
+      OUT=$(HOME="$B2_HOME" CROSSPET_APP_DIR="$B2_HOME/Applications" CROSSPET_NO_OPEN=1 run_guarded "$B2_STUBS" bash "$ROOT/get.sh" install 2>&1) || rc=$?
       ;;
   esac
 
@@ -170,7 +407,7 @@ EOF
 chmod +x "$B2_POLL_STUBS/pgrep"
 
 rc=0
-OUT=$(HOME="$B2_POLL_HOME" CROSSPET_PURGE_DATA=0 PATH="$B2_POLL_STUBS:$PATH" bash "$ROOT/uninstall.sh" 2>&1) || rc=$?
+OUT=$(HOME="$B2_POLL_HOME" CROSSPET_PURGE_DATA=0 run_guarded "$B2_POLL_STUBS" bash "$ROOT/uninstall.sh" 2>&1) || rc=$?
 [ "$rc" -ne 0 ] || fail "B2-3 poll pgrep=3 expected non-zero exit"
 [ -f "$B2_POLL_HOME/Applications/CrossPet.app/Contents/keep.txt" ] || fail "B2-3 app deleted after poll pgrep=3"
 [ -f "$B2_POLL_HOME/Library/Application Support/CrossPet/instance.lock" ] || fail "B2-3 lock deleted after poll pgrep=3"
@@ -190,6 +427,18 @@ ditto "$FAKE_SRC/CrossPet.app" build/CrossPet.app
 EOF
 chmod +x "$FAKE_REPO/app/build.sh"
 
+# 补充验证 update.sh 在仅存在 CROSSPET_SYSTEM_APP_DIR/CrossPet.app 时自动命中系统目录更新
+B0_UPD_HOME="$WORK/b0-upd-home"
+B0_UPD_SYS="$WORK/b0-upd-sys"
+mkdir -p "$B0_UPD_HOME/Applications" "$B0_UPD_SYS/CrossPet.app/Contents"
+printf 'old-sys\n' > "$B0_UPD_SYS/CrossPet.app/Contents/marker.txt"
+OUT=$(HOME="$B0_UPD_HOME" CROSSPET_SYSTEM_APP_DIR="$B0_UPD_SYS" CROSSPET_NO_OPEN=1 CROSSPET_SKIP_PULL=1 run_guarded "$B0_STUBS" bash "$FAKE_REPO/update.sh" 2>&1) || {
+  echo "$OUT" >&2
+  fail "B0-4 update.sh targeting isolated CROSSPET_SYSTEM_APP_DIR failed"
+}
+[ "$(cat "$B0_UPD_SYS/CrossPet.app/Contents/marker.txt")" = "new-version" ] || fail "B0-4 update.sh did not update isolated system app"
+pass "B0-4 update.sh respects CROSSPET_SYSTEM_APP_DIR when existing app lives in system dir"
+
 run_r1_double_mv_fail() {
   local label="$1"
   local script_cmd="$2"
@@ -206,14 +455,14 @@ n=\$(cat "$r1_count")
 n=\$((n + 1))
 printf '%s\n' "\$n" > "$r1_count"
 if [ "\$n" -eq 1 ]; then
-  exec /bin/mv "\$@"
+  exec "$GUARD_BIN/mv" "\$@"
 fi
 exit 1
 EOF
   chmod +x "$r1_stubs/mv"
 
   local rc=0 out=""
-  out=$(HOME="$r1_home" CROSSPET_APP_DIR="$r1_home/Applications/" CROSSPET_NO_OPEN=1 CROSSPET_SKIP_PULL=1 PATH="$r1_stubs:$PATH" bash -c "$script_cmd" 2>&1) || rc=$?
+  out=$(HOME="$r1_home" CROSSPET_APP_DIR="$r1_home/Applications/" CROSSPET_NO_OPEN=1 CROSSPET_SKIP_PULL=1 run_guarded "$r1_stubs" bash -c "$script_cmd" 2>&1) || rc=$?
   [ "$rc" -ne 0 ] || fail "R1 double-mv ($label) expected non-zero exit"
   if printf '%s' "$out" | grep -q "已回滚"; then
     fail "R1 double-mv ($label) lied about rollback succeeding: $out"
@@ -246,12 +495,12 @@ printf '%s\n' "\$n" > "$R1_OK_COUNT"
 if [ "\$n" -eq 2 ]; then
   exit 1
 fi
-exec /bin/mv "\$@"
+exec "$GUARD_BIN/mv" "\$@"
 EOF
 chmod +x "$R1_OK_STUBS/mv"
 
 rc=0
-OUT=$(HOME="$R1_OK_HOME" CROSSPET_APP_DIR="$R1_OK_HOME/Applications/" CROSSPET_NO_OPEN=1 PATH="$R1_OK_STUBS:$PATH" bash "$ROOT/get.sh" 2>&1) || rc=$?
+OUT=$(HOME="$R1_OK_HOME" CROSSPET_APP_DIR="$R1_OK_HOME/Applications/" CROSSPET_NO_OPEN=1 run_guarded "$R1_OK_STUBS" bash "$ROOT/get.sh" 2>&1) || rc=$?
 [ "$rc" -ne 0 ] || fail "R1 single-mv rollback expected non-zero exit"
 printf '%s' "$OUT" | grep -q "已回滚恢复原有应用" || fail "R1 single-mv rollback missing rollback confirmation: $OUT"
 [ -f "$R1_OK_HOME/Applications/CrossPet.app/Contents/marker.txt" ] || fail "R1 single-mv rollback target missing"

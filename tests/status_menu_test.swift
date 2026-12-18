@@ -2484,5 +2484,244 @@ struct StatusMenuTest {
         precondition(restartedSub2App.menuQuotaReadings[.codexWeekly] == nil,
                      "switching to 5h-only account 303 must clear account 202's 7d in-memory reading")
         precondition(MenuQuotaWindow.codexFiveHour.percent(for: restartedSub2App.menuQuotaReadings[.codexFiveHour], now: now) == 70)
+
+        checkFourthAuditPrecisionAndAnonymousSub2()
+    }
+
+    /// 四审 2 项窄边界风险专项回归测试：
+    /// 1. strictPositiveInt 高精度十进制小数（10080.0000000000000001 / 300.0000000000000001）实时 + v2 缓存双路径防 Double 舍入进入固定槽位
+    /// 2. 已有 accountId（内存或持久化）时严格拒收匿名 4 列结果（单窗/双窗），绝不混拼污染原账号双窗缓存
+    @MainActor
+    static func checkFourthAuditPrecisionAndAnonymousSub2() {
+        let now = Date()
+
+        // === 1. 高精度十进制小数防 IEEE-754 Double 精度丢失进入固定槽位 ===
+        let hiPrecJson = Data(#"""
+        {
+          "one": 1,
+          "fiveExact": 300,
+          "weekExact": 10080,
+          "t": true,
+          "f": false,
+          "fiveHiPrec": 300.0000000000000001,
+          "weekHiPrec": 10080.0000000000000001,
+          "verHiPrec": 2.0000000000000000001
+        }
+        """#.utf8)
+        let hiPrecObj = try! JSONSerialization.jsonObject(with: hiPrecJson) as! [String: Any]
+        precondition(hiPrecObj["fiveHiPrec"] is NSDecimalNumber)
+        precondition(hiPrecObj["weekHiPrec"] is NSDecimalNumber)
+        precondition(hiPrecObj["verHiPrec"] is NSDecimalNumber)
+        precondition(CodexQuotaSource.strictPositiveInt(hiPrecObj["one"]) == 1)
+        precondition(CodexQuotaSource.strictPositiveInt(hiPrecObj["fiveExact"]) == 300)
+        precondition(CodexQuotaSource.strictPositiveInt(hiPrecObj["weekExact"]) == 10080)
+        precondition(CodexQuotaSource.strictPositiveInt(hiPrecObj["t"]) == nil)
+        precondition(CodexQuotaSource.strictPositiveInt(hiPrecObj["f"]) == nil)
+        precondition(CodexQuotaSource.strictPositiveInt(hiPrecObj["fiveHiPrec"]) == nil,
+                     "300.0000000000000001 must return nil instead of rounding via Double to 300")
+        precondition(CodexQuotaSource.strictPositiveInt(hiPrecObj["weekHiPrec"]) == nil,
+                     "10080.0000000000000001 must return nil instead of rounding via Double to 10080")
+        precondition(CodexQuotaSource.strictPositiveInt(hiPrecObj["verHiPrec"]) == nil,
+                     "2.0000000000000000001 must return nil")
+        precondition(CodexQuotaSource.strictPositiveInt(Decimal(string: "10080.0000000000000001")!) == nil)
+        precondition(CodexQuotaSource.strictPositiveInt(Decimal(string: "300.0000000000000001")!) == nil)
+        precondition(CodexQuotaSource.strictPositiveInt(Decimal(string: "10080")!) == 10080)
+        precondition(CodexQuotaSource.strictPositiveInt(NSDecimalNumber(string: "10080.0000000000000001")) == nil)
+        precondition(CodexQuotaSource.strictPositiveInt(NSDecimalNumber(string: "300.0000000000000001")) == nil)
+        precondition(CodexQuotaSource.strictPositiveInt(NSDecimalNumber(string: "300")) == 300)
+        precondition(CodexQuotaSource.strictPositiveInt(NSDecimalNumber.notANumber) == nil)
+
+        // 1a. 实时 JSON 解析 + applyCodex + 状态栏周百分比路径
+        let hiPrecLiveData = Data(#"""
+        {
+          "primary": { "windowDurationMins": 300.0000000000000001, "usedPercent": 18, "resetsAt": \#(now.addingTimeInterval(3600).timeIntervalSince1970) },
+          "secondary": { "windowDurationMins": 10080.0000000000000001, "usedPercent": 42, "resetsAt": \#(now.addingTimeInterval(86400).timeIntervalSince1970) }
+        }
+        """#.utf8)
+        let hiPrecRateLimits = try! JSONSerialization.jsonObject(with: hiPrecLiveData) as! [String: Any]
+        let hiPrecExtracted = CodexQuotaSource.extractWindows(from: hiPrecRateLimits)
+        precondition(hiPrecExtracted.fiveHour == nil, "300.0000000000000001 must NEVER enter fiveHour fixed slot")
+        precondition(hiPrecExtracted.weekly == nil, "10080.0000000000000001 must NEVER enter weekly fixed slot")
+        precondition(hiPrecExtracted.others.count == 2)
+        precondition(hiPrecExtracted.others.allSatisfy { $0.windowDurationMins == nil && $0.displayTitle == "GPT 当前周期" })
+        let hiPrecBrief = CodexQuotaSource.brief(hiPrecRateLimits)
+        precondition(!hiPrecBrief.contains("5 小时") && !hiPrecBrief.contains("本周") && hiPrecBrief.contains("当前周期"),
+                     "brief must not classify high-precision decimals as 5h/weekly, got: \(hiPrecBrief)")
+
+        defaults.setVolatileDomain(["agyQuota": false, "gptQuota": true, "gptQuotaSourceMode": "codex"],
+                                   forName: UserDefaults.argumentDomain)
+        let hiPrecApp = App()
+        hiPrecApp.applyCodex(rateLimits: hiPrecRateLimits, error: nil, ms: 20, gen: hiPrecApp.codexRequestGen, now: now)
+        precondition(hiPrecApp.menuQuotaReadings[.codexFiveHour] == nil)
+        precondition(hiPrecApp.menuQuotaReadings[.codexWeekly] == nil)
+        precondition(hiPrecApp.codexExtraReadings.count == 2 && hiPrecApp.codexExtraReadings.allSatisfy { $0.durationMins == nil })
+        let hiPrecBarItems = MenuQuotaWindow.statusBarItems(readings: hiPrecApp.menuQuotaReadings, enabled: [.codexFiveHour, .codexWeekly], now: now)
+        precondition(hiPrecBarItems.first(where: { $0.provider == .gpt })?.percent == nil,
+                     "10080.0000000000000001 must NOT leak into status bar weekly percent")
+
+        // 1b. v2 缓存恢复路径（loadCachedState + restoreCachedGptQuota + 状态栏）
+        let hiPrecSuite = "io.github.crosspet.test.hiprec.\(UUID().uuidString)"
+        guard let hiPrecStore = UserDefaults(suiteName: hiPrecSuite) else {
+            fatalError("failed to create hiPrecStore")
+        }
+        defer { hiPrecStore.removePersistentDomain(forName: hiPrecSuite) }
+
+        let hiPrecV2Json = Data(#"""
+        {
+          "version": 2,
+          "windows": {
+            "fiveHour": { "remaining": 0.85, "sampledAt": \#(now.addingTimeInterval(-30).timeIntervalSince1970), "windowDurationMins": 300.0000000000000001 },
+            "weekly": { "remaining": 0.55, "sampledAt": \#(now.addingTimeInterval(-30).timeIntervalSince1970), "windowDurationMins": 10080.0000000000000001 }
+          },
+          "others": [
+            { "remaining": 0.72, "sampledAt": \#(now.addingTimeInterval(-30).timeIntervalSince1970), "windowDurationMins": 10080.0000000000000001 }
+          ]
+        }
+        """#.utf8)
+        hiPrecStore.set(hiPrecV2Json, forKey: CodexQuotaSource.cacheDefaultsKey)
+        let hiPrecLoaded = CodexQuotaSource.loadCachedState(store: hiPrecStore, now: now)
+        precondition(hiPrecLoaded.windows.isEmpty, "v2 cache with 300.0000000000000001/10080.0000000000000001 must NEVER restore into fixed slots")
+        precondition(hiPrecLoaded.extras.count == 1 && hiPrecLoaded.extras[0].durationMins == nil && hiPrecLoaded.extras[0].title == "GPT 当前周期")
+
+        hiPrecStore.set(true, forKey: "gptQuota")
+        hiPrecStore.set("codex", forKey: "gptQuotaSourceMode")
+        let hiPrecRestoreApp = App()
+        hiPrecRestoreApp.restoreCachedGptQuota(now: now, store: hiPrecStore)
+        precondition(hiPrecRestoreApp.menuQuotaReadings[.codexFiveHour] == nil)
+        precondition(hiPrecRestoreApp.menuQuotaReadings[.codexWeekly] == nil)
+        let hiPrecRestoreBar = MenuQuotaWindow.statusBarItems(readings: hiPrecRestoreApp.menuQuotaReadings, enabled: [.codexFiveHour, .codexWeekly], now: now)
+        precondition(hiPrecRestoreBar.first(where: { $0.provider == .gpt })?.percent == nil)
+
+        let hiPrecVerV2Json = Data(#"""
+        {
+          "version": 2.0000000000000000001,
+          "windows": {
+            "weekly": { "remaining": 0.6, "sampledAt": \#(now.addingTimeInterval(-30).timeIntervalSince1970), "windowDurationMins": 10080 }
+          }
+        }
+        """#.utf8)
+        hiPrecStore.set(hiPrecVerV2Json, forKey: CodexQuotaSource.cacheDefaultsKey)
+        let hiPrecVerLoaded = CodexQuotaSource.loadCachedState(store: hiPrecStore, now: now)
+        precondition(hiPrecVerLoaded.windows.isEmpty && hiPrecVerLoaded.extras.isEmpty,
+                     "v2 cache with version 2.0000000000000000001 must be rejected")
+
+        // === 2. 已有 accountId="42" 时严格拒收匿名 4 列结果（单窗 & 双窗，覆盖内存态 + 重启恢复态 + 重启冷态仅持久化） ===
+        let anonHost = "sub2-anon-guard.example"
+        let anonScope = App.sub2CacheScope(host: anonHost, port: nil, user: nil)
+        let fiveKey = "sub2FiveHourVerified." + anonScope
+        let weekKey = "sub2WeeklyVerified." + anonScope
+        let accountKey = "sub2AccountId." + anonScope
+        defer {
+            defaults.removeObject(forKey: fiveKey)
+            defaults.removeObject(forKey: weekKey)
+            defaults.removeObject(forKey: accountKey)
+            defaults.removeObject(forKey: "sub2QuotaHost")
+            defaults.removeObject(forKey: "sub2QuotaPort")
+            defaults.removeObject(forKey: "sub2QuotaUser")
+        }
+        defaults.removeObject(forKey: fiveKey)
+        defaults.removeObject(forKey: weekKey)
+        defaults.removeObject(forKey: accountKey)
+        defaults.setVolatileDomain(["agyQuota": false, "gptQuota": true, "gptQuotaSourceMode": "sub2"],
+                                   forName: UserDefaults.argumentDomain)
+        defaults.set(anonHost, forKey: "sub2QuotaHost")
+        defaults.removeObject(forKey: "sub2QuotaPort")
+        defaults.removeObject(forKey: "sub2QuotaUser")
+
+        let t0 = now.addingTimeInterval(-180).timeIntervalSince1970
+        let t1 = now.addingTimeInterval(-120).timeIntervalSince1970
+        let t2 = now.addingTimeInterval(-60).timeIntervalSince1970
+        let t3 = now.addingTimeInterval(-30).timeIntervalSince1970
+        let t4 = now.addingTimeInterval(-10).timeIntervalSince1970
+        let r5 = now.addingTimeInterval(3600).timeIntervalSince1970
+        let r7 = now.addingTimeInterval(86400).timeIntervalSince1970
+
+        let app42 = App()
+        // 2a. 账号 42 建立双窗缓存（5h 用 25% 剩 75%，7d 用 35% 剩 65%）
+        let snap42 = Sub2QuotaSnapshot(
+            fiveHour: Sub2WeeklyQuota(row: "25|\(t0)|\(r5)")!,
+            weekly: Sub2WeeklyQuota(row: "35|\(t0)|\(r7)")!,
+            accountId: "42"
+        )
+        app42.applySub2QuotaResult(
+            Sub2FetchResult(snapshot: snap42, errorKind: nil),
+            host: anonHost, port: nil, user: nil, gen: app42.codexRequestGen, now: now
+        )
+        precondition(app42.sub2ActiveAccountId[anonScope] == "42")
+        precondition(defaults.string(forKey: accountKey) == "42")
+        let savedFive42 = defaults.string(forKey: fiveKey)!
+        let savedWeek42 = defaults.string(forKey: weekKey)!
+        precondition(MenuQuotaWindow.codexFiveHour.percent(for: app42.menuQuotaReadings[.codexFiveHour], now: now) == 75)
+        precondition(MenuQuotaWindow.codexWeekly.percent(for: app42.menuQuotaReadings[.codexWeekly], now: now) == 65)
+
+        // 2b. 内存态收到匿名 4 列单窗（仅 5h 用 90%）-> 拒收，账号 42 双窗与缓存均不被污染
+        let anonFiveOnly = Sub2WeeklyQuota.parseWindows(output: "300|90|\(t1)|\(r5)\n")!
+        precondition(anonFiveOnly.accountId == nil && anonFiveOnly.fiveHour?.used == 90 && anonFiveOnly.weekly == nil)
+        app42.applySub2QuotaResult(
+            Sub2FetchResult(snapshot: anonFiveOnly, errorKind: nil),
+            host: anonHost, port: nil, user: nil, gen: app42.codexRequestGen, now: now
+        )
+        precondition(app42.sub2ActiveAccountId[anonScope] == "42")
+        precondition(defaults.string(forKey: accountKey) == "42")
+        precondition(defaults.string(forKey: fiveKey) == savedFive42, "anonymous 5h must NOT overwrite account 42's 5h cache")
+        precondition(defaults.string(forKey: weekKey) == savedWeek42)
+        precondition(MenuQuotaWindow.codexFiveHour.percent(for: app42.menuQuotaReadings[.codexFiveHour], now: now) == 75)
+        precondition(MenuQuotaWindow.codexWeekly.percent(for: app42.menuQuotaReadings[.codexWeekly], now: now) == 65)
+        if case .failed = app42.gptSyncState { } else { preconditionFailure("anonymous 4-col when accountId active must fail sync state") }
+
+        // 2c. 内存态收到匿名 4 列双窗（5h 用 88%，7d 用 92%）-> 同样整体拒收，账号 42 不被覆盖
+        let anonBoth = Sub2WeeklyQuota.parseWindows(output: "300|88|\(t2)|\(r5)\n10080|92|\(t2)|\(r7)\n")!
+        precondition(anonBoth.accountId == nil)
+        app42.applySub2QuotaResult(
+            Sub2FetchResult(snapshot: anonBoth, errorKind: nil),
+            host: anonHost, port: nil, user: nil, gen: app42.codexRequestGen, now: now
+        )
+        precondition(defaults.string(forKey: fiveKey) == savedFive42)
+        precondition(defaults.string(forKey: weekKey) == savedWeek42)
+        precondition(MenuQuotaWindow.codexFiveHour.percent(for: app42.menuQuotaReadings[.codexFiveHour], now: now) == 75)
+        precondition(MenuQuotaWindow.codexWeekly.percent(for: app42.menuQuotaReadings[.codexWeekly], now: now) == 65)
+
+        // 2d. 重启后经 restoreCachedGptQuota 恢复持久化态 -> 收到匿名 4 列单窗（7d 用 95%）-> 同样拒收不混拼
+        let restartedApp = App()
+        restartedApp.restoreCachedGptQuota(now: now, store: defaults)
+        precondition(restartedApp.sub2ActiveAccountId[anonScope] == "42")
+        let anonWeekOnly = Sub2WeeklyQuota.parseWindows(output: "10080|95|\(t3)|\(r7)\n")!
+        precondition(anonWeekOnly.accountId == nil && anonWeekOnly.fiveHour == nil && anonWeekOnly.weekly?.used == 95)
+        restartedApp.applySub2QuotaResult(
+            Sub2FetchResult(snapshot: anonWeekOnly, errorKind: nil),
+            host: anonHost, port: nil, user: nil, gen: restartedApp.codexRequestGen, now: now
+        )
+        precondition(restartedApp.sub2ActiveAccountId[anonScope] == "42")
+        precondition(defaults.string(forKey: fiveKey) == savedFive42)
+        precondition(defaults.string(forKey: weekKey) == savedWeek42, "restarted app must reject anonymous 7d overwrite")
+        precondition(MenuQuotaWindow.codexFiveHour.percent(for: restartedApp.menuQuotaReadings[.codexFiveHour], now: now) == 75)
+        precondition(MenuQuotaWindow.codexWeekly.percent(for: restartedApp.menuQuotaReadings[.codexWeekly], now: now) == 65)
+
+        // 2e. 重启冷态（未调用 restoreCachedGptQuota，内存 sub2ActiveAccountId 为空，仅持久化 sub2AccountId.<scope> == "42"）-> 同样必须拒收匿名 4 列！
+        let coldApp = App()
+        precondition(coldApp.sub2ActiveAccountId[anonScope] == nil)
+        coldApp.applySub2QuotaResult(
+            Sub2FetchResult(snapshot: anonWeekOnly, errorKind: nil),
+            host: anonHost, port: nil, user: nil, gen: coldApp.codexRequestGen, now: now
+        )
+        precondition(coldApp.sub2ActiveAccountId[anonScope] == "42", "cold app must hydrate persisted accountId before evaluating anonymous incoming")
+        precondition(defaults.string(forKey: fiveKey) == savedFive42)
+        precondition(defaults.string(forKey: weekKey) == savedWeek42, "cold app with persisted accountId must reject anonymous 4-col mix")
+        precondition(MenuQuotaWindow.codexFiveHour.percent(for: coldApp.menuQuotaReadings[.codexFiveHour], now: now) == 75)
+        precondition(MenuQuotaWindow.codexWeekly.percent(for: coldApp.menuQuotaReadings[.codexWeekly], now: now) == 65)
+
+        // 2f. 正向对照：带同一 accountId="42" 的合法单窗更新（7d 用 38% 剩 62%）正常采纳且保留同号 5h
+        let valid42Update = Sub2QuotaSnapshot(
+            fiveHour: nil,
+            weekly: Sub2WeeklyQuota(row: "38|\(t4)|\(r7)")!,
+            accountId: "42"
+        )
+        coldApp.applySub2QuotaResult(
+            Sub2FetchResult(snapshot: valid42Update, errorKind: nil),
+            host: anonHost, port: nil, user: nil, gen: coldApp.codexRequestGen, now: now
+        )
+        precondition(coldApp.gptSyncState == .ok)
+        precondition(MenuQuotaWindow.codexFiveHour.percent(for: coldApp.menuQuotaReadings[.codexFiveHour], now: now) == 75)
+        precondition(MenuQuotaWindow.codexWeekly.percent(for: coldApp.menuQuotaReadings[.codexWeekly], now: now) == 62)
     }
 }

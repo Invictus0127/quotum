@@ -428,8 +428,9 @@ struct Sub2WeeklyQuota: Equatable {
 
     /// 解析 `minutes|used|sampled|reset[|accountId]` 多行查询结果，5 小时（300）与本周（10080）彼此独立解析：
     /// - 单行异常、过期（`reset < sampled`）或重复仅使对应窗口失效，绝不吞掉另一正常窗口；
-    /// - 若包含第 5 列非敏感数字账号 `id`，仅接受纯数字；若同一快照内多行账号 `id` 不一致则整体拒收以防跨号混拼。
-    static func parseWindows(output: String) -> Sub2QuotaSnapshot? {
+    /// - 若包含第 5 列非敏感数字账号 `id`，仅接受纯数字；若同一快照内多行账号 `id` 不一致则整体拒收以防跨号混拼；
+    /// - 当 `requireAccountId == true` 时（例如 `querySQL` 固定输出 5 列场景），严格拒收无 `accountId` 的匿名 4 列结果。
+    static func parseWindows(output: String, requireAccountId: Bool = false) -> Sub2QuotaSnapshot? {
         let lines = output.split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
@@ -449,6 +450,7 @@ struct Sub2WeeklyQuota: Equatable {
                 guard let aid = validatedAccountId(String(fields[4])) else { continue }
                 lineAccountId = aid
             } else {
+                guard !requireAccountId else { return nil }
                 lineAccountId = nil
             }
             let minutes = String(fields[0]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -577,7 +579,7 @@ struct Sub2WeeklyQuota: Equatable {
         let rawStderr = res.stderrText
 
         if res.error == nil, res.exitCode == 0, let output = String(data: res.data, encoding: .utf8) {
-            if let snap = parseWindows(output: output) {
+            if let snap = parseWindows(output: output, requireAccountId: true) {
                 return Sub2FetchResult(snapshot: snap, errorKind: nil, errorCategory: nil, exitCode: 0, durationMs: ms)
             }
             let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -118,6 +118,11 @@ is_same_path() {
   [ -n "$na" ] && [ "$na" = "$nb" ]
 }
 
+SYSTEM_APP_DIR=$(normalize_dir "${CROSSPET_SYSTEM_APP_DIR:-/Applications}")
+[ -n "$SYSTEM_APP_DIR" ] || SYSTEM_APP_DIR="/Applications"
+LEGACY_TMP_DIR=$(normalize_dir "${CROSSPET_TMP_DIR:-/tmp/crosspet}")
+[ -n "$LEGACY_TMP_DIR" ] || LEGACY_TMP_DIR="/tmp/crosspet"
+
 APP_DIR=""
 if [ -n "${CROSSPET_APP_DIR:-}" ]; then
   APP_DIR=$(normalize_dir "$CROSSPET_APP_DIR")
@@ -125,7 +130,7 @@ fi
 
 is_custom_app_dir() {
   [ -n "${APP_DIR:-}" ] || return 1
-  ! is_same_path "$APP_DIR" "$HOME/Applications" && ! is_same_path "$APP_DIR" "/Applications"
+  ! is_same_path "$APP_DIR" "$HOME/Applications" && ! is_same_path "$APP_DIR" "$SYSTEM_APP_DIR"
 }
 
 is_crosspet_running() {
@@ -178,11 +183,11 @@ if [ -n "${APP_DIR:-}" ]; then
   remove_path_checked "$(app_bundle_path "$APP_DIR")"
 else
   remove_path_checked "$(app_bundle_path "$HOME/Applications")"
-  remove_path_checked "/Applications/CrossPet.app"
+  remove_path_checked "$(app_bundle_path "$SYSTEM_APP_DIR")"
 fi
 
 # 3. 清理临时运行文件与单实例锁
-remove_path_checked "/tmp/crosspet"
+remove_path_checked "$LEGACY_TMP_DIR"
 remove_path_checked "$HOME/Library/Application Support/CrossPet/instance.lock"
 
 # 4. 可选清理偏好设置、应用支持目录与日志文件

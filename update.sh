@@ -89,6 +89,9 @@ is_same_path() {
   [ -n "$na" ] && [ "$na" = "$nb" ]
 }
 
+SYSTEM_APP_DIR=$(normalize_dir "${CROSSPET_SYSTEM_APP_DIR:-/Applications}")
+[ -n "$SYSTEM_APP_DIR" ] || SYSTEM_APP_DIR="/Applications"
+
 APP_DIR=""
 if [ -n "${CROSSPET_APP_DIR:-}" ]; then
   APP_DIR=$(normalize_dir "$CROSSPET_APP_DIR")
@@ -96,7 +99,7 @@ fi
 
 is_custom_app_dir() {
   [ -n "${APP_DIR:-}" ] || return 1
-  ! is_same_path "$APP_DIR" "$HOME/Applications" && ! is_same_path "$APP_DIR" "/Applications"
+  ! is_same_path "$APP_DIR" "$HOME/Applications" && ! is_same_path "$APP_DIR" "$SYSTEM_APP_DIR"
 }
 
 is_crosspet_running() {
@@ -170,10 +173,10 @@ install_app_atomically() {
 
 if [ -n "${APP_DIR:-}" ]; then
   DEST="$APP_DIR"
-elif [ -d "$HOME/Applications/CrossPet.app" ]; then
+elif [ -d "$(app_bundle_path "$HOME/Applications")" ]; then
   DEST=$(normalize_dir "$HOME/Applications")
-elif [ -d "/Applications/CrossPet.app" ] && [ -w "/Applications" ]; then
-  DEST=$(normalize_dir "/Applications")
+elif [ -d "$(app_bundle_path "$SYSTEM_APP_DIR")" ] && [ -w "$SYSTEM_APP_DIR" ]; then
+  DEST=$(normalize_dir "$SYSTEM_APP_DIR")
 else
   DEST=$(normalize_dir "$HOME/Applications")
 fi

@@ -91,13 +91,32 @@ enum CodexQuotaSource {
     }
 
     /// 严格无损正整数解析（实时 JSON 解析与 v2 缓存恢复共用）：
-    /// - 拒绝 `Bool` / `CFBoolean`、`0`、负数、`NaN`/`Inf`、超界值及任何非整数小数（绝不用 `NSNumber.intValue` 截断 `300.5` / `10080.5`）；
-    /// - 仅接受精确正整数（`Int`、整数型 `CFNumber` 或无小数部分的有限正浮点数 `Int(exactly:)`）。
+    /// - 拒绝 `Bool` / `CFBoolean`、`0`、负数、`NaN`/`Inf`、超界值及任何非整数小数（含高精度十进制小数如 `10080.0000000000000001`，绝不先转 `Double` 导致 53-bit 精度丢失）；
+    /// - 仅接受精确正整数（`Int`、无小数部分的 `Decimal` / `NSDecimalNumber`、整数型 `CFNumber` 或无小数部分的有限正浮点数 `Int(exactly:)`）。
     static func strictPositiveInt(_ value: Any?) -> Int? {
         guard let value else { return nil }
         if type(of: value) == Bool.self { return nil }
         if type(of: value) == Int.self, let i = value as? Int {
             return i > 0 ? i : nil
+        }
+
+        func exactPositiveInt(from decimal: Decimal) -> Int? {
+            var dec = decimal
+            guard !dec.isNaN, dec.isFinite, dec > 0, dec <= Decimal(Int.max) else { return nil }
+            var rounded = Decimal()
+            NSDecimalRound(&rounded, &dec, 0, .plain)
+            guard rounded == dec else { return nil }
+            let str = NSDecimalString(&rounded, nil)
+            guard let exact = Int(str), exact > 0, Decimal(exact) == dec else { return nil }
+            return exact
+        }
+
+        if let dec = value as? Decimal {
+            return exactPositiveInt(from: dec)
+        }
+        if let decNum = value as? NSDecimalNumber {
+            guard CFGetTypeID(decNum as CFTypeRef) != CFBooleanGetTypeID() else { return nil }
+            return exactPositiveInt(from: decNum.decimalValue)
         }
         if let num = value as? NSNumber {
             guard CFGetTypeID(num as CFTypeRef) != CFBooleanGetTypeID() else { return nil }

@@ -99,6 +99,12 @@ struct WeeklyQuotaTest {
         // 非纯数字敏感文本作第 5 列 -> 该行忽略，绝不污染 accountId
         let badIdOneLine = Sub2WeeklyQuota.parseWindows(output: "300|22|1000|15000|secret@example.com\n10080|48|1000|600000|101\n")!
         precondition(badIdOneLine.fiveHour == nil && badIdOneLine.weekly?.used == 48 && badIdOneLine.accountId == "101")
+        // requireAccountId == true 时严格拒收匿名 4 列结果（单窗/双窗/混拼），仅接受带合法数字第 5 列
+        precondition(Sub2WeeklyQuota.parseWindows(output: "300|22|1000|15000\n", requireAccountId: true) == nil)
+        precondition(Sub2WeeklyQuota.parseWindows(output: "300|22|1000|15000\n10080|48|1000|600000\n", requireAccountId: true) == nil)
+        precondition(Sub2WeeklyQuota.parseWindows(output: "300|22|1000|15000\n10080|48|1000|600000|42\n", requireAccountId: true) == nil)
+        let reqIdOk = Sub2WeeklyQuota.parseWindows(output: "300|22|1000|15000|42\n10080|48|1000|600000|42\n", requireAccountId: true)!
+        precondition(reqIdOk.accountId == "42" && reqIdOk.fiveHour?.used == 22 && reqIdOk.weekly?.used == 48)
 
         // 5. SSH host / user / port 校验与防参数注入（绝不硬编码 -p 22 或 root@，始终含 -- 分隔符）
         precondition(Sub2WeeklyQuota.validatedHost("my-vps_01.example.com") == "my-vps_01.example.com")

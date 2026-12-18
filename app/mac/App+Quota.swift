@@ -258,13 +258,32 @@ extension App {
         }
 
         let incomingAccountId = Sub2WeeklyQuota.validatedAccountId(incoming?.accountId)
-        let previousAccountId = sub2ActiveAccountId[cacheScope]
-            ?? Sub2WeeklyQuota.validatedAccountId(defaults.string(forKey: accountKey))
+        let persistedAccountId = Sub2WeeklyQuota.validatedAccountId(defaults.string(forKey: accountKey))
+        let previousAccountId = sub2ActiveAccountId[cacheScope] ?? persistedAccountId
+        if sub2ActiveAccountId[cacheScope] == nil, let persistedAccountId {
+            sub2ActiveAccountId[cacheScope] = persistedAccountId
+        }
+        // 已有账号来源标识（内存或持久化）时，严格拒收无 accountId 的匿名 4 列结果（以及非纯数字非法 accountId），绝不与原账号缓存混拼或覆盖
+        let hasInvalidAccountId = (incoming?.accountId != nil && incomingAccountId == nil)
+        let rejectedAnonymousIncoming = (incoming != nil && previousAccountId != nil && incomingAccountId == nil)
+        let rejectedIncoming = hasInvalidAccountId || rejectedAnonymousIncoming
+        let effectiveIncoming: Sub2QuotaSnapshot? = rejectedIncoming ? nil : incoming
+        let effectiveFetchErrMsg: String? = rejectedIncoming
+            ? Sub2ErrorKind.remoteCommandFailed.userFacingMessage
+            : fetchErrMsg
+        if rejectedIncoming {
+            appLogSubprocessFailure(
+                module: .sub2,
+                category: .invalidOutput,
+                exitCode: result.exitCode,
+                durationMs: result.durationMs
+            )
+        }
         func isAcceptableSub2Sample(_ sample: Sub2WeeklyQuota?) -> Bool {
             guard let sample else { return false }
             return sample.sampledAt <= now.addingTimeInterval(60) && sample.resetsAt >= sample.sampledAt
         }
-        let hasAcceptableIncoming = isAcceptableSub2Sample(incoming?.fiveHour) || isAcceptableSub2Sample(incoming?.weekly)
+        let hasAcceptableIncoming = isAcceptableSub2Sample(effectiveIncoming?.fiveHour) || isAcceptableSub2Sample(effectiveIncoming?.weekly)
         var accountSwitched = false
         if let incomingAccountId, hasAcceptableIncoming {
             if previousAccountId != incomingAccountId {
@@ -301,7 +320,7 @@ extension App {
                 latest = legacy
                 defaults.set(legacy.cacheRow, forKey: cacheKey)
             }
-            var warning: String? = fetchErrMsg ?? "暂未取得有效\(label)额度"
+            var warning: String? = effectiveFetchErrMsg ?? "暂未取得有效\(label)额度"
             var updated = false
             if let sample, sample.sampledAt >= (latest?.sampledAt ?? .distantPast),
                sample.sampledAt <= now.addingTimeInterval(60), sample.resetsAt >= sample.sampledAt {
@@ -325,7 +344,7 @@ extension App {
         }
 
         let fiveRes = reconcileWindow(
-            sample: incoming?.fiveHour,
+            sample: effectiveIncoming?.fiveHour,
             cacheKey: fiveKey,
             fallbackKey: allowLegacyFallback ? ("sub2FiveHourVerified." + host) : nil,
             legacyKey: nil,
@@ -333,7 +352,7 @@ extension App {
             label: "5小时"
         )
         let weekRes = reconcileWindow(
-            sample: incoming?.weekly,
+            sample: effectiveIncoming?.weekly,
             cacheKey: weekKey,
             fallbackKey: allowLegacyFallback ? ("sub2WeeklyVerified." + host) : nil,
             legacyKey: allowLegacyFallback ? ("sub2WeeklyQuota." + host) : nil,
@@ -341,8 +360,8 @@ extension App {
             label: "周"
         )
 
-        if let fetchErrMsg, incoming == nil {
-            gptSyncState = .failed(fetchErrMsg)
+        if let effectiveFetchErrMsg, effectiveIncoming == nil {
+            gptSyncState = .failed(effectiveFetchErrMsg)
         } else if fiveRes.updated || weekRes.updated {
             gptSyncState = .ok
         } else if let w = weekRes.warning ?? fiveRes.warning {
@@ -372,7 +391,7 @@ extension App {
             weeklyWarning: weekRes.warning,
             now: now
         )
-        codexNote = fetchErrMsg ?? (badge["note"] as? String ?? "")
+        codexNote = effectiveFetchErrMsg ?? (badge["note"] as? String ?? "")
         lastGptQuota = "\(Self.clock(from: now)) sub2 · \(badge["text"] as? String ?? "")"
         if fiveRes.updated || weekRes.updated {
             let fText = MenuQuotaWindow.codexFiveHour.title(for: menuQuotaReadings[.codexFiveHour], now: now)
