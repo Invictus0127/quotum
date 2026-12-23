@@ -1,9 +1,9 @@
-# CrossPet · 纯原生 macOS 菜单栏 AI 额度监控工具
+# Quotum · 纯原生 macOS 菜单栏 AI 额度监控工具
 
 ![macOS 13+](https://img.shields.io/badge/macOS-13%2B-lightgrey)
 [![代码 MIT](https://img.shields.io/badge/%E4%BB%A3%E7%A0%81-MIT-blue)](LICENSE)
 
-CrossPet 是一款轻量、纯原生 AppKit 编写的 macOS 顶部菜单栏 AI 额度监控工具（零 WebKit / 零 Carbon 依赖，Universal Apple Silicon + Intel 二进制）。
+**Quotum** 是一款轻量、纯原生 AppKit 编写的 macOS 顶部菜单栏 AI 额度监控工具（零 WebKit / 零 Carbon 依赖，Universal Apple Silicon + Intel 二进制）。
 
 顶部菜单栏以官方彩色品牌图标等距展示 **Gemini**、**Claude**、**GPT** 的周剩余额度百分比；左键展开原生进度条卡片查看各周期详情与重置时间，右键提供快捷刷新、平台开关、开机自启与偏好设置。
 
@@ -15,11 +15,11 @@ CrossPet 是一款轻量、纯原生 AppKit 编写的 macOS 顶部菜单栏 AI �
   - 需要补齐时调用本机 `agy --print /usage --output-format json`（不建会话、0 token 消耗、不读登录凭据），并具备断网 OAuth 预检与休眠唤醒静默窗保护。
 - **GPT 双通道支持（远端 Sub2API / 本机 Codex）**：
   - 支持在「偏好设置…」中选择来源模式：**自动**、**远端 Sub2API 服务**、**本机 Codex 登录态**；
-  - 远端 Sub2API 仅通过只读 SQL 查询，完整校验 SSH 主机/可选端口/可选登录用户并遵循 `~/.ssh/config`，缓存严格按 `(user, host, port)` 隔离；
+  - 远端 Sub2API 仅通过只读 SQL 查询，完整校验 SSH 主机/可选端口/可选登录用户并遵循 `~/.ssh/config`，缓存严格按 `(user, host, port)` 与账号 ID 隔离；
   - 本机 Codex 通过 `codex app-server` 查询实时额度（不对话、不耗额度），周期文案严格匹配真实时长（5 小时 / 本周 / 1 小时 / 24 小时 / 14 天等）。
 - **单实例防重与克制隐私设计**：
   - 用户级 `flock` 单实例锁，前台双击已运行 App 唤出额度卡片，后台静默拉起不抢焦点；
-  - 运行日志（`~/Library/Logs/CrossPet.log`）采用纯白名单结构化记录，绝不将子进程原始或脱敏后的输出文本写入日志。
+  - 运行日志（`~/Library/Logs/Quotum.log`）采用纯白名单结构化记录，绝不将子进程原始或脱敏后的输出文本写入日志。
 
 ## 安装与使用
 
@@ -34,18 +34,18 @@ CrossPet 是一款轻量、纯原生 AppKit 编写的 macOS 顶部菜单栏 AI �
 ./install.sh
 ```
 
-脚本会编译通用版 `build/CrossPet.app`、安装到 `~/Applications/CrossPet.app` 并自动启动。
+脚本会编译通用版 `build/Quotum.app`、安装到 `~/Applications/Quotum.app` 并自动启动（首次启动会自动平滑继承旧版菜单栏偏好开关与 GPT 数据源配置）。
 
 ### 方式二：仅编译
 
 ```bash
-./app/build.sh          # 编译到 build/CrossPet.app
-./app/build.sh --zip    # 编译并打包 build/CrossPet-macOS.zip
+./app/build.sh          # 编译到 build/Quotum.app
+./app/build.sh --zip    # 编译并打包 build/Quotum-macOS.zip
 ```
 
 ### 更新与卸载
 
-- **源码更新**：`./update.sh`（拉取更新、重新编译替换并重启 CrossPet）
+- **源码更新**：`./update.sh`（拉取更新、重新编译替换并重启 Quotum）
 - **卸载**：`./uninstall.sh`（停止进程、删除应用与运行锁，并可选清理偏好设置与日志）
 - **Release 一键脚本**：`get.sh`（支持 `install` 与 `uninstall`）
 
@@ -57,5 +57,5 @@ CrossPet 是一款轻量、纯原生 AppKit 编写的 macOS 顶部菜单栏 AI �
 
 ## 授权
 
-- 代码采用 [MIT License](LICENSE) 开源。
+- 代码采用 [MIT License](LICENSE) 开源（前身源自 CrossPet 项目的 MIT 源码，现已完全独立演进为纯原生菜单栏额度工具 Quotum）。
 - 「Gemini」「Claude」「GPT」「Codex」「Antigravity」为各自公司的商标，本项目仅用于指代对应服务。

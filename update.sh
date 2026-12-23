@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# CrossPet 源码更新：拉取最新代码 → 重新编译纯原生菜单栏 App → 替换安装并重启
+# Quotum 源码更新：拉取最新代码 → 重新编译纯原生菜单栏 App → 替换安装并重启
 set -euo pipefail
 cd "$(dirname "$0")"
 
 die() { printf "\n\033[31m%s\033[0m\n" "$1" >&2; exit 1; }
 
-[ "$(uname)" = "Darwin" ] || die "CrossPet 只支持 macOS。"
+[ "$(uname)" = "Darwin" ] || die "Quotum 只支持 macOS。"
 command -v swiftc >/dev/null 2>&1 || die "未找到 swiftc，请先安装命令行工具：xcode-select --install"
 
-if [ -z "${CROSSPET_SKIP_PULL:-}" ]; then
+if [ -z "${QUOTUM_SKIP_PULL:-}" ]; then
   git pull --ff-only
 fi
 
@@ -72,9 +72,9 @@ app_bundle_path() {
   local dir
   dir=$(normalize_dir "$1")
   if [ "$dir" = "/" ]; then
-    printf '/CrossPet.app'
+    printf '/Quotum.app'
   else
-    printf '%s/CrossPet.app' "$dir"
+    printf '%s/Quotum.app' "$dir"
   fi
 }
 
@@ -89,12 +89,12 @@ is_same_path() {
   [ -n "$na" ] && [ "$na" = "$nb" ]
 }
 
-SYSTEM_APP_DIR=$(normalize_dir "${CROSSPET_SYSTEM_APP_DIR:-/Applications}")
+SYSTEM_APP_DIR=$(normalize_dir "${QUOTUM_SYSTEM_APP_DIR:-/Applications}")
 [ -n "$SYSTEM_APP_DIR" ] || SYSTEM_APP_DIR="/Applications"
 
 APP_DIR=""
-if [ -n "${CROSSPET_APP_DIR:-}" ]; then
-  APP_DIR=$(normalize_dir "$CROSSPET_APP_DIR")
+if [ -n "${QUOTUM_APP_DIR:-}" ]; then
+  APP_DIR=$(normalize_dir "$QUOTUM_APP_DIR")
 fi
 
 is_custom_app_dir() {
@@ -102,9 +102,9 @@ is_custom_app_dir() {
   ! is_same_path "$APP_DIR" "$HOME/Applications" && ! is_same_path "$APP_DIR" "$SYSTEM_APP_DIR"
 }
 
-is_crosspet_running() {
+is_quotum_running() {
   local rc=0
-  pgrep -x CrossPet >/dev/null 2>&1 || rc=$?
+  pgrep -x Quotum >/dev/null 2>&1 || rc=$?
   case "$rc" in
     0) return 0 ;;
     1) return 1 ;;
@@ -112,22 +112,22 @@ is_crosspet_running() {
   esac
 }
 
-stop_crosspet_checked() {
-  if is_crosspet_running; then
-    pkill -x CrossPet 2>/dev/null || true
+stop_quotum_checked() {
+  if is_quotum_running; then
+    pkill -x Quotum 2>/dev/null || true
     for _ in 1 2 3 4 5 6 7 8 9 10; do
-      is_crosspet_running || break
+      is_quotum_running || break
       sleep 0.2
     done
-    if is_crosspet_running; then
-      pkill -9 -x CrossPet 2>/dev/null || true
+    if is_quotum_running; then
+      pkill -9 -x Quotum 2>/dev/null || true
       for _ in 1 2 3 4 5; do
-        is_crosspet_running || break
+        is_quotum_running || break
         sleep 0.2
       done
     fi
-    if is_crosspet_running; then
-      die "错误：无法停止正在运行的 CrossPet 进程，已中止操作以避免损坏运行中的实例。"
+    if is_quotum_running; then
+      die "错误：无法停止正在运行的 Quotum 进程，已中止操作以避免损坏运行中的实例。"
     fi
   fi
 }
@@ -185,16 +185,16 @@ DEST=$(normalize_dir "$DEST")
 TARGET_APP=$(app_bundle_path "$DEST")
 
 if ! is_custom_app_dir; then
-  stop_crosspet_checked
+  stop_quotum_checked
 fi
 
-install_app_atomically "build/CrossPet.app" "$DEST"
+install_app_atomically "build/Quotum.app" "$DEST"
 [ -d "$TARGET_APP" ] || die "错误：更新完成后未检测到目标应用 ${TARGET_APP}。"
 
 VERSION=$(cat VERSION 2>/dev/null || echo "dev")
-if [ -z "${CROSSPET_NO_OPEN:-}" ]; then
+if [ -z "${QUOTUM_NO_OPEN:-}" ]; then
   open "$TARGET_APP"
-  echo "已更新到 ${VERSION}（${TARGET_APP}）并重启 CrossPet。"
+  echo "已更新到 ${VERSION}（${TARGET_APP}）并重启 Quotum。"
 else
   echo "已更新到 ${VERSION}（${TARGET_APP}，未自动启动）。"
 fi

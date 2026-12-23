@@ -11,8 +11,8 @@ func probeResult(_ rl: [String: Any]?, _ err: String?, _ ms: Int) -> [String: An
 if CommandLine.arguments.contains("--codex-quota-probe") {
     let sem = DispatchSemaphore(value: 0); var out: [String: Any] = [:]
     if let bin = CodexQuotaSource.findBinary() {
-        // CROSSPET_CODEX_TIMEOUT：测试时把 15 秒超时缩短
-        let timeout = Double(ProcessInfo.processInfo.environment["CROSSPET_CODEX_TIMEOUT"] ?? "") ?? 15
+        // QUOTUM_CODEX_TIMEOUT：测试时把 15 秒超时缩短
+        let timeout = Double(ProcessInfo.processInfo.environment["QUOTUM_CODEX_TIMEOUT"] ?? "") ?? 15
         CodexQuotaSource.queryLive(binary: bin, timeout: timeout) { rl, err, ms in
             out = probeResult(rl, err, ms); sem.signal()
         }
@@ -46,7 +46,7 @@ case .alreadyRunning:
         App.reopenNotification, object: nil, userInfo: nil, deliverImmediately: true)
     exit(0)
 case .failed(let code):
-    let msg = "CrossPet single-instance lock failed (errno=\(code))\n"
+    let msg = "Quotum single-instance lock failed (errno=\(code))\n"
     fputs(msg, stderr)
     let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss"
     let line = "\(f.string(from: Date())) [\(ProcessInfo.processInfo.processIdentifier)] 单实例锁打开失败（errno=\(code)），中止启动\n"

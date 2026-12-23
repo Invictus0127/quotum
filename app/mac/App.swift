@@ -67,10 +67,10 @@ final class App: NSObject, NSApplicationDelegate {
     var powertoolsLastScope: String?
 
     var menuQuotaReadings: [MenuQuotaWindow: MenuQuotaReading] = [:]
-    static let reopenNotification = Notification.Name("io.github.crosspet.reopen")
+    static let reopenNotification = Notification.Name("io.github.quotum.reopen")
 
     /// 仅在前台激活打开（访达 / 启动台 / 聚焦搜索双击）时弹出额度面板；
-    /// 后台静默拉起（如 `open -g -b io.github.crosspet`）时 App 未激活，不弹面板、不抢焦点。
+    /// 后台静默拉起（如 `open -g -b io.github.quotum`）时 App 未激活，不弹面板、不抢焦点。
     static func shouldShowPopoverOnReopen(isActive: Bool) -> Bool {
         isActive
     }
@@ -92,10 +92,10 @@ final class App: NSObject, NSApplicationDelegate {
         let mainMenu = NSMenu()
 
         let appMenuItem = NSMenuItem()
-        let appMenu = NSMenu(title: "CrossPet")
+        let appMenu = NSMenu(title: "Quotum")
         appMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "退出 CrossPet", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "退出 Quotum", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
 
@@ -118,6 +118,9 @@ final class App: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ note: Notification) {
         Self.installMainMenuIfNeeded()
+        if migrateLegacyPreferencesFromStandardIfNeeded() {
+            appLog("已从旧版偏好平滑迁移平台开关与 GPT 来源设置")
+        }
         appLog("启动 \(Self.currentVersion)，macOS \(ProcessInfo.processInfo.operatingSystemVersionString)（纯原生菜单栏模式）")
 
         restoreCachedGptQuota()

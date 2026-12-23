@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
-# CrossPet 一条命令安装 / 更新 / 卸载（纯原生 macOS 菜单栏 AI 额度监控工具）
+# Quotum 一条命令安装 / 更新 / 卸载（纯原生 macOS 菜单栏 AI 额度监控工具）
 #
-#   安装或更新：curl -fsSL https://raw.githubusercontent.com/lokicorvus/crosspet/main/get.sh | bash
-#   卸载：      curl -fsSL https://raw.githubusercontent.com/lokicorvus/crosspet/main/get.sh | bash -s -- uninstall
+#   安装或更新：curl -fsSL https://raw.githubusercontent.com/Invictus0127/quotum/main/get.sh | bash
+#   卸载：      curl -fsSL https://raw.githubusercontent.com/Invictus0127/quotum/main/get.sh | bash -s -- uninstall
 #
 # 可选环境变量：
-#   CROSSPET_APP_DIR=/path         装到指定目录（此时不关闭正在运行的默认位置 CrossPet，也不动其他位置旧版）
-#   CROSSPET_PREFER_DIR=/path      优先安装目录（系统应用目录或 $HOME/Applications）
-#   CROSSPET_SYSTEM_APP_DIR=/path  覆写系统应用目录（默认 /Applications，供测试/隔离环境使用）
-#   CROSSPET_NO_OPEN=1         装完不自动启动
-#   CROSSPET_TAG=vX.Y.Z        安装指定版本标签；默认最新正式版
-#   CROSSPET_PURGE_DATA=1|0    卸载时是否自动清理偏好设置与日志（1=清理，0=保留，未设则终端询问）
+#   QUOTUM_APP_DIR=/path         装到指定目录（此时不关闭正在运行的默认位置 Quotum，也不动其他位置旧版）
+#   QUOTUM_PREFER_DIR=/path      优先安装目录（系统应用目录或 $HOME/Applications）
+#   QUOTUM_SYSTEM_APP_DIR=/path  覆写系统应用目录（默认 /Applications，供测试/隔离环境使用）
+#   QUOTUM_NO_OPEN=1             装完不自动启动
+#   QUOTUM_TAG=vX.Y.Z            安装指定版本标签；默认最新正式版
+#   QUOTUM_PURGE_DATA=1|0        卸载时是否自动清理偏好设置与日志（1=清理，0=保留，未设则终端询问）
 set -euo pipefail
 
-REPO_SLUG="lokicorvus/crosspet"
+REPO_SLUG="Invictus0127/quotum"
 ACTION="${1:-install}"
 
 bold() { printf "\n\033[1m%s\033[0m\n" "$1"; }
@@ -29,12 +29,12 @@ ask() {
   [ "$a" = "y" ] || [ "$a" = "Y" ]
 }
 
-[ "$(uname)" = "Darwin" ] || die "CrossPet 只支持 macOS。"
+[ "$(uname)" = "Darwin" ] || die "Quotum 只支持 macOS。"
 major=$(sw_vers -productVersion | cut -d. -f1)
-[ "$major" -ge 13 ] || die "CrossPet 需要 macOS 13 或以上（你的是 $(sw_vers -productVersion)）。"
+[ "$major" -ge 13 ] || die "Quotum 需要 macOS 13 或以上（你的是 $(sw_vers -productVersion)）。"
 
 if [ -n "${TMPDIR:-}" ]; then
-  TMP=$(mktemp -d "${TMPDIR%/}/crosspet.XXXXXXXXXX")
+  TMP=$(mktemp -d "${TMPDIR%/}/quotum.XXXXXXXXXX")
 else
   TMP=$(mktemp -d)
 fi
@@ -118,9 +118,9 @@ app_bundle_path() {
   local dir
   dir=$(normalize_dir "$1")
   if [ "$dir" = "/" ]; then
-    printf '/CrossPet.app'
+    printf '/Quotum.app'
   else
-    printf '%s/CrossPet.app' "$dir"
+    printf '%s/Quotum.app' "$dir"
   fi
 }
 
@@ -135,12 +135,12 @@ is_same_path() {
   [ -n "$na" ] && [ "$na" = "$nb" ]
 }
 
-SYSTEM_APP_DIR=$(normalize_dir "${CROSSPET_SYSTEM_APP_DIR:-/Applications}")
+SYSTEM_APP_DIR=$(normalize_dir "${QUOTUM_SYSTEM_APP_DIR:-/Applications}")
 [ -n "$SYSTEM_APP_DIR" ] || SYSTEM_APP_DIR="/Applications"
 
 APP_DIR=""
-if [ -n "${CROSSPET_APP_DIR:-}" ]; then
-  APP_DIR=$(normalize_dir "$CROSSPET_APP_DIR")
+if [ -n "${QUOTUM_APP_DIR:-}" ]; then
+  APP_DIR=$(normalize_dir "$QUOTUM_APP_DIR")
 fi
 
 is_custom_app_dir() {
@@ -148,9 +148,9 @@ is_custom_app_dir() {
   ! is_same_path "$APP_DIR" "$HOME/Applications" && ! is_same_path "$APP_DIR" "$SYSTEM_APP_DIR"
 }
 
-is_crosspet_running() {
+is_quotum_running() {
   local rc=0
-  pgrep -x CrossPet >/dev/null 2>&1 || rc=$?
+  pgrep -x Quotum >/dev/null 2>&1 || rc=$?
   case "$rc" in
     0) return 0 ;;
     1) return 1 ;;
@@ -158,22 +158,22 @@ is_crosspet_running() {
   esac
 }
 
-stop_crosspet_checked() {
-  if is_crosspet_running; then
-    pkill -x CrossPet 2>/dev/null || true
+stop_quotum_checked() {
+  if is_quotum_running; then
+    pkill -x Quotum 2>/dev/null || true
     for _ in 1 2 3 4 5 6 7 8 9 10; do
-      is_crosspet_running || break
+      is_quotum_running || break
       sleep 0.2
     done
-    if is_crosspet_running; then
-      pkill -9 -x CrossPet 2>/dev/null || true
+    if is_quotum_running; then
+      pkill -9 -x Quotum 2>/dev/null || true
       for _ in 1 2 3 4 5; do
-        is_crosspet_running || break
+        is_quotum_running || break
         sleep 0.2
       done
     fi
-    if is_crosspet_running; then
-      die "错误：无法停止正在运行的 CrossPet 进程，已中止操作以避免损坏运行中的实例。"
+    if is_quotum_running; then
+      die "错误：无法停止正在运行的 Quotum 进程，已中止操作以避免损坏运行中的实例。"
     fi
   fi
 }
@@ -218,22 +218,22 @@ install_app_atomically() {
 }
 
 if [ "$ACTION" = "uninstall" ]; then
-  bold "卸载 CrossPet"
+  bold "卸载 Quotum"
   failed=0
 
-  # 自定义目录卸载：仅删除目标目录下的 CrossPet.app，绝不碰默认运行实例、instance.lock、开机自启项或全局偏好/支持目录
+  # 自定义目录卸载：仅删除目标目录下的 Quotum.app，绝不碰默认运行实例、instance.lock、开机自启项或全局偏好/支持目录
   if is_custom_app_dir; then
     TARGET_APP=$(app_bundle_path "$APP_DIR")
     remove_path_checked "$TARGET_APP" || failed=1
     if [ "$failed" -ne 0 ]; then
       die "卸载未完全成功，请检查上方权限报错后重试。"
     fi
-    bold "已卸载指定目录的 CrossPet（${TARGET_APP}），未改动全局配置与运行状态。"
+    bold "已卸载指定目录的 Quotum（${TARGET_APP}），未改动全局配置与运行状态。"
     exit 0
   fi
 
   # 默认目录卸载：若停止进程失败或 pgrep 探测异常，必须立即中止并非 0 退出，绝不在进程仍存活或状态不明时删除 instance.lock 或应用目录
-  stop_crosspet_checked
+  stop_quotum_checked
 
   if [ -n "${APP_DIR:-}" ]; then
     remove_path_checked "$(app_bundle_path "$APP_DIR")" || failed=1
@@ -242,23 +242,23 @@ if [ "$ACTION" = "uninstall" ]; then
     remove_path_checked "$(app_bundle_path "$HOME/Applications")" || failed=1
   fi
 
-  remove_path_checked "$HOME/Library/Application Support/CrossPet/instance.lock" || failed=1
+  remove_path_checked "$HOME/Library/Application Support/Quotum/instance.lock" || failed=1
 
   should_purge=0
-  if [ "${CROSSPET_PURGE_DATA:-}" = "1" ]; then
+  if [ "${QUOTUM_PURGE_DATA:-}" = "1" ]; then
     should_purge=1
-  elif [ "${CROSSPET_PURGE_DATA:-}" != "0" ]; then
-    if ask "要一并删除偏好设置与运行日志吗（~/Library/Application Support/CrossPet、~/Library/Logs/CrossPet.log）？"; then
+  elif [ "${QUOTUM_PURGE_DATA:-}" != "0" ]; then
+    if ask "要一并删除偏好设置与运行日志吗（~/Library/Application Support/Quotum、~/Library/Logs/Quotum.log）？"; then
       should_purge=1
     fi
   fi
 
   if [ "$should_purge" -eq 1 ]; then
-    remove_path_checked "$HOME/Library/Application Support/CrossPet" || failed=1
-    remove_path_checked "$HOME/Library/Logs/CrossPet.log" || failed=1
-    if defaults read io.github.crosspet >/dev/null 2>&1; then
-      if ! defaults delete io.github.crosspet 2>/dev/null; then
-        echo "错误：无法删除偏好域 io.github.crosspet" >&2
+    remove_path_checked "$HOME/Library/Application Support/Quotum" || failed=1
+    remove_path_checked "$HOME/Library/Logs/Quotum.log" || failed=1
+    if defaults read io.github.quotum >/dev/null 2>&1; then
+      if ! defaults delete io.github.quotum 2>/dev/null; then
+        echo "错误：无法删除偏好域 io.github.quotum" >&2
         failed=1
       fi
     fi
@@ -267,32 +267,32 @@ if [ "$ACTION" = "uninstall" ]; then
   if [ "$failed" -ne 0 ]; then
     die "卸载未完全成功，请检查上方权限报错后重试。"
   fi
-  bold "已卸载 CrossPet。"
+  bold "已卸载 Quotum。"
   exit 0
 fi
 
 [ "$ACTION" = "install" ] || die "不认识的参数：${ACTION}（可用 install 或 uninstall）"
 
 bold "1/2 下载最新版"
-TAG=${CROSSPET_TAG:-$(latest_tag)}
+TAG=${QUOTUM_TAG:-$(latest_tag)}
 [ -n "$TAG" ] || die "查不到最新版本，请检查网络。"
 echo "最新版本：$TAG"
 
-ASSET="https://github.com/$REPO_SLUG/releases/download/$TAG/CrossPet-macOS.zip"
-curl -fsIL -o /dev/null "$ASSET" || ASSET="https://github.com/$REPO_SLUG/releases/download/$TAG/CrossPet.zip"
-if [ -n "${CROSSPET_PROGRESS_FILE:-}" ]; then
-  curl -fL --progress-bar -o "$TMP/CrossPet.zip" "$ASSET" 2>"$CROSSPET_PROGRESS_FILE" || die "下载失败，请检查网络后重试。"
+ASSET="https://github.com/$REPO_SLUG/releases/download/$TAG/Quotum-macOS.zip"
+curl -fsIL -o /dev/null "$ASSET" || ASSET="https://github.com/$REPO_SLUG/releases/download/$TAG/Quotum.zip"
+if [ -n "${QUOTUM_PROGRESS_FILE:-}" ]; then
+  curl -fL --progress-bar -o "$TMP/Quotum.zip" "$ASSET" 2>"$QUOTUM_PROGRESS_FILE" || die "下载失败，请检查网络后重试。"
 else
-  curl -fL --progress-bar -o "$TMP/CrossPet.zip" "$ASSET"
+  curl -fL --progress-bar -o "$TMP/Quotum.zip" "$ASSET"
 fi
-ditto -x -k "$TMP/CrossPet.zip" "$TMP/app"
-[ -d "$TMP/app/CrossPet.app" ] || die "下载的安装包不完整，请重试。"
+ditto -x -k "$TMP/Quotum.zip" "$TMP/app"
+[ -d "$TMP/app/Quotum.app" ] || die "下载的安装包不完整，请重试。"
 
 bold "2/2 安装"
 if [ -n "${APP_DIR:-}" ]; then
   DEST="$APP_DIR"
-elif [ -n "${CROSSPET_PREFER_DIR:-}" ] && { is_same_path "$CROSSPET_PREFER_DIR" "$SYSTEM_APP_DIR" || is_same_path "$CROSSPET_PREFER_DIR" "$HOME/Applications"; }; then
-  DEST=$(normalize_dir "$CROSSPET_PREFER_DIR")
+elif [ -n "${QUOTUM_PREFER_DIR:-}" ] && { is_same_path "$QUOTUM_PREFER_DIR" "$SYSTEM_APP_DIR" || is_same_path "$QUOTUM_PREFER_DIR" "$HOME/Applications"; }; then
+  DEST=$(normalize_dir "$QUOTUM_PREFER_DIR")
 elif [ -d "$(app_bundle_path "$HOME/Applications")" ] && [ ! -d "$(app_bundle_path "$SYSTEM_APP_DIR")" ]; then
   DEST=$(normalize_dir "$HOME/Applications")
 elif [ -w "$SYSTEM_APP_DIR" ]; then
@@ -305,10 +305,10 @@ DEST=$(normalize_dir "$DEST")
 TARGET_APP=$(app_bundle_path "$DEST")
 
 if ! is_custom_app_dir; then
-  stop_crosspet_checked
+  stop_quotum_checked
 fi
 
-install_app_atomically "$TMP/app/CrossPet.app" "$DEST"
+install_app_atomically "$TMP/app/Quotum.app" "$DEST"
 
 if ! is_custom_app_dir; then
   for other in "$SYSTEM_APP_DIR" "$HOME/Applications"; do
@@ -324,9 +324,9 @@ fi
 [ -d "$TARGET_APP" ] || die "错误：安装完成后未检测到目标应用 ${TARGET_APP}。"
 
 echo "已安装到 $TARGET_APP"
-if [ -z "${CROSSPET_NO_OPEN:-}" ]; then
+if [ -z "${QUOTUM_NO_OPEN:-}" ]; then
   open "$TARGET_APP"
-  bold "装好了！CrossPet 已在顶部菜单栏启动。"
+  bold "装好了！Quotum 已在顶部菜单栏启动。"
 else
   bold "已安装（未自动启动）：$TARGET_APP"
 fi

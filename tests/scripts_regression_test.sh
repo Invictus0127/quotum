@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # 隔离脚本回归测试（强制双层宿主机写边界防护：PATH 级受限 wrapper + macOS sandbox-exec，100% 零宿主机副作用）：
-# - B0（四审 Blocker）：CROSSPET_SYSTEM_APP_DIR 参数化隔离、旧系统包清理、同路径（含尾斜杠/软链接）防误删、强制越界写/删拦截
+# - B0（四审 Blocker）：QUOTUM_SYSTEM_APP_DIR 参数化隔离、旧系统包清理、同路径（含尾斜杠/软链接）防误删、强制越界写/删拦截
 # - B1：get.sh / install.sh / update.sh / uninstall.sh 尾斜杠与软链接目录规范化 + -ef 同对象保护 + 安装后 [ -d "$TARGET_APP" ] 校验
 # - B2：uninstall.sh 与 get.sh 严格区分 pgrep 退出码 0 / 1 / >=2（stub pgrep 返回 3 时立即非 0 中止且保留应用包与 instance.lock）
 # - R1：get.sh / install.sh / update.sh 替换与回滚双重 mv 失败时如实报错并打印备份路径，绝不谎称已回滚
 set -euo pipefail
 
 # 清空外层 shell 继承的覆盖环境变量，仅在各测试用例内按需显式注入
-unset CROSSPET_APP_DIR CROSSPET_SYSTEM_APP_DIR CROSSPET_TMP_DIR CROSSPET_NO_OPEN \
-  CROSSPET_PREFER_DIR CROSSPET_TAG CROSSPET_PURGE_DATA CROSSPET_PROGRESS_FILE CROSSPET_SKIP_PULL
+unset QUOTUM_APP_DIR QUOTUM_SYSTEM_APP_DIR QUOTUM_TMP_DIR QUOTUM_NO_OPEN \
+  QUOTUM_PREFER_DIR QUOTUM_TAG QUOTUM_PURGE_DATA QUOTUM_PROGRESS_FILE QUOTUM_SKIP_PULL
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TMP_ROOT="$(mktemp -d)"
@@ -145,23 +145,23 @@ if command -v sandbox-exec >/dev/null 2>&1; then
 fi
 [ "$USE_SANDBOX" -eq 1 ] || fail "sandbox-exec write-boundary profile failed to initialize on macOS"
 
-# 统一受保护执行入口：双层防护（sandbox-exec + GUARD_BIN），强制隔离 TMPDIR / CROSSPET_SYSTEM_APP_DIR
+# 统一受保护执行入口：双层防护（sandbox-exec + GUARD_BIN），强制隔离 TMPDIR / QUOTUM_SYSTEM_APP_DIR
 run_guarded() {
   local stub_dir="$1"
   shift
   TMPDIR="$ISOLATED_TMPDIR" \
-  CROSSPET_SYSTEM_APP_DIR="${CROSSPET_SYSTEM_APP_DIR:-$DEFAULT_SYSTEM_APP_DIR}" \
+  QUOTUM_SYSTEM_APP_DIR="${QUOTUM_SYSTEM_APP_DIR:-$DEFAULT_SYSTEM_APP_DIR}" \
   PATH="$stub_dir:$GUARD_BIN:$PATH" \
   sandbox-exec -f "$SANDBOX_PROFILE" "$@"
 }
 
-# 构造最小假 CrossPet.app 与发布 zip（供 get.sh / install.sh / update.sh 离线隔离测试）
+# 构造最小假 Quotum.app 与发布 zip（供 get.sh / install.sh / update.sh 离线隔离测试）
 FAKE_SRC="$WORK/fake-src"
-mkdir -p "$FAKE_SRC/CrossPet.app/Contents/MacOS"
-printf '#!/bin/sh\nexit 0\n' > "$FAKE_SRC/CrossPet.app/Contents/MacOS/CrossPet"
-chmod +x "$FAKE_SRC/CrossPet.app/Contents/MacOS/CrossPet"
-printf 'new-version\n' > "$FAKE_SRC/CrossPet.app/Contents/marker.txt"
-(cd "$FAKE_SRC" && ditto -c -k --norsrc --noextattr --keepParent CrossPet.app "$WORK/CrossPet-macOS.zip")
+mkdir -p "$FAKE_SRC/Quotum.app/Contents/MacOS"
+printf '#!/bin/sh\nexit 0\n' > "$FAKE_SRC/Quotum.app/Contents/MacOS/Quotum"
+chmod +x "$FAKE_SRC/Quotum.app/Contents/MacOS/Quotum"
+printf 'new-version\n' > "$FAKE_SRC/Quotum.app/Contents/marker.txt"
+(cd "$FAKE_SRC" && ditto -c -k --norsrc --noextattr --keepParent Quotum.app "$WORK/Quotum-macOS.zip")
 
 # 构造通用无害 stub：pgrep 默认返回 1（无运行实例）、curl 返回本地 zip、open/defaults 禁止碰宿主机
 make_base_stubs() {
@@ -195,7 +195,7 @@ for arg in "\$@"; do
 done
 for arg in "\$@"; do
   if [ "\$arg" = "-fsSLI" ]; then
-    printf 'https://github.com/lokicorvus/crosspet/releases/tag/v1.9.9-test'
+    printf 'https://github.com/Invictus0127/quotum/releases/tag/v2.0.0-test'
     exit 0
   fi
   if [ "\$arg" = "-fsIL" ]; then
@@ -203,7 +203,7 @@ for arg in "\$@"; do
   fi
 done
 if [ -n "\$out" ] && [ "\$out" != "/dev/null" ]; then
-  cp "$WORK/CrossPet-macOS.zip" "\$out"
+  cp "$WORK/Quotum-macOS.zip" "\$out"
   exit 0
 fi
 exit 0
@@ -216,109 +216,109 @@ GUARD_SELF_STUBS="$WORK/guard-self-stubs"
 make_base_stubs "$GUARD_SELF_STUBS"
 
 rc=0
-OUT=$(run_guarded "$GUARD_SELF_STUBS" bash -c 'rm -rf /Applications/CrossPet.app' 2>&1) || rc=$?
-[ "$rc" -eq 99 ] || fail "B0-0a guarded rm did not reject /Applications/CrossPet.app (rc=$rc): $OUT"
+OUT=$(run_guarded "$GUARD_SELF_STUBS" bash -c 'rm -rf /Applications/Quotum.app' 2>&1) || rc=$?
+[ "$rc" -eq 99 ] || fail "B0-0a guarded rm did not reject /Applications/Quotum.app (rc=$rc): $OUT"
 printf '%s' "$OUT" | grep -q "HOST_BOUNDARY_VIOLATION" || fail "B0-0a missing HOST_BOUNDARY_VIOLATION: $OUT"
 
 rc=0
-OUT=$(run_guarded "$GUARD_SELF_STUBS" bash -c "rm -rf '$WORK/../../../Applications/CrossPet.app'" 2>&1) || rc=$?
+OUT=$(run_guarded "$GUARD_SELF_STUBS" bash -c "rm -rf '$WORK/../../../Applications/Quotum.app'" 2>&1) || rc=$?
 [ "$rc" -eq 99 ] || fail "B0-0b guarded rm did not reject .. traversal (rc=$rc): $OUT"
 
 rc=0
-OUT=$(run_guarded "$GUARD_SELF_STUBS" /bin/mkdir "/tmp/crosspet-sandbox-escape-$$" 2>&1) || rc=$?
+OUT=$(run_guarded "$GUARD_SELF_STUBS" /bin/mkdir "/tmp/quotum-sandbox-escape-$$" 2>&1) || rc=$?
 [ "$rc" -ne 0 ] || fail "B0-0c sandbox-exec failed to block direct /bin/mkdir outside TMP_ROOT"
-[ ! -e "/tmp/crosspet-sandbox-escape-$$" ] || fail "B0-0c direct /bin/mkdir created file on host"
+[ ! -e "/tmp/quotum-sandbox-escape-$$" ] || fail "B0-0c direct /bin/mkdir created file on host"
 
-# 模拟漏设/错设 CROSSPET_SYSTEM_APP_DIR=/Applications 且命中系统目录写入时，强制捕获并失败
+# 模拟漏设/错设 QUOTUM_SYSTEM_APP_DIR=/Applications 且命中系统目录写入时，强制捕获并失败
 MISCFG_HOME="$WORK/b0-miscfg-home"
 mkdir -p "$MISCFG_HOME/Applications"
 rc=0
-OUT=$(HOME="$MISCFG_HOME" CROSSPET_SYSTEM_APP_DIR="/Applications" CROSSPET_PREFER_DIR="/Applications" CROSSPET_NO_OPEN=1 run_guarded "$GUARD_SELF_STUBS" bash "$ROOT/get.sh" 2>&1) || rc=$?
+OUT=$(HOME="$MISCFG_HOME" QUOTUM_SYSTEM_APP_DIR="/Applications" QUOTUM_PREFER_DIR="/Applications" QUOTUM_NO_OPEN=1 run_guarded "$GUARD_SELF_STUBS" bash "$ROOT/get.sh" 2>&1) || rc=$?
 [ "$rc" -ne 0 ] || fail "B0-0d misconfigured /Applications target was NOT caught by host boundary guard"
 printf '%s' "$OUT" | grep -q "HOST_BOUNDARY_VIOLATION" || fail "B0-0d expected HOST_BOUNDARY_VIOLATION, got: $OUT"
 pass "B0-0 host write boundary guard (PATH wrapper + sandbox-exec) catches /Applications and .. escape attempts"
 
-# === B0-1：对照用例 ① —— CROSSPET_SYSTEM_APP_DIR/CrossPet.app 存在旧包时，装入默认用户目录后旧包被正常清理 ===
+# === B0-1：对照用例 ① —— QUOTUM_SYSTEM_APP_DIR/Quotum.app 存在旧包时，装入默认用户目录后旧包被正常清理 ===
 B0_CLEAN_HOME="$WORK/b0-clean-home"
 B0_CLEAN_SYS="$WORK/b0-clean-sysapps"
 B0_STUBS="$WORK/b0-stubs"
-mkdir -p "$B0_CLEAN_HOME/Applications" "$B0_CLEAN_SYS/CrossPet.app/Contents"
-printf 'old-system-bundle\n' > "$B0_CLEAN_SYS/CrossPet.app/Contents/marker.txt"
+mkdir -p "$B0_CLEAN_HOME/Applications" "$B0_CLEAN_SYS/Quotum.app/Contents"
+printf 'old-system-bundle\n' > "$B0_CLEAN_SYS/Quotum.app/Contents/marker.txt"
 make_base_stubs "$B0_STUBS"
 
-OUT=$(HOME="$B0_CLEAN_HOME" CROSSPET_SYSTEM_APP_DIR="$B0_CLEAN_SYS" CROSSPET_APP_DIR="$B0_CLEAN_HOME/Applications" CROSSPET_NO_OPEN=1 run_guarded "$B0_STUBS" bash "$ROOT/get.sh" 2>&1) || {
+OUT=$(HOME="$B0_CLEAN_HOME" QUOTUM_SYSTEM_APP_DIR="$B0_CLEAN_SYS" QUOTUM_APP_DIR="$B0_CLEAN_HOME/Applications" QUOTUM_NO_OPEN=1 run_guarded "$B0_STUBS" bash "$ROOT/get.sh" 2>&1) || {
   echo "$OUT" >&2
   fail "B0-1 get.sh user-dir install with old system bundle failed"
 }
-[ -d "$B0_CLEAN_HOME/Applications/CrossPet.app" ] || fail "B0-1 user-dir target app missing"
-[ "$(cat "$B0_CLEAN_HOME/Applications/CrossPet.app/Contents/marker.txt")" = "new-version" ] || fail "B0-1 user-dir target marker mismatch"
-[ ! -e "$B0_CLEAN_SYS/CrossPet.app" ] || fail "B0-1 old bundle in CROSSPET_SYSTEM_APP_DIR was NOT cleaned up"
+[ -d "$B0_CLEAN_HOME/Applications/Quotum.app" ] || fail "B0-1 user-dir target app missing"
+[ "$(cat "$B0_CLEAN_HOME/Applications/Quotum.app/Contents/marker.txt")" = "new-version" ] || fail "B0-1 user-dir target marker mismatch"
+[ ! -e "$B0_CLEAN_SYS/Quotum.app" ] || fail "B0-1 old bundle in QUOTUM_SYSTEM_APP_DIR was NOT cleaned up"
 printf '%s' "$OUT" | grep -q "已删除旧位置的" || fail "B0-1 expected cleanup log message: $OUT"
-pass "B0-1 get.sh cleans up old CROSSPET_SYSTEM_APP_DIR/CrossPet.app after installing into user Applications"
+pass "B0-1 get.sh cleans up old QUOTUM_SYSTEM_APP_DIR/Quotum.app after installing into user Applications"
 
-# === B0-2：对照用例 ② —— CROSSPET_SYSTEM_APP_DIR 与目标安装目录为同一路径（尾斜杠 + 软链接）时，目标新包绝不被误删 ===
+# === B0-2：对照用例 ② —— QUOTUM_SYSTEM_APP_DIR 与目标安装目录为同一路径（尾斜杠 + 软链接）时，目标新包绝不被误删 ===
 # 2a: 同路径 + 尾斜杠
 B0_SAME_HOME="$WORK/b0-same-home"
 B0_SAME_SYS="$WORK/b0-same-sysapps"
 mkdir -p "$B0_SAME_HOME/Applications" "$B0_SAME_SYS"
-OUT=$(HOME="$B0_SAME_HOME" CROSSPET_SYSTEM_APP_DIR="$B0_SAME_SYS/" CROSSPET_APP_DIR="$B0_SAME_SYS///" CROSSPET_NO_OPEN=1 run_guarded "$B0_STUBS" bash "$ROOT/get.sh" 2>&1) || {
+OUT=$(HOME="$B0_SAME_HOME" QUOTUM_SYSTEM_APP_DIR="$B0_SAME_SYS/" QUOTUM_APP_DIR="$B0_SAME_SYS///" QUOTUM_NO_OPEN=1 run_guarded "$B0_STUBS" bash "$ROOT/get.sh" 2>&1) || {
   echo "$OUT" >&2
   fail "B0-2a get.sh same system/target dir with trailing slashes failed"
 }
-[ -d "$B0_SAME_SYS/CrossPet.app" ] || fail "B0-2a target app was mistakenly deleted when SYSTEM_APP_DIR == TARGET"
-[ "$(cat "$B0_SAME_SYS/CrossPet.app/Contents/marker.txt")" = "new-version" ] || fail "B0-2a marker mismatch"
+[ -d "$B0_SAME_SYS/Quotum.app" ] || fail "B0-2a target app was mistakenly deleted when SYSTEM_APP_DIR == TARGET"
+[ "$(cat "$B0_SAME_SYS/Quotum.app/Contents/marker.txt")" = "new-version" ] || fail "B0-2a marker mismatch"
 if printf '%s' "$OUT" | grep -q "已删除旧位置的"; then
   fail "B0-2a should not attempt old-location deletion when SYSTEM_APP_DIR == TARGET: $OUT"
 fi
 
-# 2b: CROSSPET_SYSTEM_APP_DIR 通过软链接指向 $HOME/Applications（带尾斜杠）
+# 2b: QUOTUM_SYSTEM_APP_DIR 通过软链接指向 $HOME/Applications（带尾斜杠）
 B0_SYMLINK_HOME="$WORK/b0-symlink-home"
 mkdir -p "$B0_SYMLINK_HOME/Applications"
 ln -s "$B0_SYMLINK_HOME/Applications" "$WORK/b0-sys-link"
-OUT=$(HOME="$B0_SYMLINK_HOME" CROSSPET_SYSTEM_APP_DIR="$WORK/b0-sys-link/" CROSSPET_APP_DIR="$B0_SYMLINK_HOME/Applications/" CROSSPET_NO_OPEN=1 run_guarded "$B0_STUBS" bash "$ROOT/get.sh" 2>&1) || {
+OUT=$(HOME="$B0_SYMLINK_HOME" QUOTUM_SYSTEM_APP_DIR="$WORK/b0-sys-link/" QUOTUM_APP_DIR="$B0_SYMLINK_HOME/Applications/" QUOTUM_NO_OPEN=1 run_guarded "$B0_STUBS" bash "$ROOT/get.sh" 2>&1) || {
   echo "$OUT" >&2
   fail "B0-2b get.sh symlinked SYSTEM_APP_DIR -> user Applications failed"
 }
-[ -d "$B0_SYMLINK_HOME/Applications/CrossPet.app" ] || fail "B0-2b target app deleted when SYSTEM_APP_DIR symlinked to target"
-[ "$(cat "$B0_SYMLINK_HOME/Applications/CrossPet.app/Contents/marker.txt")" = "new-version" ] || fail "B0-2b marker mismatch"
+[ -d "$B0_SYMLINK_HOME/Applications/Quotum.app" ] || fail "B0-2b target app deleted when SYSTEM_APP_DIR symlinked to target"
+[ "$(cat "$B0_SYMLINK_HOME/Applications/Quotum.app/Contents/marker.txt")" = "new-version" ] || fail "B0-2b marker mismatch"
 if printf '%s' "$OUT" | grep -q "已删除旧位置的"; then
   fail "B0-2b should not delete target when SYSTEM_APP_DIR is a symlink to target: $OUT"
 fi
-pass "B0-2 get.sh preserves target app when CROSSPET_SYSTEM_APP_DIR matches target (trailing slashes & symlink)"
+pass "B0-2 get.sh preserves target app when QUOTUM_SYSTEM_APP_DIR matches target (trailing slashes & symlink)"
 
-# === B0-3：uninstall.sh 与 get.sh uninstall 在隔离 CROSSPET_SYSTEM_APP_DIR 下完整卸载 ===
+# === B0-3：uninstall.sh 与 get.sh uninstall 在隔离 QUOTUM_SYSTEM_APP_DIR 下完整卸载 ===
 for umode in uninstall-sh get-sh-uninstall; do
   B0_UN_HOME="$WORK/b0-un-$umode-home"
   B0_UN_SYS="$WORK/b0-un-$umode-sys"
-  mkdir -p "$B0_UN_HOME/Applications/CrossPet.app/Contents" "$B0_UN_SYS/CrossPet.app/Contents" "$B0_UN_HOME/Library/Application Support/CrossPet"
-  printf 'lock\n' > "$B0_UN_HOME/Library/Application Support/CrossPet/instance.lock"
+  mkdir -p "$B0_UN_HOME/Applications/Quotum.app/Contents" "$B0_UN_SYS/Quotum.app/Contents" "$B0_UN_HOME/Library/Application Support/Quotum"
+  printf 'lock\n' > "$B0_UN_HOME/Library/Application Support/Quotum/instance.lock"
   if [ "$umode" = "uninstall-sh" ]; then
-    OUT=$(HOME="$B0_UN_HOME" CROSSPET_SYSTEM_APP_DIR="$B0_UN_SYS" CROSSPET_PURGE_DATA=0 run_guarded "$B0_STUBS" bash "$ROOT/uninstall.sh" 2>&1) || {
+    OUT=$(HOME="$B0_UN_HOME" QUOTUM_SYSTEM_APP_DIR="$B0_UN_SYS" QUOTUM_PURGE_DATA=0 run_guarded "$B0_STUBS" bash "$ROOT/uninstall.sh" 2>&1) || {
       echo "$OUT" >&2
       fail "B0-3 ($umode) failed"
     }
   else
-    OUT=$(HOME="$B0_UN_HOME" CROSSPET_SYSTEM_APP_DIR="$B0_UN_SYS" CROSSPET_PURGE_DATA=0 run_guarded "$B0_STUBS" bash "$ROOT/get.sh" uninstall 2>&1) || {
+    OUT=$(HOME="$B0_UN_HOME" QUOTUM_SYSTEM_APP_DIR="$B0_UN_SYS" QUOTUM_PURGE_DATA=0 run_guarded "$B0_STUBS" bash "$ROOT/get.sh" uninstall 2>&1) || {
       echo "$OUT" >&2
       fail "B0-3 ($umode) failed"
     }
   fi
-  [ ! -e "$B0_UN_HOME/Applications/CrossPet.app" ] || fail "B0-3 ($umode) user app not removed"
-  [ ! -e "$B0_UN_SYS/CrossPet.app" ] || fail "B0-3 ($umode) isolated system app not removed"
-  [ ! -e "$B0_UN_HOME/Library/Application Support/CrossPet/instance.lock" ] || fail "B0-3 ($umode) instance.lock not removed"
+  [ ! -e "$B0_UN_HOME/Applications/Quotum.app" ] || fail "B0-3 ($umode) user app not removed"
+  [ ! -e "$B0_UN_SYS/Quotum.app" ] || fail "B0-3 ($umode) isolated system app not removed"
+  [ ! -e "$B0_UN_HOME/Library/Application Support/Quotum/instance.lock" ] || fail "B0-3 ($umode) instance.lock not removed"
 done
-pass "B0-3 uninstall.sh & get.sh uninstall remove isolated CROSSPET_SYSTEM_APP_DIR and user app cleanly"
+pass "B0-3 uninstall.sh & get.sh uninstall remove isolated QUOTUM_SYSTEM_APP_DIR and user app cleanly"
 
-# === B0-5：恶意 CROSSPET_TMP_DIR（目录 / 软链接 / 尾斜杠软链接）在卸载路径中绝不被删除 ===
+# === B0-5：恶意 QUOTUM_TMP_DIR（目录 / 软链接 / 尾斜杠软链接）在卸载路径中绝不被删除 ===
 for umode in uninstall-sh get-sh-uninstall; do
   for tcase in dir symlink symlink-slash; do
     B0_TMP_HOME="$WORK/b0-tmp-$umode-$tcase-home"
     B0_TMP_SYS="$WORK/b0-tmp-$umode-$tcase-sys"
     B0_VICTIM_DIR="$WORK/b0-tmp-$umode-$tcase-victim"
     B0_VICTIM_LINK="$WORK/b0-tmp-$umode-$tcase-link"
-    mkdir -p "$B0_TMP_HOME/Applications/CrossPet.app/Contents" "$B0_TMP_SYS/CrossPet.app/Contents" \
-      "$B0_TMP_HOME/Library/Application Support/CrossPet" "$B0_VICTIM_DIR"
-    printf 'lock\n' > "$B0_TMP_HOME/Library/Application Support/CrossPet/instance.lock"
+    mkdir -p "$B0_TMP_HOME/Applications/Quotum.app/Contents" "$B0_TMP_SYS/Quotum.app/Contents" \
+      "$B0_TMP_HOME/Library/Application Support/Quotum" "$B0_VICTIM_DIR"
+    printf 'lock\n' > "$B0_TMP_HOME/Library/Application Support/Quotum/instance.lock"
     printf 'do-not-delete\n' > "$B0_VICTIM_DIR/sentinel.txt"
 
     case "$tcase" in
@@ -336,20 +336,20 @@ for umode in uninstall-sh get-sh-uninstall; do
     esac
 
     if [ "$umode" = "uninstall-sh" ]; then
-      OUT=$(HOME="$B0_TMP_HOME" CROSSPET_SYSTEM_APP_DIR="$B0_TMP_SYS" CROSSPET_TMP_DIR="$MALICIOUS_TMP" CROSSPET_PURGE_DATA=0 run_guarded "$B0_STUBS" bash "$ROOT/uninstall.sh" 2>&1) || {
+      OUT=$(HOME="$B0_TMP_HOME" QUOTUM_SYSTEM_APP_DIR="$B0_TMP_SYS" QUOTUM_TMP_DIR="$MALICIOUS_TMP" QUOTUM_PURGE_DATA=0 run_guarded "$B0_STUBS" bash "$ROOT/uninstall.sh" 2>&1) || {
         echo "$OUT" >&2
         fail "B0-5 ($umode/$tcase) failed"
       }
     else
-      OUT=$(HOME="$B0_TMP_HOME" CROSSPET_SYSTEM_APP_DIR="$B0_TMP_SYS" CROSSPET_TMP_DIR="$MALICIOUS_TMP" CROSSPET_PURGE_DATA=0 run_guarded "$B0_STUBS" bash "$ROOT/get.sh" uninstall 2>&1) || {
+      OUT=$(HOME="$B0_TMP_HOME" QUOTUM_SYSTEM_APP_DIR="$B0_TMP_SYS" QUOTUM_TMP_DIR="$MALICIOUS_TMP" QUOTUM_PURGE_DATA=0 run_guarded "$B0_STUBS" bash "$ROOT/get.sh" uninstall 2>&1) || {
         echo "$OUT" >&2
         fail "B0-5 ($umode/$tcase) failed"
       }
     fi
 
-    [ ! -e "$B0_TMP_HOME/Applications/CrossPet.app" ] || fail "B0-5 ($umode/$tcase) user app not removed"
-    [ ! -e "$B0_TMP_SYS/CrossPet.app" ] || fail "B0-5 ($umode/$tcase) isolated system app not removed"
-    [ ! -e "$B0_TMP_HOME/Library/Application Support/CrossPet/instance.lock" ] || fail "B0-5 ($umode/$tcase) instance.lock not removed"
+    [ ! -e "$B0_TMP_HOME/Applications/Quotum.app" ] || fail "B0-5 ($umode/$tcase) user app not removed"
+    [ ! -e "$B0_TMP_SYS/Quotum.app" ] || fail "B0-5 ($umode/$tcase) isolated system app not removed"
+    [ ! -e "$B0_TMP_HOME/Library/Application Support/Quotum/instance.lock" ] || fail "B0-5 ($umode/$tcase) instance.lock not removed"
     [ -d "$B0_VICTIM_DIR" ] || fail "B0-5 ($umode/$tcase) victim directory was deleted!"
     [ -f "$B0_VICTIM_DIR/sentinel.txt" ] || fail "B0-5 ($umode/$tcase) victim sentinel file was deleted!"
     [ "$(cat "$B0_VICTIM_DIR/sentinel.txt")" = "do-not-delete" ] || fail "B0-5 ($umode/$tcase) victim sentinel file corrupted!"
@@ -358,48 +358,48 @@ for umode in uninstall-sh get-sh-uninstall; do
     fi
   done
 done
-pass "B0-5 uninstall.sh & get.sh uninstall completely ignore malicious CROSSPET_TMP_DIR (dir / symlink / symlink-slash)"
+pass "B0-5 uninstall.sh & get.sh uninstall completely ignore malicious QUOTUM_TMP_DIR (dir / symlink / symlink-slash)"
 
-# === B1-1：get.sh 带尾斜杠 CROSSPET_APP_DIR="$TMP_HOME/Applications/" 防误删 + 无多余斜杠 ===
+# === B1-1：get.sh 带尾斜杠 QUOTUM_APP_DIR="$TMP_HOME/Applications/" 防误删 + 无多余斜杠 ===
 B1_HOME="$WORK/b1-trailing-home"
 B1_STUBS="$WORK/b1-stubs"
 mkdir -p "$B1_HOME/Applications"
 make_base_stubs "$B1_STUBS"
 
-OUT=$(HOME="$B1_HOME" CROSSPET_APP_DIR="$B1_HOME/Applications/" CROSSPET_NO_OPEN=1 run_guarded "$B1_STUBS" bash "$ROOT/get.sh" 2>&1) || {
+OUT=$(HOME="$B1_HOME" QUOTUM_APP_DIR="$B1_HOME/Applications/" QUOTUM_NO_OPEN=1 run_guarded "$B1_STUBS" bash "$ROOT/get.sh" 2>&1) || {
   echo "$OUT" >&2
   fail "B1-1 get.sh with trailing slash failed"
 }
-[ -d "$B1_HOME/Applications/CrossPet.app" ] || fail "B1-1 target app missing after trailing-slash get.sh"
-[ "$(cat "$B1_HOME/Applications/CrossPet.app/Contents/marker.txt")" = "new-version" ] || fail "B1-1 target app marker mismatch"
-if printf '%s' "$OUT" | grep -q "//CrossPet.app"; then
-  fail "B1-1 output still contains double slash //CrossPet.app: $OUT"
+[ -d "$B1_HOME/Applications/Quotum.app" ] || fail "B1-1 target app missing after trailing-slash get.sh"
+[ "$(cat "$B1_HOME/Applications/Quotum.app/Contents/marker.txt")" = "new-version" ] || fail "B1-1 target app marker mismatch"
+if printf '%s' "$OUT" | grep -q "//Quotum.app"; then
+  fail "B1-1 output still contains double slash //Quotum.app: $OUT"
 fi
-pass "B1-1 get.sh trailing slash CROSSPET_APP_DIR preserves installed app with clean path"
+pass "B1-1 get.sh trailing slash QUOTUM_APP_DIR preserves installed app with clean path"
 
-# === B1-2：get.sh 软链接别名 CROSSPET_APP_DIR="$TMP_HOME/AppsAlias/" -> "$TMP_HOME/Applications" 防误删 ===
+# === B1-2：get.sh 软链接别名 QUOTUM_APP_DIR="$TMP_HOME/AppsAlias/" -> "$TMP_HOME/Applications" 防误删 ===
 B1_LINK_HOME="$WORK/b1-symlink-home"
 mkdir -p "$B1_LINK_HOME/Applications"
 ln -s "$B1_LINK_HOME/Applications" "$B1_LINK_HOME/AppsAlias"
 
-OUT=$(HOME="$B1_LINK_HOME" CROSSPET_APP_DIR="$B1_LINK_HOME/AppsAlias/" CROSSPET_NO_OPEN=1 run_guarded "$B1_STUBS" bash "$ROOT/get.sh" 2>&1) || {
+OUT=$(HOME="$B1_LINK_HOME" QUOTUM_APP_DIR="$B1_LINK_HOME/AppsAlias/" QUOTUM_NO_OPEN=1 run_guarded "$B1_STUBS" bash "$ROOT/get.sh" 2>&1) || {
   echo "$OUT" >&2
   fail "B1-2 get.sh with symlink alias failed"
 }
-[ -d "$B1_LINK_HOME/Applications/CrossPet.app" ] || fail "B1-2 target app deleted by symlink alias mismatch"
-[ -d "$B1_LINK_HOME/AppsAlias/CrossPet.app" ] || fail "B1-2 symlink view of target app missing"
-[ "$(cat "$B1_LINK_HOME/Applications/CrossPet.app/Contents/marker.txt")" = "new-version" ] || fail "B1-2 marker mismatch"
-pass "B1-2 get.sh symlink alias CROSSPET_APP_DIR preserves installed app via canonical + -ef guard"
+[ -d "$B1_LINK_HOME/Applications/Quotum.app" ] || fail "B1-2 target app deleted by symlink alias mismatch"
+[ -d "$B1_LINK_HOME/AppsAlias/Quotum.app" ] || fail "B1-2 symlink view of target app missing"
+[ "$(cat "$B1_LINK_HOME/Applications/Quotum.app/Contents/marker.txt")" = "new-version" ] || fail "B1-2 marker mismatch"
+pass "B1-2 get.sh symlink alias QUOTUM_APP_DIR preserves installed app via canonical + -ef guard"
 
 # === B1-3：get.sh 尚未创建的带多重尾斜杠自定义目录规范化 ===
 B1_NEW_HOME="$WORK/b1-newdir-home"
 mkdir -p "$B1_NEW_HOME"
-OUT=$(HOME="$B1_NEW_HOME" CROSSPET_APP_DIR="$B1_NEW_HOME/Custom/Sub///" CROSSPET_NO_OPEN=1 run_guarded "$B1_STUBS" bash "$ROOT/get.sh" 2>&1) || {
+OUT=$(HOME="$B1_NEW_HOME" QUOTUM_APP_DIR="$B1_NEW_HOME/Custom/Sub///" QUOTUM_NO_OPEN=1 run_guarded "$B1_STUBS" bash "$ROOT/get.sh" 2>&1) || {
   echo "$OUT" >&2
   fail "B1-3 get.sh non-existent custom dir with trailing slashes failed"
 }
-[ -d "$B1_NEW_HOME/Custom/Sub/CrossPet.app" ] || fail "B1-3 custom nested app missing"
-if printf '%s' "$OUT" | grep -q "//CrossPet.app"; then
+[ -d "$B1_NEW_HOME/Custom/Sub/Quotum.app" ] || fail "B1-3 custom nested app missing"
+if printf '%s' "$OUT" | grep -q "//Quotum.app"; then
   fail "B1-3 output contains double slash: $OUT"
 fi
 pass "B1-3 get.sh normalizes non-existent nested dir with multiple trailing slashes"
@@ -408,9 +408,9 @@ pass "B1-3 get.sh normalizes non-existent nested dir with multiple trailing slas
 for mode in uninstall-sh get-sh-uninstall get-sh-install; do
   B2_HOME="$WORK/b2-$mode-home"
   B2_STUBS="$WORK/b2-$mode-stubs"
-  mkdir -p "$B2_HOME/Applications/CrossPet.app/Contents" "$B2_HOME/Library/Application Support/CrossPet"
-  printf 'keep-app\n' > "$B2_HOME/Applications/CrossPet.app/Contents/keep.txt"
-  printf 'lock-held\n' > "$B2_HOME/Library/Application Support/CrossPet/instance.lock"
+  mkdir -p "$B2_HOME/Applications/Quotum.app/Contents" "$B2_HOME/Library/Application Support/Quotum"
+  printf 'keep-app\n' > "$B2_HOME/Applications/Quotum.app/Contents/keep.txt"
+  printf 'lock-held\n' > "$B2_HOME/Library/Application Support/Quotum/instance.lock"
   make_base_stubs "$B2_STUBS"
   cat > "$B2_STUBS/pgrep" <<'EOF'
 #!/usr/bin/env bash
@@ -421,19 +421,19 @@ EOF
   rc=0
   case "$mode" in
     uninstall-sh)
-      OUT=$(HOME="$B2_HOME" CROSSPET_PURGE_DATA=0 run_guarded "$B2_STUBS" bash "$ROOT/uninstall.sh" 2>&1) || rc=$?
+      OUT=$(HOME="$B2_HOME" QUOTUM_PURGE_DATA=0 run_guarded "$B2_STUBS" bash "$ROOT/uninstall.sh" 2>&1) || rc=$?
       ;;
     get-sh-uninstall)
-      OUT=$(HOME="$B2_HOME" CROSSPET_PURGE_DATA=0 run_guarded "$B2_STUBS" bash "$ROOT/get.sh" uninstall 2>&1) || rc=$?
+      OUT=$(HOME="$B2_HOME" QUOTUM_PURGE_DATA=0 run_guarded "$B2_STUBS" bash "$ROOT/get.sh" uninstall 2>&1) || rc=$?
       ;;
     get-sh-install)
-      OUT=$(HOME="$B2_HOME" CROSSPET_APP_DIR="$B2_HOME/Applications" CROSSPET_NO_OPEN=1 run_guarded "$B2_STUBS" bash "$ROOT/get.sh" install 2>&1) || rc=$?
+      OUT=$(HOME="$B2_HOME" QUOTUM_APP_DIR="$B2_HOME/Applications" QUOTUM_NO_OPEN=1 run_guarded "$B2_STUBS" bash "$ROOT/get.sh" install 2>&1) || rc=$?
       ;;
   esac
 
   [ "$rc" -ne 0 ] || fail "B2 ($mode) expected non-zero exit when pgrep returns 3, got 0: $OUT"
-  [ -f "$B2_HOME/Applications/CrossPet.app/Contents/keep.txt" ] || fail "B2 ($mode) app bundle was modified/deleted despite pgrep=3"
-  [ -f "$B2_HOME/Library/Application Support/CrossPet/instance.lock" ] || fail "B2 ($mode) instance.lock was deleted despite pgrep=3"
+  [ -f "$B2_HOME/Applications/Quotum.app/Contents/keep.txt" ] || fail "B2 ($mode) app bundle was modified/deleted despite pgrep=3"
+  [ -f "$B2_HOME/Library/Application Support/Quotum/instance.lock" ] || fail "B2 ($mode) instance.lock was deleted despite pgrep=3"
   printf '%s' "$OUT" | grep -q "pgrep" || fail "B2 ($mode) error output missing pgrep diagnostic: $OUT"
   pass "B2 ($mode) aborts non-zero on pgrep exit 3 while preserving app and instance.lock"
 done
@@ -442,9 +442,9 @@ done
 B2_POLL_HOME="$WORK/b2-poll-home"
 B2_POLL_STUBS="$WORK/b2-poll-stubs"
 B2_COUNT="$WORK/b2-poll-count"
-mkdir -p "$B2_POLL_HOME/Applications/CrossPet.app/Contents" "$B2_POLL_HOME/Library/Application Support/CrossPet"
-printf 'keep-app\n' > "$B2_POLL_HOME/Applications/CrossPet.app/Contents/keep.txt"
-printf 'lock-held\n' > "$B2_POLL_HOME/Library/Application Support/CrossPet/instance.lock"
+mkdir -p "$B2_POLL_HOME/Applications/Quotum.app/Contents" "$B2_POLL_HOME/Library/Application Support/Quotum"
+printf 'keep-app\n' > "$B2_POLL_HOME/Applications/Quotum.app/Contents/keep.txt"
+printf 'lock-held\n' > "$B2_POLL_HOME/Library/Application Support/Quotum/instance.lock"
 make_base_stubs "$B2_POLL_STUBS"
 printf '0\n' > "$B2_COUNT"
 cat > "$B2_POLL_STUBS/pgrep" <<EOF
@@ -460,10 +460,10 @@ EOF
 chmod +x "$B2_POLL_STUBS/pgrep"
 
 rc=0
-OUT=$(HOME="$B2_POLL_HOME" CROSSPET_PURGE_DATA=0 run_guarded "$B2_POLL_STUBS" bash "$ROOT/uninstall.sh" 2>&1) || rc=$?
+OUT=$(HOME="$B2_POLL_HOME" QUOTUM_PURGE_DATA=0 run_guarded "$B2_POLL_STUBS" bash "$ROOT/uninstall.sh" 2>&1) || rc=$?
 [ "$rc" -ne 0 ] || fail "B2-3 poll pgrep=3 expected non-zero exit"
-[ -f "$B2_POLL_HOME/Applications/CrossPet.app/Contents/keep.txt" ] || fail "B2-3 app deleted after poll pgrep=3"
-[ -f "$B2_POLL_HOME/Library/Application Support/CrossPet/instance.lock" ] || fail "B2-3 lock deleted after poll pgrep=3"
+[ -f "$B2_POLL_HOME/Applications/Quotum.app/Contents/keep.txt" ] || fail "B2-3 app deleted after poll pgrep=3"
+[ -f "$B2_POLL_HOME/Library/Application Support/Quotum/instance.lock" ] || fail "B2-3 lock deleted after poll pgrep=3"
 pass "B2-3 uninstall.sh aborts non-zero when pgrep returns 3 during stop polling"
 
 # === R1：双重 mv 失败（替换失败 + 回滚也失败）与单重 mv 失败（回滚成功）隔离回归测试 ===
@@ -471,26 +471,26 @@ pass "B2-3 uninstall.sh aborts non-zero when pgrep returns 3 during stop polling
 FAKE_REPO="$WORK/fake-repo"
 mkdir -p "$FAKE_REPO/app" "$FAKE_REPO/build"
 cp "$ROOT/install.sh" "$ROOT/update.sh" "$FAKE_REPO/"
-printf '1.9.9-test\n' > "$FAKE_REPO/VERSION"
+printf '2.0.0-test\n' > "$FAKE_REPO/VERSION"
 cat > "$FAKE_REPO/app/build.sh" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-rm -rf build/CrossPet.app
-ditto "$FAKE_SRC/CrossPet.app" build/CrossPet.app
+rm -rf build/Quotum.app
+ditto "$FAKE_SRC/Quotum.app" build/Quotum.app
 EOF
 chmod +x "$FAKE_REPO/app/build.sh"
 
-# 补充验证 update.sh 在仅存在 CROSSPET_SYSTEM_APP_DIR/CrossPet.app 时自动命中系统目录更新
+# 补充验证 update.sh 在仅存在 QUOTUM_SYSTEM_APP_DIR/Quotum.app 时自动命中系统目录更新
 B0_UPD_HOME="$WORK/b0-upd-home"
 B0_UPD_SYS="$WORK/b0-upd-sys"
-mkdir -p "$B0_UPD_HOME/Applications" "$B0_UPD_SYS/CrossPet.app/Contents"
-printf 'old-sys\n' > "$B0_UPD_SYS/CrossPet.app/Contents/marker.txt"
-OUT=$(HOME="$B0_UPD_HOME" CROSSPET_SYSTEM_APP_DIR="$B0_UPD_SYS" CROSSPET_NO_OPEN=1 CROSSPET_SKIP_PULL=1 run_guarded "$B0_STUBS" bash "$FAKE_REPO/update.sh" 2>&1) || {
+mkdir -p "$B0_UPD_HOME/Applications" "$B0_UPD_SYS/Quotum.app/Contents"
+printf 'old-sys\n' > "$B0_UPD_SYS/Quotum.app/Contents/marker.txt"
+OUT=$(HOME="$B0_UPD_HOME" QUOTUM_SYSTEM_APP_DIR="$B0_UPD_SYS" QUOTUM_NO_OPEN=1 QUOTUM_SKIP_PULL=1 run_guarded "$B0_STUBS" bash "$FAKE_REPO/update.sh" 2>&1) || {
   echo "$OUT" >&2
-  fail "B0-4 update.sh targeting isolated CROSSPET_SYSTEM_APP_DIR failed"
+  fail "B0-4 update.sh targeting isolated QUOTUM_SYSTEM_APP_DIR failed"
 }
-[ "$(cat "$B0_UPD_SYS/CrossPet.app/Contents/marker.txt")" = "new-version" ] || fail "B0-4 update.sh did not update isolated system app"
-pass "B0-4 update.sh respects CROSSPET_SYSTEM_APP_DIR when existing app lives in system dir"
+[ "$(cat "$B0_UPD_SYS/Quotum.app/Contents/marker.txt")" = "new-version" ] || fail "B0-4 update.sh did not update isolated system app"
+pass "B0-4 update.sh respects QUOTUM_SYSTEM_APP_DIR when existing app lives in system dir"
 
 run_r1_double_mv_fail() {
   local label="$1"
@@ -498,8 +498,8 @@ run_r1_double_mv_fail() {
   local r1_home="$WORK/r1-double-$label-home"
   local r1_stubs="$WORK/r1-double-$label-stubs"
   local r1_count="$WORK/r1-double-$label-count"
-  mkdir -p "$r1_home/Applications/CrossPet.app/Contents"
-  printf 'old-app\n' > "$r1_home/Applications/CrossPet.app/Contents/marker.txt"
+  mkdir -p "$r1_home/Applications/Quotum.app/Contents"
+  printf 'old-app\n' > "$r1_home/Applications/Quotum.app/Contents/marker.txt"
   make_base_stubs "$r1_stubs"
   printf '0\n' > "$r1_count"
   cat > "$r1_stubs/mv" <<EOF
@@ -515,14 +515,14 @@ EOF
   chmod +x "$r1_stubs/mv"
 
   local rc=0 out=""
-  out=$(HOME="$r1_home" CROSSPET_APP_DIR="$r1_home/Applications/" CROSSPET_NO_OPEN=1 CROSSPET_SKIP_PULL=1 run_guarded "$r1_stubs" bash -c "$script_cmd" 2>&1) || rc=$?
+  out=$(HOME="$r1_home" QUOTUM_APP_DIR="$r1_home/Applications/" QUOTUM_NO_OPEN=1 QUOTUM_SKIP_PULL=1 run_guarded "$r1_stubs" bash -c "$script_cmd" 2>&1) || rc=$?
   [ "$rc" -ne 0 ] || fail "R1 double-mv ($label) expected non-zero exit"
   if printf '%s' "$out" | grep -q "已回滚"; then
     fail "R1 double-mv ($label) lied about rollback succeeding: $out"
   fi
-  printf '%s' "$out" | grep -q "CrossPet.app.old." || fail "R1 double-mv ($label) did not print backup path: $out"
+  printf '%s' "$out" | grep -q "Quotum.app.old." || fail "R1 double-mv ($label) did not print backup path: $out"
   local backup_found
-  backup_found=$(ls -d "$r1_home/Applications"/CrossPet.app.old.* 2>/dev/null | head -n 1 || true)
+  backup_found=$(ls -d "$r1_home/Applications"/Quotum.app.old.* 2>/dev/null | head -n 1 || true)
   [ -n "$backup_found" ] && [ -f "$backup_found/Contents/marker.txt" ] || fail "R1 double-mv ($label) backup missing on disk"
   [ "$(cat "$backup_found/Contents/marker.txt")" = "old-app" ] || fail "R1 double-mv ($label) backup contents mismatch"
   pass "R1 double-mv failure ($label) reports rollback failure honestly and prints backup path"
@@ -536,8 +536,8 @@ run_r1_double_mv_fail "update-sh" "bash '$FAKE_REPO/update.sh'"
 R1_OK_HOME="$WORK/r1-rollback-ok-home"
 R1_OK_STUBS="$WORK/r1-rollback-ok-stubs"
 R1_OK_COUNT="$WORK/r1-rollback-ok-count"
-mkdir -p "$R1_OK_HOME/Applications/CrossPet.app/Contents"
-printf 'old-app\n' > "$R1_OK_HOME/Applications/CrossPet.app/Contents/marker.txt"
+mkdir -p "$R1_OK_HOME/Applications/Quotum.app/Contents"
+printf 'old-app\n' > "$R1_OK_HOME/Applications/Quotum.app/Contents/marker.txt"
 make_base_stubs "$R1_OK_STUBS"
 printf '0\n' > "$R1_OK_COUNT"
 cat > "$R1_OK_STUBS/mv" <<EOF
@@ -553,11 +553,11 @@ EOF
 chmod +x "$R1_OK_STUBS/mv"
 
 rc=0
-OUT=$(HOME="$R1_OK_HOME" CROSSPET_APP_DIR="$R1_OK_HOME/Applications/" CROSSPET_NO_OPEN=1 run_guarded "$R1_OK_STUBS" bash "$ROOT/get.sh" 2>&1) || rc=$?
+OUT=$(HOME="$R1_OK_HOME" QUOTUM_APP_DIR="$R1_OK_HOME/Applications/" QUOTUM_NO_OPEN=1 run_guarded "$R1_OK_STUBS" bash "$ROOT/get.sh" 2>&1) || rc=$?
 [ "$rc" -ne 0 ] || fail "R1 single-mv rollback expected non-zero exit"
 printf '%s' "$OUT" | grep -q "已回滚恢复原有应用" || fail "R1 single-mv rollback missing rollback confirmation: $OUT"
-[ -f "$R1_OK_HOME/Applications/CrossPet.app/Contents/marker.txt" ] || fail "R1 single-mv rollback target missing"
-[ "$(cat "$R1_OK_HOME/Applications/CrossPet.app/Contents/marker.txt")" = "old-app" ] || fail "R1 single-mv rollback did not restore original app"
+[ -f "$R1_OK_HOME/Applications/Quotum.app/Contents/marker.txt" ] || fail "R1 single-mv rollback target missing"
+[ "$(cat "$R1_OK_HOME/Applications/Quotum.app/Contents/marker.txt")" = "old-app" ] || fail "R1 single-mv rollback did not restore original app"
 pass "R1 single-mv failure restores original app and verifies [ -d TARGET_APP ]"
 
 echo "ALL SCRIPT REGRESSION TESTS PASSED"

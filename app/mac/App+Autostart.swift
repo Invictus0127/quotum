@@ -5,7 +5,7 @@ import Darwin
 private func bsdFlock(_ fd: Int32, _ operation: Int32) -> Int32
 
 /// 用户级单实例文件锁：在创建菜单栏和启动额度轮询前获取独占非阻塞 `flock`，
-/// 防止短时间重复拉起多个 CrossPet 进程互相覆盖状态、争抢 CLI 和污染日志。
+/// 防止短时间重复拉起多个 Quotum 进程互相覆盖状态、争抢 CLI 和污染日志。
 enum SingleInstanceLock {
     enum AcquireResult: Equatable {
         case acquired
@@ -17,7 +17,7 @@ enum SingleInstanceLock {
 
     static var defaultURL: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("CrossPet/instance.lock")
+            .appendingPathComponent("Quotum/instance.lock")
     }
 
     /// 供测试或辅助进程尝试检测文件锁状态

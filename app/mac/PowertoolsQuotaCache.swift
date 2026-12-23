@@ -67,14 +67,14 @@ enum PowertoolsQuotaCache {
         let scope: String?
         /// 逐窗口解析出的新鲜有效读数（保留真实 `lastAt` 观测时间，不伪造为读取时刻）
         let readings: [MenuQuotaWindow: MenuQuotaReading]
-        /// 对应的结构化汇总载荷（供网页桌宠与兼容调用）
+        /// 对应的结构化汇总载荷（供兼容调用与单测校验）
         let summary: [String: Any]
     }
 
     static func resolveSource(override: Source? = nil,
                               env: [String: String] = ProcessInfo.processInfo.environment) -> Source {
         if let override { return override }
-        if let raw = env["CROSSPET_POWERTOOLS_QUOTA_DIR"] {
+        if let raw = env["QUOTUM_POWERTOOLS_QUOTA_DIR"] {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? .disabled : .directory(URL(fileURLWithPath: trimmed, isDirectory: true))
         }

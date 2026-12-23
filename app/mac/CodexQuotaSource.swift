@@ -3,7 +3,7 @@ import Foundation
 
 // MARK: GPT（Codex）本地 CLI 额度来源
 // 起 `codex app-server`，问 account/rateLimits/read——Codex 用它自己的登录状态向 OpenAI 查实时额度
-// （不对话、不耗额度；CrossPet 不碰凭据）。
+// （不对话、不耗额度；Quotum 不碰凭据）。
 enum CodexQuotaSource {
     struct WindowReading: Equatable {
         let usedPercent: Double
@@ -41,7 +41,7 @@ enum CodexQuotaSource {
     static func findBinary() -> String? {
         let fm = FileManager.default
         let env = ProcessInfo.processInfo.environment
-        if let o = env["CROSSPET_CODEX_BIN"] {
+        if let o = env["QUOTUM_CODEX_BIN"] {
             return fm.isExecutableFile(atPath: o) ? o : nil
         }
         if let c = cachedBinary, fm.isExecutableFile(atPath: c) { return c }
@@ -61,7 +61,7 @@ enum CodexQuotaSource {
                               homeDir: String = FileManager.default.homeDirectoryForCurrentUser.path,
                               isExecutable: (String) -> Bool,
                               shellLookup: () -> String?) -> String? {
-        if let override = env["CROSSPET_CODEX_BIN"] {
+        if let override = env["QUOTUM_CODEX_BIN"] {
             let trimmed = override.trimmingCharacters(in: .whitespacesAndNewlines)
             return (!trimmed.isEmpty && isExecutable(trimmed)) ? trimmed : nil
         }
@@ -481,7 +481,7 @@ enum CodexQuotaSource {
         let send = { (o: [String: Any]) in
             if let d = try? JSONSerialization.data(withJSONObject: o) { try? inPipe.fileHandleForWriting.write(contentsOf: d + Data([0x0A])) }
         }
-        send(["id": 1, "method": "initialize", "params": ["clientInfo": ["name": "crosspet", "version": "1"]]])
+        send(["id": 1, "method": "initialize", "params": ["clientInfo": ["name": "quotum", "version": "2"]]])
         send(["method": "initialized"])
         send(["id": 2, "method": "account/rateLimits/read"])
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { finish(nil, "超时（\(Int(timeout)) 秒没回）") }

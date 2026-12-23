@@ -1,13 +1,13 @@
 #!/bin/sh
-# 用假 codex 测 Mac 版问服务的各条路径：先 app/build.sh 编译，再 CROSSPET_CODEX_TIMEOUT=3 tests/codex_quota_probe.sh
+# 用假 codex 测 Mac 版问服务的各条路径：先 app/build.sh 编译，再 QUOTUM_CODEX_TIMEOUT=3 tests/codex_quota_probe.sh
 set -eu
 cd "$(dirname "$0")/.."
-BIN=build/CrossPet.app/Contents/MacOS/CrossPet
+BIN=build/Quotum.app/Contents/MacOS/Quotum
 FAKE="$(pwd)/tests/fake_codex.py"
 EMPTY=$(mktemp -d)   # 空的 CODEX_HOME：没有会话记录，失败时应该是 none
 fail=0
 check() {   # 模式 期望的 source 期望 error 里包含的字（可空）
-  out=$(CODEX_HOME="$EMPTY" CROSSPET_CODEX_BIN="$FAKE" FAKE_CODEX_MODE="$1" "$BIN" --codex-quota-probe)
+  out=$(CODEX_HOME="$EMPTY" QUOTUM_CODEX_BIN="$FAKE" FAKE_CODEX_MODE="$1" "$BIN" --codex-quota-probe)
   python3 - "$1" "$2" "$3" "$out" <<'PY' || fail=1
 import json, sys
 mode, src, err, out = sys.argv[1:5]
@@ -24,9 +24,9 @@ check nomethod none "method not found"
 check garbage none "超时"
 start=$(date +%s); check hang none "超时"; [ $(( $(date +%s) - start )) -le 8 ] || { echo "FAIL hang 超过 8 秒（超时没生效）"; fail=1; }
 # 对面一启动就退出：往它的 stdin 写东西不能把整个程序带崩（SIGPIPE），连跑 20 次
-crash=0; for i in $(seq 20); do CODEX_HOME="$EMPTY" CROSSPET_CODEX_BIN="$FAKE" FAKE_CODEX_MODE=exit "$BIN" --codex-quota-probe >/dev/null 2>&1 || crash=$((crash+1)); done
+crash=0; for i in $(seq 20); do CODEX_HOME="$EMPTY" QUOTUM_CODEX_BIN="$FAKE" FAKE_CODEX_MODE=exit "$BIN" --codex-quota-probe >/dev/null 2>&1 || crash=$((crash+1)); done
 [ $crash -eq 0 ] && echo "PASS exit-no-crash" || { echo "FAIL exit 崩了 $crash 次"; fail=1; }
-out=$(CODEX_HOME="$EMPTY" CROSSPET_CODEX_BIN=/nonexistent/codex "$BIN" --codex-quota-probe)
+out=$(CODEX_HOME="$EMPTY" QUOTUM_CODEX_BIN=/nonexistent/codex "$BIN" --codex-quota-probe)
 echo "$out" | grep -q '"source":"none"' && echo "PASS missing-binary" || { echo "FAIL missing-binary $out"; fail=1; }
 # 会话记录不可靠（Codex 回复了也不一定写额度），1.3.3 起不再读：有记录也应该是 none
 REC=$(mktemp -d); D="$REC/sessions/$(date +%Y/%m/%d)"; mkdir -p "$D"
@@ -34,7 +34,7 @@ now=$(date +%s)
 printf '{"timestamp":"2026-01-01T00:00:09Z","payload":{"rate_limits":{"primary":{"used_percent":70,"window_minutes":300,"resets_at":%s}}}}\n' $((now+600)) > "$D/rollout-a.jsonl"
 printf '{"timestamp":"2026-01-01T00:00:01Z","payload":{"rate_limits":{"primary":{"used_percent":10,"window_minutes":300,"resets_at":%s}}}}\n' $((now+600)) > "$D/rollout-b.jsonl"
 touch "$D/rollout-a.jsonl"; sleep 1; touch "$D/rollout-b.jsonl"   # b 文件更新，但记录更旧
-out=$(CODEX_HOME="$REC" CROSSPET_CODEX_BIN="$FAKE" FAKE_CODEX_MODE=auth "$BIN" --codex-quota-probe)
+out=$(CODEX_HOME="$REC" QUOTUM_CODEX_BIN="$FAKE" FAKE_CODEX_MODE=auth "$BIN" --codex-quota-probe)
 echo "$out" | grep -q '"source":"none"' && ! echo "$out" | grep -q 'used_percent' && echo "PASS records-ignored" || { echo "FAIL 不该再读会话记录 $out"; fail=1; }
 rm -rf "$REC"
 # 定时（每分钟一次）到点时要不要问：Codex 在干活（10 分钟内有不是 Stop 的事件）1 分钟问一次，闲着 2 分钟一次

@@ -1,23 +1,23 @@
 #!/usr/bin/env bash
-# CrossPet 卸载：停止运行进程 → 删除应用包与运行锁 → 可选清理偏好设置与日志（真实反映成功/失败，不假报成功）
+# Quotum 卸载：停止运行进程 → 删除应用包与运行锁 → 可选清理偏好设置与日志（真实反映成功/失败，不假报成功）
 set -uo pipefail
 cd "$(dirname "$0")"
 
 failed=0
 
 ask_purge() {
-  if [ "${CROSSPET_PURGE_DATA:-}" = "1" ]; then
+  if [ "${QUOTUM_PURGE_DATA:-}" = "1" ]; then
     return 0
   fi
-  if [ "${CROSSPET_PURGE_DATA:-}" = "0" ]; then
+  if [ "${QUOTUM_PURGE_DATA:-}" = "0" ]; then
     return 1
   fi
   local a=""
   if [ -t 0 ]; then
-    printf "是否一并删除偏好设置与运行日志（~/Library/Application Support/CrossPet、~/Library/Logs/CrossPet.log 与 io.github.crosspet 配置）？[y/N] "
+    printf "是否一并删除偏好设置与运行日志（~/Library/Application Support/Quotum、~/Library/Logs/Quotum.log 与 io.github.quotum 配置）？[y/N] "
     read -r a || a=""
   elif [ -r /dev/tty ]; then
-    printf "是否一并删除偏好设置与运行日志（~/Library/Application Support/CrossPet、~/Library/Logs/CrossPet.log 与 io.github.crosspet 配置）？[y/N] " > /dev/tty
+    printf "是否一并删除偏好设置与运行日志（~/Library/Application Support/Quotum、~/Library/Logs/Quotum.log 与 io.github.quotum 配置）？[y/N] " > /dev/tty
     read -r a < /dev/tty || a=""
   fi
   [ "$a" = "y" ] || [ "$a" = "Y" ]
@@ -101,9 +101,9 @@ app_bundle_path() {
   local dir
   dir=$(normalize_dir "$1")
   if [ "$dir" = "/" ]; then
-    printf '/CrossPet.app'
+    printf '/Quotum.app'
   else
-    printf '%s/CrossPet.app' "$dir"
+    printf '%s/Quotum.app' "$dir"
   fi
 }
 
@@ -118,12 +118,12 @@ is_same_path() {
   [ -n "$na" ] && [ "$na" = "$nb" ]
 }
 
-SYSTEM_APP_DIR=$(normalize_dir "${CROSSPET_SYSTEM_APP_DIR:-/Applications}")
+SYSTEM_APP_DIR=$(normalize_dir "${QUOTUM_SYSTEM_APP_DIR:-/Applications}")
 [ -n "$SYSTEM_APP_DIR" ] || SYSTEM_APP_DIR="/Applications"
 
 APP_DIR=""
-if [ -n "${CROSSPET_APP_DIR:-}" ]; then
-  APP_DIR=$(normalize_dir "$CROSSPET_APP_DIR")
+if [ -n "${QUOTUM_APP_DIR:-}" ]; then
+  APP_DIR=$(normalize_dir "$QUOTUM_APP_DIR")
 fi
 
 is_custom_app_dir() {
@@ -131,9 +131,9 @@ is_custom_app_dir() {
   ! is_same_path "$APP_DIR" "$HOME/Applications" && ! is_same_path "$APP_DIR" "$SYSTEM_APP_DIR"
 }
 
-is_crosspet_running() {
+is_quotum_running() {
   local rc=0
-  pgrep -x CrossPet >/dev/null 2>&1 || rc=$?
+  pgrep -x Quotum >/dev/null 2>&1 || rc=$?
   case "$rc" in
     0) return 0 ;;
     1) return 1 ;;
@@ -141,40 +141,40 @@ is_crosspet_running() {
   esac
 }
 
-stop_crosspet_checked() {
-  if is_crosspet_running; then
-    pkill -x CrossPet 2>/dev/null || true
+stop_quotum_checked() {
+  if is_quotum_running; then
+    pkill -x Quotum 2>/dev/null || true
     for _ in 1 2 3 4 5 6 7 8 9 10; do
-      is_crosspet_running || break
+      is_quotum_running || break
       sleep 0.2
     done
-    if is_crosspet_running; then
-      pkill -9 -x CrossPet 2>/dev/null || true
+    if is_quotum_running; then
+      pkill -9 -x Quotum 2>/dev/null || true
       for _ in 1 2 3 4 5; do
-        is_crosspet_running || break
+        is_quotum_running || break
         sleep 0.2
       done
     fi
-    if is_crosspet_running; then
-      die "错误：无法停止正在运行的 CrossPet 进程，已中止卸载以避免损坏运行中的实例。"
+    if is_quotum_running; then
+      die "错误：无法停止正在运行的 Quotum 进程，已中止卸载以避免损坏运行中的实例。"
     fi
   fi
 }
 
-# 自定义目录卸载：仅移除指定目录下的 CrossPet.app，绝不碰默认运行实例、instance.lock、开机自启项或全局偏好/支持目录
+# 自定义目录卸载：仅移除指定目录下的 Quotum.app，绝不碰默认运行实例、instance.lock、开机自启项或全局偏好/支持目录
 if is_custom_app_dir; then
   TARGET_APP=$(app_bundle_path "$APP_DIR")
   remove_path_checked "$TARGET_APP"
   if [ "$failed" -ne 0 ]; then
-    echo "CrossPet 卸载未完全成功，请根据上方错误提示检查权限后重试。" >&2
+    echo "Quotum 卸载未完全成功，请根据上方错误提示检查权限后重试。" >&2
     exit 1
   fi
-  echo "已卸载指定目录的 CrossPet（${TARGET_APP}），未改动全局配置与运行状态。"
+  echo "已卸载指定目录的 Quotum（${TARGET_APP}），未改动全局配置与运行状态。"
   exit 0
 fi
 
-# 1. 停止正在运行的 CrossPet（仅默认目录卸载；若无法停止或 pgrep 探测异常必须立即中止，绝不在进程存活或状态不明时删除 instance.lock 或应用目录）
-stop_crosspet_checked
+# 1. 停止正在运行的 Quotum（仅默认目录卸载；若无法停止或 pgrep 探测异常必须立即中止，绝不在进程存活或状态不明时删除 instance.lock 或应用目录）
+stop_quotum_checked
 
 # 2. 删除应用包
 if [ -n "${APP_DIR:-}" ]; then
@@ -185,23 +185,23 @@ else
 fi
 
 # 3. 清理单实例锁
-remove_path_checked "$HOME/Library/Application Support/CrossPet/instance.lock"
+remove_path_checked "$HOME/Library/Application Support/Quotum/instance.lock"
 
 # 4. 可选清理偏好设置、应用支持目录与日志文件
 if ask_purge; then
-  remove_path_checked "$HOME/Library/Application Support/CrossPet"
-  remove_path_checked "$HOME/Library/Logs/CrossPet.log"
-  if defaults read io.github.crosspet >/dev/null 2>&1; then
-    if ! defaults delete io.github.crosspet 2>/dev/null; then
-      echo "错误：无法删除偏好域 io.github.crosspet" >&2
+  remove_path_checked "$HOME/Library/Application Support/Quotum"
+  remove_path_checked "$HOME/Library/Logs/Quotum.log"
+  if defaults read io.github.quotum >/dev/null 2>&1; then
+    if ! defaults delete io.github.quotum 2>/dev/null; then
+      echo "错误：无法删除偏好域 io.github.quotum" >&2
       failed=1
     fi
   fi
 fi
 
 if [ "$failed" -ne 0 ]; then
-  echo "CrossPet 卸载未完全成功，请根据上方错误提示检查权限后重试。" >&2
+  echo "Quotum 卸载未完全成功，请根据上方错误提示检查权限后重试。" >&2
   exit 1
 fi
 
-echo "已卸载 CrossPet。"
+echo "已卸载 Quotum。"

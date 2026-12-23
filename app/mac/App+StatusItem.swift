@@ -6,10 +6,10 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
 
     func setupStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.autosaveName = "CrossPetStatusItem"
+        item.autosaveName = "QuotumStatusItem"
         if let button = item.button {
             button.imagePosition = .imageOnly
-            button.toolTip = "CrossPet 实时额度"
+            button.toolTip = "Quotum 实时额度"
             button.target = self
             button.action = #selector(statusItemClicked(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -160,15 +160,15 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
             button.setAccessibilityLabel("剩余周额度 \(summary)")
         } else {
             let symbolConfig = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)
-            let fallback = (NSImage(systemSymbolName: "gauge.with.dots.needle.67percent", accessibilityDescription: "CrossPet")
-                ?? NSImage(systemSymbolName: "chart.bar.fill", accessibilityDescription: "CrossPet"))?
+            let fallback = (NSImage(systemSymbolName: "gauge.with.dots.needle.67percent", accessibilityDescription: "Quotum")
+                ?? NSImage(systemSymbolName: "chart.bar.fill", accessibilityDescription: "Quotum"))?
                 .withSymbolConfiguration(symbolConfig)
             fallback?.isTemplate = true
             button.image = fallback
             button.attributedTitle = NSAttributedString(string: "")
             button.imagePosition = .imageOnly
-            button.toolTip = "CrossPet 实时额度"
-            button.setAccessibilityLabel("CrossPet 实时额度")
+            button.toolTip = "Quotum 实时额度"
+            button.setAccessibilityLabel("Quotum 实时额度")
         }
     }
 
@@ -298,7 +298,7 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
         } catch {
             let alert = NSAlert()
             alert.messageText = "无法修改开机自启"
-            alert.informativeText = "请把 CrossPet.app 放入「应用程序」文件夹后再试。"
+            alert.informativeText = "请把 Quotum.app 放入「应用程序」文件夹后再试。"
             alert.runModal()
         }
         syncPreferencesWindow()

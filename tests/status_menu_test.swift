@@ -5,29 +5,29 @@ import Darwin
 struct StatusMenuTest {
     @MainActor
     static func main() {
-        // 全程在独立临时偏好域运行单测，绝不污染本机生产 io.github.crosspet UserDefaults；创建失败直接 fatalError 绝不回退 standard
-        let testDefaultsSuite = "io.github.crosspet.test.\(UUID().uuidString)"
+        // 全程在独立临时偏好域运行单测，绝不污染本机生产 io.github.quotum UserDefaults；创建失败直接 fatalError 绝不回退 standard
+        let testDefaultsSuite = "io.github.quotum.test.\(UUID().uuidString)"
         guard UserDefaults(suiteName: testDefaultsSuite) != nil else {
             fatalError("failed to create isolated UserDefaults suite: \(testDefaultsSuite)")
         }
-        setenv("CROSSPET_TEST_DEFAULTS_SUITE", testDefaultsSuite, 1)
+        setenv("QUOTUM_TEST_DEFAULTS_SUITE", testDefaultsSuite, 1)
         defer {
             defaults.removePersistentDomain(forName: testDefaultsSuite)
             UserDefaults.standard.removePersistentDomain(forName: testDefaultsSuite)
             let plistPath = FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent("Library/Preferences/\(testDefaultsSuite).plist")
             try? FileManager.default.removeItem(at: plistPath)
-            unsetenv("CROSSPET_TEST_DEFAULTS_SUITE")
+            unsetenv("QUOTUM_TEST_DEFAULTS_SUITE")
         }
         guard defaults !== UserDefaults.standard else {
             fatalError("tests must run against isolated UserDefaults suite, refusing to touch UserDefaults.standard")
         }
 
         _ = NSApplication.shared
-        // 隔离单元测试日志，避免污染宿主机真实的 ~/Library/Logs/CrossPet.log
+        // 隔离单元测试日志，避免污染宿主机真实的 ~/Library/Logs/Quotum.log
         let testLogFile = FileManager.default.temporaryDirectory
-            .appendingPathComponent("crosspet-test-\(UUID().uuidString).log")
-        setenv("CROSSPET_LOG_FILE", testLogFile.path, 1)
+            .appendingPathComponent("quotum-test-\(UUID().uuidString).log")
+        setenv("QUOTUM_LOG_FILE", testLogFile.path, 1)
         defer { try? FileManager.default.removeItem(at: testLogFile) }
         func preferences(gemini: Bool, claude: Bool? = nil, codex: Bool) {
             var dict: [String: Any] = ["agyQuota": gemini || (claude ?? gemini), "gptQuota": codex]
@@ -411,7 +411,7 @@ struct StatusMenuTest {
     }
 
     static func checkAgyProcessLifecycle() {
-        let tmp = URL(fileURLWithPath: "/tmp/crosspet-agy-test-\(getpid())", isDirectory: true)
+        let tmp = URL(fileURLWithPath: "/tmp/quotum-agy-test-\(getpid())", isDirectory: true)
         try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmp) }
 
@@ -509,11 +509,11 @@ struct StatusMenuTest {
         // R4/R10: 端到端测试 App.refreshAntigravityQuota(.now) 超时宽限期内到达 .turnEnd，
         // 在 SIGKILL 真正退出后通过 onIdle -> consumePendingAgyFollowUp 恰好补查一次并落盘真实读数。
         waitUntilIdle()
-        let tmp = URL(fileURLWithPath: "/tmp/crosspet-app-followup-\(getpid())", isDirectory: true)
+        let tmp = URL(fileURLWithPath: "/tmp/quotum-app-followup-\(getpid())", isDirectory: true)
         try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
         defer {
-            unsetenv("CROSSPET_AGY_BIN")
-            unsetenv("CROSSPET_POWERTOOLS_QUOTA_DIR")
+            unsetenv("QUOTUM_AGY_BIN")
+            unsetenv("QUOTUM_POWERTOOLS_QUOTA_DIR")
             AgyQuotaSource.resetCacheForTesting()
             try? FileManager.default.removeItem(at: tmp)
         }
@@ -534,8 +534,8 @@ struct StatusMenuTest {
         """
         try! script.write(to: scriptURL, atomically: true, encoding: .utf8)
         chmod(scriptURL.path, 0o755)
-        setenv("CROSSPET_AGY_BIN", scriptURL.path, 1)
-        setenv("CROSSPET_POWERTOOLS_QUOTA_DIR", "", 1)
+        setenv("QUOTUM_AGY_BIN", scriptURL.path, 1)
+        setenv("QUOTUM_POWERTOOLS_QUOTA_DIR", "", 1)
         AgyQuotaSource.resetCacheForTesting()
 
         defaults.setVolatileDomain(["agyQuota": true, "gptQuota": false, "userHidden": true],
@@ -589,7 +589,7 @@ struct StatusMenuTest {
 
     @MainActor
     static func checkNativeMenuBarAndPreferencesLifecycle() {
-        let suiteName = "io.github.crosspet.test.prefs.\(UUID().uuidString)"
+        let suiteName = "io.github.quotum.test.prefs.\(UUID().uuidString)"
         let store = UserDefaults(suiteName: suiteName)!
         defer { store.removePersistentDomain(forName: suiteName) }
 
@@ -649,19 +649,19 @@ struct StatusMenuTest {
         precondition(App.agyTickDue(since: 895, busyAgo: nil))
 
         // 2. PowertoolsQuotaCache：多账号隔离 + 过滤过期记录 + 双窗口齐全命中零 CLI 调用 + 缺窗口回退
-        let tmp = URL(fileURLWithPath: "/tmp/crosspet-pt-cache-\(getpid())", isDirectory: true)
+        let tmp = URL(fileURLWithPath: "/tmp/quotum-pt-cache-\(getpid())", isDirectory: true)
         try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
         let sentinel = tmp.appendingPathComponent("should-not-run.sh")
         let countFile = tmp.appendingPathComponent("cli-calls").path
         try! "#!/bin/sh\necho 1 >> '\(countFile)'\nexit 1\n".write(to: sentinel, atomically: true, encoding: .utf8)
         chmod(sentinel.path, 0o755)
 
-        setenv("CROSSPET_POWERTOOLS_QUOTA_DIR", tmp.path, 1)
-        setenv("CROSSPET_AGY_BIN", sentinel.path, 1)
+        setenv("QUOTUM_POWERTOOLS_QUOTA_DIR", tmp.path, 1)
+        setenv("QUOTUM_AGY_BIN", sentinel.path, 1)
         AgyQuotaSource.resetCacheForTesting()
         defer {
-            unsetenv("CROSSPET_POWERTOOLS_QUOTA_DIR")
-            unsetenv("CROSSPET_AGY_BIN")
+            unsetenv("QUOTUM_POWERTOOLS_QUOTA_DIR")
+            unsetenv("QUOTUM_AGY_BIN")
             AgyQuotaSource.resetCacheForTesting()
             try? FileManager.default.removeItem(at: tmp)
         }
@@ -836,7 +836,7 @@ struct StatusMenuTest {
 
         // 显式禁用模式（env 为空字符串）绝不读取宿主机真实缓存
         precondition(PowertoolsQuotaCache.read(now: now, source: .disabled) == nil)
-        precondition(PowertoolsQuotaCache.resolveSource(env: ["CROSSPET_POWERTOOLS_QUOTA_DIR": ""]) == .disabled)
+        precondition(PowertoolsQuotaCache.resolveSource(env: ["QUOTUM_POWERTOOLS_QUOTA_DIR": ""]) == .disabled)
 
         defaults.setVolatileDomain(["agyQuota": true, "gptQuota": true, "userHidden": true],
                                    forName: UserDefaults.argumentDomain)
@@ -852,12 +852,12 @@ struct StatusMenuTest {
     @MainActor
     static func checkPersistenceRetryIdentityAndLockScenarios() {
         let tmp = FileManager.default.temporaryDirectory
-            .appendingPathComponent("crosspet-recovery-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("quotum-recovery-\(UUID().uuidString)", isDirectory: true)
         try! FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmp) }
 
-        setenv("CROSSPET_POWERTOOLS_QUOTA_DIR", tmp.path, 1)
-        defer { unsetenv("CROSSPET_POWERTOOLS_QUOTA_DIR") }
+        setenv("QUOTUM_POWERTOOLS_QUOTA_DIR", tmp.path, 1)
+        defer { unsetenv("QUOTUM_POWERTOOLS_QUOTA_DIR") }
 
         let fakeBin = tmp.appendingPathComponent("fake-agy.sh")
         let fakeCount = tmp.appendingPathComponent("fake-agy.count")
@@ -868,8 +868,8 @@ struct StatusMenuTest {
         """
         try! script.write(to: fakeBin, atomically: true, encoding: .utf8)
         try! FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeBin.path)
-        setenv("CROSSPET_AGY_BIN", fakeBin.path, 1)
-        defer { unsetenv("CROSSPET_AGY_BIN") }
+        setenv("QUOTUM_AGY_BIN", fakeBin.path, 1)
+        defer { unsetenv("QUOTUM_AGY_BIN") }
 
         let now = Date()
         let nowMs = now.timeIntervalSince1970 * 1000.0
@@ -1427,7 +1427,7 @@ struct StatusMenuTest {
     @MainActor
     static func checkAgyPreflightWakeQuietAndCooldown() {
         let tmp = FileManager.default.temporaryDirectory
-            .appendingPathComponent("crosspet-preflight-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("quotum-preflight-\(UUID().uuidString)", isDirectory: true)
         try! FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
         defer {
             AgyQuotaSource.resetCacheForTesting()
@@ -1437,9 +1437,9 @@ struct StatusMenuTest {
         // 1. shouldRunPreflight 规则校验
         precondition(AgyQuotaSource.shouldRunPreflight(for: "/Applications/Gemini.app/Contents/Helpers/agy", env: [:]))
         precondition(!AgyQuotaSource.shouldRunPreflight(for: "/tmp/fake-agy.sh", env: [:]))
-        precondition(!AgyQuotaSource.shouldRunPreflight(for: "/Applications/Gemini.app/Contents/Helpers/agy", env: ["CROSSPET_AGY_BIN": "/tmp/fake-agy.sh"]))
-        precondition(!AgyQuotaSource.shouldRunPreflight(for: "/Applications/Gemini.app/Contents/Helpers/agy", env: ["CROSSPET_AGY_SKIP_PREFLIGHT": "1"]))
-        precondition(AgyQuotaSource.shouldRunPreflight(for: "/tmp/fake-agy.sh", env: ["CROSSPET_AGY_FORCE_PREFLIGHT": "1"]))
+        precondition(!AgyQuotaSource.shouldRunPreflight(for: "/Applications/Gemini.app/Contents/Helpers/agy", env: ["QUOTUM_AGY_BIN": "/tmp/fake-agy.sh"]))
+        precondition(!AgyQuotaSource.shouldRunPreflight(for: "/Applications/Gemini.app/Contents/Helpers/agy", env: ["QUOTUM_AGY_SKIP_PREFLIGHT": "1"]))
+        precondition(AgyQuotaSource.shouldRunPreflight(for: "/tmp/fake-agy.sh", env: ["QUOTUM_AGY_FORCE_PREFLIGHT": "1"]))
 
         // 2. 预检失败（模拟刚唤醒断网）：绝不启动 agy 子进程，返回“等待网络恢复”并释放锁
         let hitFile = tmp.appendingPathComponent("hit.txt")
@@ -1490,11 +1490,11 @@ struct StatusMenuTest {
         AgyQuotaSource.preflightProbe = nil
 
         // 4. 唤醒静默窗：刚唤醒 20s 内 .tick 绝不拉起 CLI；静默窗过期后允许恢复
-        setenv("CROSSPET_POWERTOOLS_QUOTA_DIR", "", 1)
-        setenv("CROSSPET_AGY_BIN", scriptPath.path, 1)
+        setenv("QUOTUM_POWERTOOLS_QUOTA_DIR", "", 1)
+        setenv("QUOTUM_AGY_BIN", scriptPath.path, 1)
         defer {
-            unsetenv("CROSSPET_POWERTOOLS_QUOTA_DIR")
-            unsetenv("CROSSPET_AGY_BIN")
+            unsetenv("QUOTUM_POWERTOOLS_QUOTA_DIR")
+            unsetenv("QUOTUM_AGY_BIN")
         }
         defaults.setVolatileDomain(["agyQuota": true, "gptQuota": false, "userHidden": true],
                                    forName: UserDefaults.argumentDomain)
@@ -1541,7 +1541,7 @@ struct StatusMenuTest {
 
         // 3. Blocker 1：向真实子进程 stderr 注入 JSON access_token / Authorization Basic / 多段 Cookie，断言落盘日志零残留
         let secretTmp = FileManager.default.temporaryDirectory
-            .appendingPathComponent("crosspet-secret-stderr-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("quotum-secret-stderr-\(UUID().uuidString)", isDirectory: true)
         try! FileManager.default.createDirectory(at: secretTmp, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: secretTmp) }
 
@@ -1744,7 +1744,7 @@ struct StatusMenuTest {
         precondition(pickedBundledLast == bundledPath)
 
         // 6. CodexQuotaSource UserDefaults 跨重启持久化缓存 v2（含非常规周期 extras）
-        let cacheSuite = "io.github.crosspet.test.codexcache.\(UUID().uuidString)"
+        let cacheSuite = "io.github.quotum.test.codexcache.\(UUID().uuidString)"
         guard let cacheStore = UserDefaults(suiteName: cacheSuite) else {
             fatalError("failed to create isolated cacheStore: \(cacheSuite)")
         }
@@ -1814,7 +1814,7 @@ struct StatusMenuTest {
         precondition(App.sub2CacheScope(host: "MyVPS.Example", port: 2222, user: "ops") == "ops@myvps.example:2222")
 
         let legacyHost = "legacy-box.test"
-        let isoSuite = "io.github.crosspet.test.sub2scope.\(UUID().uuidString)"
+        let isoSuite = "io.github.quotum.test.sub2scope.\(UUID().uuidString)"
         guard let isoStore = UserDefaults(suiteName: isoSuite) else {
             fatalError("failed to create isolated isoStore: \(isoSuite)")
         }
@@ -1914,8 +1914,8 @@ struct StatusMenuTest {
         defaults.set(true, forKey: "geminiQuota")
         defaults.set(true, forKey: "claudeQuota")
         defaults.set(true, forKey: "agyQuota")
-        setenv("CROSSPET_POWERTOOLS_QUOTA_DIR", "", 1)
-        defer { unsetenv("CROSSPET_POWERTOOLS_QUOTA_DIR") }
+        setenv("QUOTUM_POWERTOOLS_QUOTA_DIR", "", 1)
+        defer { unsetenv("QUOTUM_POWERTOOLS_QUOTA_DIR") }
         let dualApp = App()
         dualApp.agyRequestGen = 30
         dualApp.agyActiveInFlightGen = 30
@@ -1942,10 +1942,10 @@ struct StatusMenuTest {
         // 1d. GPT 快关快开的真实补查回归测试：在途 gen=1 时先关再开，gen=1 结束后自动触发补查拉取真实新读数
         let fakeCodexPath = FileManager.default.currentDirectoryPath + "/tests/fake_codex.py"
         if FileManager.default.isExecutableFile(atPath: fakeCodexPath) {
-            setenv("CROSSPET_CODEX_BIN", fakeCodexPath, 1)
+            setenv("QUOTUM_CODEX_BIN", fakeCodexPath, 1)
             setenv("FAKE_CODEX_MODE", "ok", 1)
             defer {
-                unsetenv("CROSSPET_CODEX_BIN")
+                unsetenv("QUOTUM_CODEX_BIN")
                 unsetenv("FAKE_CODEX_MODE")
                 CodexQuotaSource.cachedBinary = nil
             }
@@ -2072,7 +2072,7 @@ struct StatusMenuTest {
         let now = Date()
 
         // === 1. Blocker 1：codexQuotaCache.v2 读写校验 + 冷启动忽略并自动清理无时长 v1 旧缓存 ===
-        let v2Suite = "io.github.crosspet.test.codexv2.\(UUID().uuidString)"
+        let v2Suite = "io.github.quotum.test.codexv2.\(UUID().uuidString)"
         guard let v2Store = UserDefaults(suiteName: v2Suite) else {
             fatalError("failed to create isolated v2Store: \(v2Suite)")
         }
@@ -2130,7 +2130,7 @@ struct StatusMenuTest {
         precondition(v2Restored.extras.count == 1 && v2Restored.extras[0].title == "GPT 6 小时")
 
         // === 2. 轻量风险 1：Antigravity 在途期间全关 Gemini+Claude 再立刻重开其一，自动排队补查不卡死 ===
-        let ptTmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("crosspet-pt-reopen-\(UUID().uuidString)")
+        let ptTmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("quotum-pt-reopen-\(UUID().uuidString)")
         try! FileManager.default.createDirectory(at: ptTmpDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: ptTmpDir) }
         let nowMs = now.timeIntervalSince1970 * 1000.0
@@ -2149,8 +2149,8 @@ struct StatusMenuTest {
              "checkpoints": [["atMs": nowMs - 5_000, "fraction": 0.64]]]
         ]
         try! JSONSerialization.data(withJSONObject: ptSamples).write(to: ptTmpDir.appendingPathComponent("quota-samples.json"))
-        setenv("CROSSPET_POWERTOOLS_QUOTA_DIR", ptTmpDir.path, 1)
-        defer { unsetenv("CROSSPET_POWERTOOLS_QUOTA_DIR") }
+        setenv("QUOTUM_POWERTOOLS_QUOTA_DIR", ptTmpDir.path, 1)
+        defer { unsetenv("QUOTUM_POWERTOOLS_QUOTA_DIR") }
 
         // 2a. 全关后立刻重开 Gemini
         defaults.setVolatileDomain(["gptQuota": false], forName: UserDefaults.argumentDomain)
@@ -2194,15 +2194,15 @@ struct StatusMenuTest {
         precondition(reopenClaudeApp.agySyncState == .ok)
         precondition(MenuQuotaWindow.claudeWeekly.percent(for: reopenClaudeApp.menuQuotaReadings[.claudeWeekly], now: now) == 64)
 
-        // === 3. 轻量风险 3：CROSSPET_TEST_DEFAULTS_SUITE 前缀强校验（仅允许 io.github.crosspet.test.<non-empty>） ===
+        // === 3. 轻量风险 3：QUOTUM_TEST_DEFAULTS_SUITE 前缀强校验（仅允许 io.github.quotum.test.<non-empty>） ===
         precondition(resolveAppDefaults(env: [:]) === UserDefaults.standard)
-        precondition(resolveAppDefaults(env: ["CROSSPET_TEST_DEFAULTS_SUITE": ""]) === UserDefaults.standard)
-        precondition(resolveAppDefaults(env: ["CROSSPET_TEST_DEFAULTS_SUITE": "   "]) === UserDefaults.standard)
-        precondition(resolveAppDefaults(env: ["CROSSPET_TEST_DEFAULTS_SUITE": "io.github.crosspet"]) === UserDefaults.standard)
-        precondition(resolveAppDefaults(env: ["CROSSPET_TEST_DEFAULTS_SUITE": "io.github.crosspet.test."]) === UserDefaults.standard)
-        precondition(resolveAppDefaults(env: ["CROSSPET_TEST_DEFAULTS_SUITE": "com.apple.finder"]) === UserDefaults.standard)
-        let validPrefixSuite = "io.github.crosspet.test.guard.\(UUID().uuidString)"
-        let resolvedValid = resolveAppDefaults(env: ["CROSSPET_TEST_DEFAULTS_SUITE": validPrefixSuite])
+        precondition(resolveAppDefaults(env: ["QUOTUM_TEST_DEFAULTS_SUITE": ""]) === UserDefaults.standard)
+        precondition(resolveAppDefaults(env: ["QUOTUM_TEST_DEFAULTS_SUITE": "   "]) === UserDefaults.standard)
+        precondition(resolveAppDefaults(env: ["QUOTUM_TEST_DEFAULTS_SUITE": "io.github.quotum"]) === UserDefaults.standard)
+        precondition(resolveAppDefaults(env: ["QUOTUM_TEST_DEFAULTS_SUITE": "io.github.quotum.test."]) === UserDefaults.standard)
+        precondition(resolveAppDefaults(env: ["QUOTUM_TEST_DEFAULTS_SUITE": "com.apple.finder"]) === UserDefaults.standard)
+        let validPrefixSuite = "io.github.quotum.test.guard.\(UUID().uuidString)"
+        let resolvedValid = resolveAppDefaults(env: ["QUOTUM_TEST_DEFAULTS_SUITE": validPrefixSuite])
         precondition(resolvedValid !== UserDefaults.standard)
         resolvedValid.removePersistentDomain(forName: validPrefixSuite)
 
@@ -2310,7 +2310,7 @@ struct StatusMenuTest {
                      "10080.5 must NOT leak into status bar weekly percent")
 
         // 1b. v2 缓存恢复路径：300.5 / 10080.5 / true 均不得恢复进 5 小时/本周固定槽位或状态栏周百分比
-        let fracCacheSuite = "io.github.crosspet.test.b3frac.\(UUID().uuidString)"
+        let fracCacheSuite = "io.github.quotum.test.b3frac.\(UUID().uuidString)"
         guard let fracStore = UserDefaults(suiteName: fracCacheSuite) else {
             fatalError("failed to create fracStore")
         }
@@ -2560,7 +2560,7 @@ struct StatusMenuTest {
                      "10080.0000000000000001 must NOT leak into status bar weekly percent")
 
         // 1b. v2 缓存恢复路径（loadCachedState + restoreCachedGptQuota + 状态栏）
-        let hiPrecSuite = "io.github.crosspet.test.hiprec.\(UUID().uuidString)"
+        let hiPrecSuite = "io.github.quotum.test.hiprec.\(UUID().uuidString)"
         guard let hiPrecStore = UserDefaults(suiteName: hiPrecSuite) else {
             fatalError("failed to create hiPrecStore")
         }
@@ -2723,5 +2723,43 @@ struct StatusMenuTest {
         precondition(coldApp.gptSyncState == .ok)
         precondition(MenuQuotaWindow.codexFiveHour.percent(for: coldApp.menuQuotaReadings[.codexFiveHour], now: now) == 75)
         precondition(MenuQuotaWindow.codexWeekly.percent(for: coldApp.menuQuotaReadings[.codexWeekly], now: now) == 62)
+
+        // === 3. Quotum 更名迁移：仅白名单迁移旧版平台开关与 GPT 数据源设置，过滤旧桌宠键，且不覆盖已有设置、仅迁移一次 ===
+        defaults.setVolatileDomain([:], forName: UserDefaults.argumentDomain)
+        let migSuite = "io.github.quotum.test.migration.\(UUID().uuidString)"
+        guard let migStore = UserDefaults(suiteName: migSuite) else {
+            fatalError("failed to create migration test store")
+        }
+        defer { migStore.removePersistentDomain(forName: migSuite) }
+        migStore.set("codex", forKey: "gptQuotaSourceMode") // 已有值不得被旧配置覆盖
+
+        let legacySample: [String: Any] = [
+            "agyQuota": true,
+            "geminiQuota": true,
+            "claudeQuota": false,
+            "gptQuota": true,
+            "gptQuotaSourceMode": "sub2",
+            "sub2QuotaHost": "legacy-host.example",
+            "sub2QuotaPort": "2222",
+            "sub2QuotaUser": "ops",
+            "character": "gpt",
+            "mainPet": "gpt",
+            "skins": ["deepseek": "winter"]
+        ]
+        precondition(migrateLegacyPreferencesIfNeeded(into: migStore, from: legacySample) == true)
+        precondition(migStore.bool(forKey: legacyMigrationMarkerKey) == true)
+        precondition(migStore.bool(forKey: "geminiQuota") == true)
+        precondition(migStore.bool(forKey: "claudeQuota") == false)
+        precondition(migStore.bool(forKey: "gptQuota") == true)
+        precondition(migStore.string(forKey: "gptQuotaSourceMode") == "codex", "existing target preference must not be overwritten")
+        precondition(migStore.string(forKey: "sub2QuotaHost") == "legacy-host.example")
+        precondition(migStore.string(forKey: "sub2QuotaPort") == "2222")
+        precondition(migStore.string(forKey: "sub2QuotaUser") == "ops")
+        precondition(migStore.object(forKey: "character") == nil, "legacy desktop-pet keys must not be migrated")
+        precondition(migStore.object(forKey: "mainPet") == nil)
+        precondition(migStore.object(forKey: "skins") == nil)
+        // 第二次调用幂等跳过（即便传入不同值也不会再次写入）
+        precondition(migrateLegacyPreferencesIfNeeded(into: migStore, from: ["sub2QuotaHost": "other.example"]) == false)
+        precondition(migStore.string(forKey: "sub2QuotaHost") == "legacy-host.example")
     }
 }

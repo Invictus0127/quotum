@@ -25,7 +25,7 @@ enum AgyQuotaSource {
 
     static let maxOutputBytes = 1_048_576
     static let maxStderrBytes = 4_096
-    private static let queue = DispatchQueue(label: "crosspet.agy.quota")
+    private static let queue = DispatchQueue(label: "quotum.agy.quota")
     private static let negativeCacheTTL: TimeInterval = 60
 
     private static var cachedBinary: String?
@@ -53,9 +53,9 @@ enum AgyQuotaSource {
     /// 决定本次执行是否需要先做 Google OAuth 端点联网预检（默认对真实 `agy` 开启，测试替身脚本跳过）
     static func shouldRunPreflight(for binary: String,
                                    env: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
-        if env["CROSSPET_AGY_FORCE_PREFLIGHT"] == "1" { return true }
-        if env["CROSSPET_AGY_SKIP_PREFLIGHT"] == "1" { return false }
-        if let rawOverride = env["CROSSPET_AGY_BIN"],
+        if env["QUOTUM_AGY_FORCE_PREFLIGHT"] == "1" { return true }
+        if env["QUOTUM_AGY_SKIP_PREFLIGHT"] == "1" { return false }
+        if let rawOverride = env["QUOTUM_AGY_BIN"],
            !rawOverride.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return false
         }
@@ -455,7 +455,7 @@ enum AgyQuotaSource {
     /// 查找本地 `agy` 可执行文件：绝对路径覆盖 → 缓存 → 常见位置 → 受限超时登录 shell
     static func findBinary(completion: @escaping (String?) -> Void) {
         let fm = FileManager.default
-        if let rawOverride = ProcessInfo.processInfo.environment["CROSSPET_AGY_BIN"] {
+        if let rawOverride = ProcessInfo.processInfo.environment["QUOTUM_AGY_BIN"] {
             let trimmed = rawOverride.trimmingCharacters(in: .whitespacesAndNewlines)
             let valid = trimmed.hasPrefix("/") && fm.isExecutableFile(atPath: trimmed)
             completion(valid ? trimmed : nil)

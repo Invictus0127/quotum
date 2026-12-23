@@ -108,7 +108,7 @@ final class PreferencesWindowController: NSWindowController {
             backing: .buffered,
             defer: false
         )
-        win.title = "CrossPet 偏好设置"
+        win.title = "Quotum 偏好设置"
         win.isReleasedWhenClosed = false
         win.center()
         super.init(window: win)

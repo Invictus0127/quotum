@@ -33,18 +33,18 @@ extension App {
     // MARK: 运行日志与时间工具
 
     static var currentVersion: String {
-        (Bundle.main.infoDictionary?["CrossPetVersion"] as? String)
+        (Bundle.main.infoDictionary?["QuotumVersion"] as? String)
             ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
             ?? "dev"
     }
 
     static var logURL: URL {
-        if let override = ProcessInfo.processInfo.environment["CROSSPET_LOG_FILE"], !override.isEmpty {
+        if let override = ProcessInfo.processInfo.environment["QUOTUM_LOG_FILE"], !override.isEmpty {
             return URL(fileURLWithPath: override)
         }
-        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/CrossPet.log")
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Quotum.log")
     }
-    static let logQueue = DispatchQueue(label: "crosspet.log")
+    static let logQueue = DispatchQueue(label: "quotum.log")
 
     static func clock(from d: Date = Date()) -> String {
         let f = DateFormatter()
