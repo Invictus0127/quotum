@@ -42,11 +42,13 @@ enum AgyQuotaSource {
         queue.sync { activeQuery }
     }
 
-    /// 告知 `agy` 当前处于无终端的非交互后台环境，避免令牌刷新失败时拉起浏览器走交互式 OAuth
-    static func nonInteractiveEnvironment(base: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
+    /// 告知 `agy` 当前处于无终端的非交互后台环境，并补全 GUI 启动缺失的 CLI `PATH`
+    static func nonInteractiveEnvironment(forBinary binary: String? = nil,
+                                          base: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
         var env = base
         env["CI"] = "true"
         env["NO_BROWSER"] = "1"
+        env["PATH"] = CodexQuotaSource.effectivePATH(forBinary: binary, base: base)
         return env
     }
 
@@ -635,7 +637,7 @@ enum AgyQuotaSource {
                 arguments: ["--print", "/usage", "--output-format", "json", "--print-timeout", "\(legacyPrintSecs)s"],
                 timeout: remainingBudget,
                 maxBytes: maxBytes,
-                environment: nonInteractiveEnvironment(),
+                environment: nonInteractiveEnvironment(forBinary: binary),
                 onCleanup: releaseAndNotifyIdle,
                 done: finishResponse
             )
@@ -660,7 +662,7 @@ enum AgyQuotaSource {
                 arguments: ["usage", "--json"],
                 timeout: timeout,
                 maxBytes: maxBytes,
-                environment: nonInteractiveEnvironment(),
+                environment: nonInteractiveEnvironment(forBinary: binary),
                 onCleanup: {
                     primaryCleaned = true
                     trySettleCleanupOnQueue()

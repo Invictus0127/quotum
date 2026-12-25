@@ -3000,5 +3000,53 @@ struct StatusMenuTest {
         if case .failed = SingleInstanceLock.acquire(at: symLock) {} else {
             preconditionFailure("SingleInstanceLock MUST reject symlink lock file via O_NOFOLLOW")
         }
+
+        // === GUI LaunchServices 极简 PATH 现场回归：PATH 仅有 /usr/bin:/bin:/usr/sbin:/sbin 时，#!/usr/bin/env <同目录解释器> 的 codex 包装脚本绝不可报 exit 127 / 未找到本机 Codex ===
+        let guiBinDir = b1Dir.appendingPathComponent("homebrew-bin", isDirectory: true)
+        try! FileManager.default.createDirectory(at: guiBinDir, withIntermediateDirectories: true)
+        let customInterp = guiBinDir.appendingPathComponent("custom-node-runtime")
+        try! """
+        #!/bin/sh
+        exec /usr/bin/python3 "$@"
+        """.write(to: customInterp, atomically: true, encoding: .utf8)
+        chmod(customInterp.path, 0o755)
+
+        let wrappedCodex = guiBinDir.appendingPathComponent("codex")
+        try! """
+        #!/usr/bin/env custom-node-runtime
+        import json, sys
+        for raw in sys.stdin:
+            msg = json.loads(raw)
+            mid = msg.get("id")
+            if mid == 1:
+                sys.stdout.write(json.dumps({"id": 1, "result": {"serverInfo": {"name": "codex"}}}) + "\\n")
+                sys.stdout.flush()
+            elif mid == 2:
+                sys.stdout.write(json.dumps({"id": 2, "result": {"rateLimits": {"primary": {"windowDurationMins": 300, "usedPercent": 100, "resetsAt": 2099000000}, "secondary": {"windowDurationMins": 10080, "usedPercent": 16, "resetsAt": 2099500000}}}}) + "\\n")
+                sys.stdout.flush()
+                sys.exit(0)
+        """.write(to: wrappedCodex, atomically: true, encoding: .utf8)
+        chmod(wrappedCodex.path, 0o755)
+
+        let savedPATH = ProcessInfo.processInfo.environment["PATH"]
+        setenv("PATH", "/usr/bin:/bin:/usr/sbin:/sbin", 1)
+        defer {
+            if let savedPATH {
+                setenv("PATH", savedPATH, 1)
+            }
+        }
+        let guiSem = DispatchSemaphore(value: 0)
+        var guiRL: [String: Any]?
+        var guiErr: String?
+        var guiCode: Int32?
+        CodexQuotaSource.queryLiveDetailed(binary: wrappedCodex.path, timeout: 5) { rl, _, err, _, code, _ in
+            guiRL = rl
+            guiErr = err
+            guiCode = code
+            guiSem.signal()
+        }
+        precondition(guiSem.wait(timeout: .now() + 5) == .success)
+        precondition(guiRL != nil && guiErr == nil,
+                     "GUI stripped PATH must still resolve sibling interpreter for #!/usr/bin/env node codex wrapper! err=\(String(describing: guiErr)) exit=\(String(describing: guiCode))")
     }
 }

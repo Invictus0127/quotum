@@ -39,6 +39,97 @@ enum CodexQuotaSource {
     /// 持久化缓存最长保留 7 天，避免跨周陈旧数据无限驻留
     static let maxCachedSampleAge: TimeInterval = 7 * 86_400
     static var cachedBinary: String?
+    private static let nodePathLock = NSLock()
+    private static var cachedLoginNodeDir: String?
+    private static var probedLoginNodeDir = false
+
+    /// 参考 `steipete/CodexBar` 的 `PathBuilder.effectivePATH(purposes: [.rpc, .nodeTooling])`：
+    /// macOS 通过访达 / `open` / 开机自启拉起 GUI 应用时，`PATH` 仅有 `/usr/bin:/bin:/usr/sbin:/sbin`，
+    /// 而 Homebrew / npm / nvm / volta / fnm / bun 安装的 `codex` 是 `#!/usr/bin/env node` 脚本；
+    /// 必须把 `binary` 所在目录及常见 Node / CLI 工具目录注入子进程 `PATH`，避免 `/usr/bin/env node` 报 `exit 127`。
+    static func effectivePATH(forBinary binary: String?,
+                              base: [String: String] = ProcessInfo.processInfo.environment,
+                              homeDir: String = FileManager.default.homeDirectoryForCurrentUser.path) -> String {
+        let fm = FileManager.default
+        var dirs: [String] = []
+        func appendDir(_ raw: String?) {
+            guard let raw else { return }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !dirs.contains(trimmed) else { return }
+            dirs.append(trimmed)
+        }
+
+        if let binary, !binary.isEmpty {
+            let url = URL(fileURLWithPath: binary)
+            appendDir(url.deletingLastPathComponent().path)
+            let resolved = url.resolvingSymlinksInPath()
+            appendDir(resolved.deletingLastPathComponent().path)
+        }
+
+        let standardToolDirs = [
+            "/opt/homebrew/bin",
+            "/opt/homebrew/sbin",
+            "/usr/local/bin",
+            "/usr/local/sbin",
+            "\(homeDir)/.volta/bin",
+            "\(homeDir)/.bun/bin",
+            "\(homeDir)/.local/bin",
+            "\(homeDir)/.fnm/aliases/default/bin",
+            "\(homeDir)/Library/Application Support/fnm/aliases/default/bin"
+        ]
+        for d in standardToolDirs {
+            appendDir(d)
+        }
+
+        // 兼容 NVM 安装的 node（按版本号倒序取最新可用 bin 目录）
+        let nvmNodesDir = "\(homeDir)/.nvm/versions/node"
+        if let versions = try? fm.contentsOfDirectory(atPath: nvmNodesDir) {
+            for v in versions.sorted(by: { $0.compare($1, options: .numeric) == .orderedDescending }) {
+                let candidate = "\(nvmNodesDir)/\(v)/bin"
+                if fm.isExecutableFile(atPath: "\(candidate)/node") {
+                    appendDir(candidate)
+                    break
+                }
+            }
+        }
+
+        if let existingPATH = base["PATH"], !existingPATH.isEmpty {
+            for part in existingPATH.split(separator: ":") {
+                appendDir(String(part))
+            }
+        }
+        for sys in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+            appendDir(sys)
+        }
+
+        // 若上述目录均无 node 且非测试假二进制环境，向登录 shell 查一次 node 所在目录并缓存
+        let hasNodeInDirs = dirs.contains { fm.isExecutableFile(atPath: "\($0)/node") }
+        let isTestOverride = (base["QUOTUM_CODEX_BIN"]?.isEmpty == false) || (base["QUOTUM_TEST_DEFAULTS_SUITE"]?.isEmpty == false)
+        if !hasNodeInDirs && !isTestOverride {
+            nodePathLock.lock()
+            if !probedLoginNodeDir {
+                probedLoginNodeDir = true
+                if let nodeBin = loginShellWhich("node") {
+                    cachedLoginNodeDir = URL(fileURLWithPath: nodeBin).deletingLastPathComponent().path
+                }
+            }
+            let loginNodeDir = cachedLoginNodeDir
+            nodePathLock.unlock()
+            if let loginNodeDir, !loginNodeDir.isEmpty {
+                dirs.removeAll { $0 == loginNodeDir }
+                dirs.insert(loginNodeDir, at: 0)
+            }
+        }
+
+        return dirs.joined(separator: ":")
+    }
+
+    static func subprocessEnvironment(forBinary binary: String,
+                                      base: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
+        var env = base
+        env["PATH"] = effectivePATH(forBinary: binary, base: base)
+        return env
+    }
 
     /// 计算非敏感加盐账号摘要（仅用于检测本机 Codex 账号切换以自动清空旧账号缓存，绝不落盘原始标识或凭据）
     static func accountDigest(for rawAccountId: String?, store: UserDefaults = defaults) -> String? {
@@ -407,8 +498,11 @@ enum CodexQuotaSource {
         if low.contains("method not found") || low.contains("not supported") || low.contains("unsupported") {
             return .codexMethodUnsupported
         }
-        if low.contains("没找到 codex") || low.contains("enoent") || low.contains("no such file") || low.contains("command not found") {
+        if low.contains("没找到 codex") {
             return .codexBinaryMissing
+        }
+        if low.contains("enoent") || low.contains("no such file") || low.contains("command not found") {
+            return (exitCode != nil) ? .processLaunchFailed : .codexBinaryMissing
         }
         if low.contains("authentication") || low.contains("unauthenticated") || low.contains("unauthorized")
             || low.contains("not logged in") || low.contains("login required") || low.contains("sign in")
@@ -505,7 +599,10 @@ enum CodexQuotaSource {
                                   timeout: TimeInterval = 15,
                                   done: @escaping ([String: Any]?, String?, String?, SubprocessErrorCategory?, Int32?, Int) -> Void) {
         let started = Date()
-        let p = Process(); p.executableURL = URL(fileURLWithPath: binary); p.arguments = ["app-server"]
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: binary)
+        p.arguments = ["app-server"]
+        p.environment = subprocessEnvironment(forBinary: binary)
         let inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
         p.standardInput = inPipe; p.standardOutput = outPipe; p.standardError = errPipe
         let lock = NSLock()

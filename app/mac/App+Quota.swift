@@ -85,7 +85,11 @@ extension App {
         case .turnEnd:
             askLive = since >= 20
         case .tick:
-            askLive = Self.codexTickDue(since: since, busyAgo: codexBusyAt.map { Date().timeIntervalSince($0) })
+            if case .failed = gptSyncState {
+                askLive = since >= 28
+            } else {
+                askLive = Self.codexTickDue(since: since, busyAgo: codexBusyAt.map { Date().timeIntervalSince($0) })
+            }
         }
         if !askLive { return }
 
@@ -197,6 +201,17 @@ extension App {
                     windowDurationMins: week.windowDurationMins
                 ).rolledOver(now: now)
                 menuQuotaReadings[.codexWeekly] = r
+                // 对齐 CodexBar `secondaryGloballyCapsPrimary`：当 GPT 本周额度已归零（0%）时，5 小时窗口同样受周限额封顶
+                if !r.rolledOverFromReset && r.remaining <= 0 {
+                    menuQuotaReadings[.codexFiveHour] = MenuQuotaReading(
+                        remaining: 0.0,
+                        resetsAt: r.resetsAt,
+                        sampledAt: now,
+                        stale: false,
+                        windowDurationMins: extracted.fiveHour?.windowDurationMins ?? MenuQuotaWindow.fiveHourDurationMins,
+                        blockedByWeeklyLimit: true
+                    )
+                }
             } else {
                 menuQuotaReadings[.codexWeekly] = nil
             }
@@ -225,6 +240,14 @@ extension App {
                 authDigest: codexActiveAuthDigest,
                 now: now
             )
+
+            let summary = [MenuQuotaWindow.codexFiveHour, MenuQuotaWindow.codexWeekly]
+                .compactMap { menuQuotaReadings[$0] != nil ? $0.title(for: menuQuotaReadings[$0], now: now) : nil }
+                .joined(separator: "，")
+            if !summary.isEmpty && summary != codexLastLoggedSummary {
+                codexLastLoggedSummary = summary
+                appLog("Codex 额度：\(summary)")
+            }
         } else {
             let effectiveCategory: SubprocessErrorCategory = (rateLimits != nil)
                 ? .codexEmptyWindows

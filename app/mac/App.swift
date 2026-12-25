@@ -31,6 +31,7 @@ final class App: NSObject, NSApplicationDelegate {
     var codexActiveAccountDigest: String?
     var codexActiveAuthDigest: String?
     var codexNote = ""
+    var codexLastLoggedSummary = ""
     var lastGptQuota = "还没读过"
     /// 本机 Codex 返回非常规周期（如 1 小时 / 24 小时 / 14 天）时的动态读数
     var codexExtraReadings: [CodexExtraReading] = []
