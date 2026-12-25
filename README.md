@@ -23,29 +23,33 @@
 
 ### 系统要求
 
-- macOS 13 及以上（Apple 芯片 / Intel 通用）
-- 从源码编译需要 Xcode Command Line Tools（`xcode-select --install`）
+- macOS 13 及以上（Apple 芯片 / Intel 通用版）
 
-### 方式一：从源码安装（推荐）
+### 方式一：一条命令安装（推荐，无需编译环境）
 
-```bash
-./install.sh
-```
-
-脚本会编译通用版 `build/Quotum.app`、安装到 `~/Applications/Quotum.app` 并自动启动。
-
-### 方式二：仅编译
+打开 macOS「终端」，复制运行下面这条命令即可自动下载校验、装入应用程序目录并启动到顶部菜单栏：
 
 ```bash
-./app/build.sh          # 编译到 build/Quotum.app
-./app/build.sh --zip    # 编译并打包 build/Quotum-macOS.zip
+curl -fsSL https://raw.githubusercontent.com/Invictus0127/quotum/main/get.sh | bash
 ```
 
-### 更新与卸载
+- 以后更新：再运行一次同一条命令即可平滑升级
+- 卸载：
 
-- **源码更新**：`./update.sh`（拉取更新、重新编译替换并重启 Quotum）
-- **卸载**：`./uninstall.sh`（停止进程、删除应用与运行锁，并可选清理偏好设置与日志）
-- **Release 一键脚本**：`get.sh`（支持 `install` 与 `uninstall`；需先在公开仓库创建正式 GitHub Release 并同时上传 `Quotum-macOS.zip` 与 `Quotum-macOS.zip.sha256` 校验文件后才可用，当前私有仓库请使用源码安装 `./install.sh`）
+```bash
+curl -fsSL https://raw.githubusercontent.com/Invictus0127/quotum/main/get.sh | bash -s -- uninstall
+```
+
+### 方式二：从源码编译安装（开发者）
+
+需要 Xcode Command Line Tools（`xcode-select --install`）：
+
+```bash
+./install.sh          # 编译通用版并安装到 ~/Applications/Quotum.app
+./update.sh           # 拉取最新代码、重新编译替换并重启
+./uninstall.sh        # 停止进程并卸载
+./app/build.sh --zip  # 仅编译并生成发布包与 .sha256 校验文件
+```
 
 ## 操作说明
 
