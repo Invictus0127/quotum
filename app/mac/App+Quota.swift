@@ -134,7 +134,7 @@ extension App {
                     )
                 }
             }
-            guard let bin = CodexQuotaSource.findBinary() else {
+            guard let bin = CodexQuotaSource.findBinary(ignoreNegativeCache: why == .now) else {
                 finish(CodexQuotaSource.LiveQueryResult(
                     rateLimits: nil,
                     accountId: nil,
@@ -895,7 +895,7 @@ extension App {
         let cliStartScope = powertoolsLastScope
         if quotaPopover?.isShown == true { refreshQuotaPopover(now: now) }
 
-        AgyQuotaSource.findBinary { [weak self] binary in
+        AgyQuotaSource.findBinary(ignoreNegativeCache: why == .manual) { [weak self] binary in
             guard let self else { return }
             guard let binary else {
                 DispatchQueue.main.async {

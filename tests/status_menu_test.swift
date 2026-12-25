@@ -3050,6 +3050,11 @@ struct StatusMenuTest {
         precondition(CodexQuotaSource.classifyErrorCategory(error: "超时（15 秒没回）", stderr: "oauth token refresh pending") == .processTimeout)
         precondition(CodexQuotaSource.classifyErrorCategory(error: "auth warning", stderr: "sign in hint") == .unknownError,
                      "R1: loose 'auth'/'sign in' must NOT misclassify as codexAuthRequired!")
+        precondition(!CodexQuotaSource.isExplicitAuthRequiredMessage("request took 401ms")
+                     && !CodexQuotaSource.isExplicitAuthRequiredMessage("failed on port 401"),
+                     "S-c: bare 401/401ms without HTTP/auth context must NOT trigger codexAuthRequired!")
+        precondition(CodexQuotaSource.isExplicitAuthRequiredMessage("HTTP 401")
+                     && CodexQuotaSource.isExplicitAuthRequiredMessage("401 unauthorized: not logged in"))
         precondition(CodexQuotaSource.classifyErrorCategory(error: "codex account authentication required to read rate limits") == .codexAuthRequired)
 
         // 仅 stderr 含 authentication required、进程提前退出（非 JSON-RPC 错误）时：UI 提示需登录，但绝不清缓存！
@@ -3123,17 +3128,35 @@ struct StatusMenuTest {
         precondition(defaults.data(forKey: CodexQuotaSource.cacheDefaultsKey) == nil,
                      "R1: explicit JSON-RPC auth error MUST clear persisted cache!")
 
-        // === v2.1.3 R2：Codex 出错退避（找不到/退登 10m 起步，超时 30s -> 2m -> 10m -> 15m）+ findBinary 60s 负缓存 ===
+        // === v2.1.3 R2 & v2.1.4 R-b / S-b：Codex 出错退避 + 无条件验证 findBinary 60s 负缓存与手动刷新跳过负缓存 ===
         CodexQuotaSource.resetCacheForTesting()
         defer { CodexQuotaSource.resetCacheForTesting() }
         var shellLookups = 0
-        let missingFirst = CodexQuotaSource.findBinary(now: now, env: ["PATH": "/nonexistent"], shellLookup: { shellLookups += 1; return nil })
-        let missingSecond = CodexQuotaSource.findBinary(now: now.addingTimeInterval(30), env: ["PATH": "/nonexistent"], shellLookup: { shellLookups += 1; return nil })
-        // 仅当本机无标准路径 codex 时验证负缓存（若宿主机装了 /opt/homebrew/bin/codex 则跳过 shellLookups 计数断言，另测退避函数与 .tick）
-        if missingFirst == nil {
-            precondition(missingSecond == nil && shellLookups == 1,
-                         "R2: findBinary 60s negative cache must avoid repeated login-shell probes, got \(shellLookups)")
-        }
+        let missingFirst = CodexQuotaSource.findBinary(
+            now: now,
+            env: ["PATH": "/nonexistent"],
+            isExecutable: { _ in false },
+            shellLookup: { shellLookups += 1; return nil }
+        )
+        let missingSecond = CodexQuotaSource.findBinary(
+            now: now.addingTimeInterval(30),
+            env: ["PATH": "/nonexistent"],
+            isExecutable: { _ in false },
+            shellLookup: { shellLookups += 1; return nil }
+        )
+        precondition(missingFirst == nil && missingSecond == nil && shellLookups == 1,
+                     "R2/S-b: findBinary 60s negative cache MUST always run and avoid repeated login-shell probes, got \(shellLookups)")
+        // R-b：手动刷新（ignoreNegativeCache: true）立即跳过 60s 负缓存重新查找，刚装完 Codex 点「立即刷新」立即生效
+        let manualRetry = CodexQuotaSource.findBinary(
+            now: now.addingTimeInterval(31),
+            env: ["PATH": "/nonexistent"],
+            ignoreNegativeCache: true,
+            isExecutable: { $0 == "/custom/codex" },
+            shellLookup: { shellLookups += 1; return "/custom/codex" }
+        )
+        precondition(manualRetry == "/custom/codex" && shellLookups == 2,
+                     "R-b: ignoreNegativeCache: true must bypass 60s missing cache immediately, got \(String(describing: manualRetry)) lookups=\(shellLookups)")
+        CodexQuotaSource.resetCacheForTesting()
 
         // 验证阶梯退避数值：超时 30s / 120s / 600s / 900s；找不到与需要登录 600s 起步 -> 900s
         precondition(App.codexRetryBackoff(failures: 1, category: .processTimeout) == 30)
@@ -3244,6 +3267,28 @@ struct StatusMenuTest {
         let pathAfterRecovery = CodexQuotaSource.effectivePATH(forBinary: nil, base: ["PATH": "/usr/bin:/bin"], homeDir: fakeHome.path, allowLoginShellNodeLookup: true, now: now.addingTimeInterval(310))
         precondition(pathAfterRecovery.split(separator: ":").first == "/custom/nix/bin",
                      "R3: recovered login-shell node dir must be cached and prepended, got \(pathAfterRecovery)")
+
+        // R-a：在后台线程首次调用 effectivePATH 时最多同步等 1 秒，让自定义 node 路径首次查询即可直接命中
+        CodexQuotaSource.resetCacheForTesting()
+        CodexQuotaSource.loginShellNodeLookup = {
+            usleep(60_000)
+            return "/custom/first-boot/bin/node"
+        }
+        let bgFirstSem = DispatchSemaphore(value: 0)
+        var bgFirstPath = ""
+        DispatchQueue.global(qos: .utility).async {
+            bgFirstPath = CodexQuotaSource.effectivePATH(
+                forBinary: nil,
+                base: ["PATH": "/usr/bin:/bin"],
+                homeDir: fakeHome.path,
+                allowLoginShellNodeLookup: true,
+                now: now
+            )
+            bgFirstSem.signal()
+        }
+        precondition(bgFirstSem.wait(timeout: .now() + 3) == .success)
+        precondition(bgFirstPath.split(separator: ":").first == "/custom/first-boot/bin",
+                     "R-a: first background query should wait up to 1s and include discovered node dir immediately, got \(bgFirstPath)")
 
         // AgyQuotaSource.nonInteractiveEnvironment 绝不触发登录 shell 查询且耗时 < 50ms
         CodexQuotaSource.resetCacheForTesting()

@@ -159,6 +159,7 @@ enum CodexQuotaSource {
             }
             if shouldSpawnProbe {
                 let probeStart = now
+                let sem = DispatchSemaphore(value: 0)
                 DispatchQueue.global(qos: .utility).async {
                     let foundNode = customLookup != nil ? customLookup!() : loginShellWhich("node")
                     let resolvedDir = foundNode.flatMap { raw -> String? in
@@ -175,6 +176,17 @@ enum CodexQuotaSource {
                         loginNodeNextRetryAt = probeStart.addingTimeInterval(loginNodeRetryInterval)
                     }
                     nodePathLock.unlock()
+                    sem.signal()
+                }
+                // R-a 优化：后台线程首次查 node 最多同步等 1 秒（绝不持锁、绝不阻塞主线程），让自定义 node 路径首次查询即可直接命中；超时则立即按已有目录继续
+                if !Thread.isMainThread, sem.wait(timeout: .now() + 1.0) == .success {
+                    nodePathLock.lock()
+                    let freshDir = cachedLoginNodeDir
+                    nodePathLock.unlock()
+                    if let freshDir, !freshDir.isEmpty {
+                        dirs.removeAll { $0 == freshDir }
+                        dirs.insert(freshDir, at: 0)
+                    }
                 }
             }
         }
@@ -258,21 +270,24 @@ enum CodexQuotaSource {
         return saltedDigest(prefix: "codex-auth-acct", bytes: Array(rawAccountId.utf8), store: store)
     }
 
-    /// 找 codex 程序：测试覆盖 → 缓存 / 60 秒缺失负缓存 → PATH → Homebrew/usr-local 正式版 → 登录 shell → ChatGPT.app 内嵌兜底
+    /// 找 codex 程序：测试覆盖 → 缓存 / 60 秒缺失负缓存（手动刷新传 `ignoreNegativeCache: true` 跳过）→ PATH → Homebrew/usr-local 正式版 → 登录 shell → ChatGPT.app 内嵌兜底
     static func findBinary(now: Date = Date(),
                            env: [String: String] = ProcessInfo.processInfo.environment,
+                           ignoreNegativeCache: Bool = false,
+                           isExecutable: ((String) -> Bool)? = nil,
                            shellLookup: (() -> String?)? = nil) -> String? {
         let fm = FileManager.default
+        let checkExec = isExecutable ?? { fm.isExecutableFile(atPath: $0) }
         if let o = env["QUOTUM_CODEX_BIN"] {
             let trimmed = o.trimmingCharacters(in: .whitespacesAndNewlines)
-            return (!trimmed.isEmpty && fm.isExecutableFile(atPath: trimmed)) ? trimmed : nil
+            return (!trimmed.isEmpty && checkExec(trimmed)) ? trimmed : nil
         }
         let cachedState: (path: String?, negCached: Bool) = {
             binaryCacheLock.lock()
             defer { binaryCacheLock.unlock() }
-            if let c = _cachedBinary, fm.isExecutableFile(atPath: c) { return (c, false) }
+            if let c = _cachedBinary, checkExec(c) { return (c, false) }
             _cachedBinary = nil
-            return (nil, now < binaryMissingUntil)
+            return (nil, !ignoreNegativeCache && now < binaryMissingUntil)
         }()
         if let path = cachedState.path { return path }
         if cachedState.negCached { return nil }
@@ -280,7 +295,7 @@ enum CodexQuotaSource {
         let found = resolveBinary(
             env: env,
             homeDir: fm.homeDirectoryForCurrentUser.path,
-            isExecutable: { fm.isExecutableFile(atPath: $0) },
+            isExecutable: checkExec,
             shellLookup: shellLookup ?? { loginShellWhich("codex") }
         )
         binaryCacheLock.lock()
@@ -576,7 +591,7 @@ enum CodexQuotaSource {
         loadCachedState(store: store, now: now).windows
     }
 
-    /// R1 修复：仅匹配明确的“需要登录”短语（杜绝单独 `auth`/`login`/`sign in` 在断网或刷新令牌失败时误清缓存）。
+    /// R1 / S-c 修复：仅匹配明确的“需要登录”短语或 HTTP/状态码 401 组合（杜绝单独 `auth`/`login`/`401ms` 等误判清缓存）。
     static func isExplicitAuthRequiredMessage(_ raw: String?) -> Bool {
         guard let raw, !raw.isEmpty else { return false }
         let low = raw.lowercased()
@@ -587,7 +602,16 @@ enum CodexQuotaSource {
             || low.contains("unauthenticated") {
             return true
         }
-        return low.range(of: #"\b401\b"#, options: .regularExpression) != nil
+        return low.contains("http 401")
+            || low.contains("http/1.1 401")
+            || low.contains("http/2 401")
+            || low.contains("status 401")
+            || low.contains("status: 401")
+            || low.contains("status=401")
+            || low.contains("statuscode 401")
+            || low.contains("status_code: 401")
+            || low.contains("code 401")
+            || low.contains("code: 401")
     }
 
     /// 仅在内存中将错误与子进程 stderr 归纳为固定白名单错误枚举，绝不透传或落盘任何原始文本。

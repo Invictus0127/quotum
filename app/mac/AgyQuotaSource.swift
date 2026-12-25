@@ -493,8 +493,8 @@ enum AgyQuotaSource {
         }
     }
 
-    /// 查找本地 `agy` 可执行文件：绝对路径覆盖 → 缓存 → 常见位置 → 受限超时登录 shell
-    static func findBinary(completion: @escaping (String?) -> Void) {
+    /// 查找本地 `agy` 可执行文件：绝对路径覆盖 → 缓存（手动刷新可跳过缺失负缓存）→ 常见位置 → 受限超时登录 shell
+    static func findBinary(ignoreNegativeCache: Bool = false, completion: @escaping (String?) -> Void) {
         let fm = FileManager.default
         if let rawOverride = ProcessInfo.processInfo.environment["QUOTUM_AGY_BIN"] {
             let trimmed = rawOverride.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -506,7 +506,7 @@ enum AgyQuotaSource {
         let cachedState: (path: String?, negCached: Bool) = queue.sync {
             if let c = cachedBinary, fm.isExecutableFile(atPath: c) { return (c, false) }
             cachedBinary = nil
-            return (nil, Date() < missingUntil)
+            return (nil, !ignoreNegativeCache && Date() < missingUntil)
         }
         if let path = cachedState.path {
             completion(path)
