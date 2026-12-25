@@ -57,15 +57,24 @@ func purgeRetiredSub2Preferences(in target: UserDefaults, domainName: String? = 
     target.set(true, forKey: retiredSub2CleanupMarkerKey)
 }
 
-/// 一次性白名单迁移旧版配置字典（仅迁移平台显示开关，绝不迁移旧桌宠键、历史缓存或已废弃的 Sub2API 配置；不覆盖目标已有配置）。
+/// 一次性白名单迁移旧版布尔开关字典（严格校验布尔类型，绝不迁移非法类型、旧桌宠键、历史缓存或废弃 Sub2API 配置；不覆盖目标已有配置）。
 @discardableResult
 func migrateLegacyPreferencesIfNeeded(into target: UserDefaults, from legacy: [String: Any]?) -> Bool {
     guard !target.bool(forKey: legacyMigrationMarkerKey) else { return false }
     var migratedAny = false
     if let legacy {
         for key in legacyMigratablePreferenceKeys {
-            guard target.object(forKey: key) == nil, let value = legacy[key] else { continue }
-            target.set(value, forKey: key)
+            guard target.object(forKey: key) == nil, let raw = legacy[key] else { continue }
+            let boolVal: Bool?
+            if let b = raw as? Bool {
+                boolVal = b
+            } else if let n = raw as? NSNumber, (n.intValue == 0 || n.intValue == 1) {
+                boolVal = n.boolValue
+            } else {
+                boolVal = nil
+            }
+            guard let validBool = boolVal else { continue }
+            target.set(validBool, forKey: key)
             migratedAny = true
         }
     }
@@ -73,7 +82,7 @@ func migrateLegacyPreferencesIfNeeded(into target: UserDefaults, from legacy: [S
     return migratedAny
 }
 
-/// 生产启动时仅在标准偏好域（非测试隔离套件）执行一次旧开关迁移与废弃 Sub2API 键清理。
+/// 生产启动时仅在标准偏好域（非测试隔离套件）执行一次旧开关迁移、废弃 Sub2API 键清理及首次安装默认值注册。
 @discardableResult
 func migrateLegacyPreferencesFromStandardIfNeeded(env: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
     if let suite = env["QUOTUM_TEST_DEFAULTS_SUITE"]?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -88,6 +97,11 @@ func migrateLegacyPreferencesFromStandardIfNeeded(env: [String: String] = Proces
     if !defaults.bool(forKey: retiredSub2CleanupMarkerKey) {
         purgeRetiredSub2Preferences(in: defaults, domainName: Bundle.main.bundleIdentifier)
     }
+    // S3 修复：在旧键迁移完成后注册首次安装默认开关（全新安装开箱即显示三家额度，且不干扰旧 agyQuota 回退或用户显式关闭项）
+    defaults.register(defaults: [
+        "agyQuota": true,
+        "gptQuota": true
+    ])
     return migrated
 }
 

@@ -155,13 +155,34 @@ run_guarded() {
   sandbox-exec -f "$SANDBOX_PROFILE" "$@"
 }
 
-# 构造最小假 Quotum.app 与发布 zip（供 get.sh / install.sh / update.sh 离线隔离测试）
+# 构造合法签名的最小假 Quotum.app 与发布 zip（含 Info.plist、Bundle ID io.github.quotum、ad-hoc codesign 与 .sha256）
+make_signed_fake_bundle() {
+  local app_path="$1" marker_val="$2"
+  rm -rf "$app_path"
+  mkdir -p "$app_path/Contents/MacOS" "$app_path/Contents/Resources"
+  cat > "$app_path/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>Quotum</string>
+  <key>CFBundleIdentifier</key><string>io.github.quotum</string>
+  <key>CFBundleExecutable</key><string>Quotum</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>2.1.1</string>
+  <key>CFBundleVersion</key><string>2.1.1</string>
+</dict></plist>
+PLIST
+  printf '#!/bin/sh\nexit 0\n' > "$app_path/Contents/MacOS/Quotum"
+  chmod +x "$app_path/Contents/MacOS/Quotum"
+  printf '%s\n' "$marker_val" > "$app_path/Contents/Resources/marker.txt"
+  codesign --force --deep -s - "$app_path" >/dev/null 2>&1
+}
+
 FAKE_SRC="$WORK/fake-src"
-mkdir -p "$FAKE_SRC/Quotum.app/Contents/MacOS"
-printf '#!/bin/sh\nexit 0\n' > "$FAKE_SRC/Quotum.app/Contents/MacOS/Quotum"
-chmod +x "$FAKE_SRC/Quotum.app/Contents/MacOS/Quotum"
-printf 'new-version\n' > "$FAKE_SRC/Quotum.app/Contents/marker.txt"
+mkdir -p "$FAKE_SRC"
+make_signed_fake_bundle "$FAKE_SRC/Quotum.app" "new-version"
 (cd "$FAKE_SRC" && ditto -c -k --norsrc --noextattr --keepParent Quotum.app "$WORK/Quotum-macOS.zip")
+(cd "$WORK" && shasum -a 256 Quotum-macOS.zip > "$WORK/Quotum-macOS.zip.sha256")
 
 # 构造通用无害 stub：pgrep 默认返回 1（无运行实例）、curl 返回本地 zip、open/defaults 禁止碰宿主机
 make_base_stubs() {
@@ -203,6 +224,13 @@ for arg in "\$@"; do
   fi
 done
 if [ -n "\$out" ] && [ "\$out" != "/dev/null" ]; then
+  last_arg="\${@: -1}"
+  case "\$last_arg" in
+    *.sha256)
+      cp "$WORK/Quotum-macOS.zip.sha256" "\$out"
+      exit 0
+      ;;
+  esac
   cp "$WORK/Quotum-macOS.zip" "\$out"
   exit 0
 fi
@@ -242,8 +270,8 @@ pass "B0-0 host write boundary guard (PATH wrapper + sandbox-exec) catches /Appl
 B0_CLEAN_HOME="$WORK/b0-clean-home"
 B0_CLEAN_SYS="$WORK/b0-clean-sysapps"
 B0_STUBS="$WORK/b0-stubs"
-mkdir -p "$B0_CLEAN_HOME/Applications" "$B0_CLEAN_SYS/Quotum.app/Contents"
-printf 'old-system-bundle\n' > "$B0_CLEAN_SYS/Quotum.app/Contents/marker.txt"
+mkdir -p "$B0_CLEAN_HOME/Applications" "$B0_CLEAN_SYS/Quotum.app/Contents/Resources"
+printf 'old-system-bundle\n' > "$B0_CLEAN_SYS/Quotum.app/Contents/Resources/marker.txt"
 make_base_stubs "$B0_STUBS"
 
 OUT=$(HOME="$B0_CLEAN_HOME" QUOTUM_SYSTEM_APP_DIR="$B0_CLEAN_SYS" QUOTUM_APP_DIR="$B0_CLEAN_HOME/Applications" QUOTUM_NO_OPEN=1 run_guarded "$B0_STUBS" bash "$ROOT/get.sh" 2>&1) || {
@@ -251,7 +279,7 @@ OUT=$(HOME="$B0_CLEAN_HOME" QUOTUM_SYSTEM_APP_DIR="$B0_CLEAN_SYS" QUOTUM_APP_DIR
   fail "B0-1 get.sh user-dir install with old system bundle failed"
 }
 [ -d "$B0_CLEAN_HOME/Applications/Quotum.app" ] || fail "B0-1 user-dir target app missing"
-[ "$(cat "$B0_CLEAN_HOME/Applications/Quotum.app/Contents/marker.txt")" = "new-version" ] || fail "B0-1 user-dir target marker mismatch"
+[ "$(cat "$B0_CLEAN_HOME/Applications/Quotum.app/Contents/Resources/marker.txt")" = "new-version" ] || fail "B0-1 user-dir target marker mismatch"
 [ ! -e "$B0_CLEAN_SYS/Quotum.app" ] || fail "B0-1 old bundle in QUOTUM_SYSTEM_APP_DIR was NOT cleaned up"
 printf '%s' "$OUT" | grep -q "已删除旧位置的" || fail "B0-1 expected cleanup log message: $OUT"
 pass "B0-1 get.sh cleans up old QUOTUM_SYSTEM_APP_DIR/Quotum.app after installing into user Applications"
@@ -266,7 +294,7 @@ OUT=$(HOME="$B0_SAME_HOME" QUOTUM_SYSTEM_APP_DIR="$B0_SAME_SYS/" QUOTUM_APP_DIR=
   fail "B0-2a get.sh same system/target dir with trailing slashes failed"
 }
 [ -d "$B0_SAME_SYS/Quotum.app" ] || fail "B0-2a target app was mistakenly deleted when SYSTEM_APP_DIR == TARGET"
-[ "$(cat "$B0_SAME_SYS/Quotum.app/Contents/marker.txt")" = "new-version" ] || fail "B0-2a marker mismatch"
+[ "$(cat "$B0_SAME_SYS/Quotum.app/Contents/Resources/marker.txt")" = "new-version" ] || fail "B0-2a marker mismatch"
 if printf '%s' "$OUT" | grep -q "已删除旧位置的"; then
   fail "B0-2a should not attempt old-location deletion when SYSTEM_APP_DIR == TARGET: $OUT"
 fi
@@ -280,7 +308,7 @@ OUT=$(HOME="$B0_SYMLINK_HOME" QUOTUM_SYSTEM_APP_DIR="$WORK/b0-sys-link/" QUOTUM_
   fail "B0-2b get.sh symlinked SYSTEM_APP_DIR -> user Applications failed"
 }
 [ -d "$B0_SYMLINK_HOME/Applications/Quotum.app" ] || fail "B0-2b target app deleted when SYSTEM_APP_DIR symlinked to target"
-[ "$(cat "$B0_SYMLINK_HOME/Applications/Quotum.app/Contents/marker.txt")" = "new-version" ] || fail "B0-2b marker mismatch"
+[ "$(cat "$B0_SYMLINK_HOME/Applications/Quotum.app/Contents/Resources/marker.txt")" = "new-version" ] || fail "B0-2b marker mismatch"
 if printf '%s' "$OUT" | grep -q "已删除旧位置的"; then
   fail "B0-2b should not delete target when SYSTEM_APP_DIR is a symlink to target: $OUT"
 fi
@@ -371,7 +399,7 @@ OUT=$(HOME="$B1_HOME" QUOTUM_APP_DIR="$B1_HOME/Applications/" QUOTUM_NO_OPEN=1 r
   fail "B1-1 get.sh with trailing slash failed"
 }
 [ -d "$B1_HOME/Applications/Quotum.app" ] || fail "B1-1 target app missing after trailing-slash get.sh"
-[ "$(cat "$B1_HOME/Applications/Quotum.app/Contents/marker.txt")" = "new-version" ] || fail "B1-1 target app marker mismatch"
+[ "$(cat "$B1_HOME/Applications/Quotum.app/Contents/Resources/marker.txt")" = "new-version" ] || fail "B1-1 target app marker mismatch"
 if printf '%s' "$OUT" | grep -q "//Quotum.app"; then
   fail "B1-1 output still contains double slash //Quotum.app: $OUT"
 fi
@@ -388,7 +416,7 @@ OUT=$(HOME="$B1_LINK_HOME" QUOTUM_APP_DIR="$B1_LINK_HOME/AppsAlias/" QUOTUM_NO_O
 }
 [ -d "$B1_LINK_HOME/Applications/Quotum.app" ] || fail "B1-2 target app deleted by symlink alias mismatch"
 [ -d "$B1_LINK_HOME/AppsAlias/Quotum.app" ] || fail "B1-2 symlink view of target app missing"
-[ "$(cat "$B1_LINK_HOME/Applications/Quotum.app/Contents/marker.txt")" = "new-version" ] || fail "B1-2 marker mismatch"
+[ "$(cat "$B1_LINK_HOME/Applications/Quotum.app/Contents/Resources/marker.txt")" = "new-version" ] || fail "B1-2 marker mismatch"
 pass "B1-2 get.sh symlink alias QUOTUM_APP_DIR preserves installed app via canonical + -ef guard"
 
 # === B1-3：get.sh 尚未创建的带多重尾斜杠自定义目录规范化 ===
@@ -475,21 +503,22 @@ printf '2.0.0-test\n' > "$FAKE_REPO/VERSION"
 cat > "$FAKE_REPO/app/build.sh" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-rm -rf build/Quotum.app
+rm -rf build/Quotum.app build/Quotum.app.sha256
 ditto "$FAKE_SRC/Quotum.app" build/Quotum.app
+shasum -a 256 build/Quotum.app/Contents/MacOS/Quotum | awk '{print \$1}' > build/Quotum.app.sha256
 EOF
 chmod +x "$FAKE_REPO/app/build.sh"
 
 # 补充验证 update.sh 在仅存在 QUOTUM_SYSTEM_APP_DIR/Quotum.app 时自动命中系统目录更新
 B0_UPD_HOME="$WORK/b0-upd-home"
 B0_UPD_SYS="$WORK/b0-upd-sys"
-mkdir -p "$B0_UPD_HOME/Applications" "$B0_UPD_SYS/Quotum.app/Contents"
-printf 'old-sys\n' > "$B0_UPD_SYS/Quotum.app/Contents/marker.txt"
+mkdir -p "$B0_UPD_HOME/Applications" "$B0_UPD_SYS/Quotum.app/Contents/Resources"
+printf 'old-sys\n' > "$B0_UPD_SYS/Quotum.app/Contents/Resources/marker.txt"
 OUT=$(HOME="$B0_UPD_HOME" QUOTUM_SYSTEM_APP_DIR="$B0_UPD_SYS" QUOTUM_NO_OPEN=1 QUOTUM_SKIP_PULL=1 run_guarded "$B0_STUBS" bash "$FAKE_REPO/update.sh" 2>&1) || {
   echo "$OUT" >&2
   fail "B0-4 update.sh targeting isolated QUOTUM_SYSTEM_APP_DIR failed"
 }
-[ "$(cat "$B0_UPD_SYS/Quotum.app/Contents/marker.txt")" = "new-version" ] || fail "B0-4 update.sh did not update isolated system app"
+[ "$(cat "$B0_UPD_SYS/Quotum.app/Contents/Resources/marker.txt")" = "new-version" ] || fail "B0-4 update.sh did not update isolated system app"
 pass "B0-4 update.sh respects QUOTUM_SYSTEM_APP_DIR when existing app lives in system dir"
 
 run_r1_double_mv_fail() {
@@ -498,8 +527,8 @@ run_r1_double_mv_fail() {
   local r1_home="$WORK/r1-double-$label-home"
   local r1_stubs="$WORK/r1-double-$label-stubs"
   local r1_count="$WORK/r1-double-$label-count"
-  mkdir -p "$r1_home/Applications/Quotum.app/Contents"
-  printf 'old-app\n' > "$r1_home/Applications/Quotum.app/Contents/marker.txt"
+  mkdir -p "$r1_home/Applications/Quotum.app/Contents/Resources"
+  printf 'old-app\n' > "$r1_home/Applications/Quotum.app/Contents/Resources/marker.txt"
   make_base_stubs "$r1_stubs"
   printf '0\n' > "$r1_count"
   cat > "$r1_stubs/mv" <<EOF
@@ -523,8 +552,8 @@ EOF
   printf '%s' "$out" | grep -q "Quotum.app.old." || fail "R1 double-mv ($label) did not print backup path: $out"
   local backup_found
   backup_found=$(ls -d "$r1_home/Applications"/Quotum.app.old.* 2>/dev/null | head -n 1 || true)
-  [ -n "$backup_found" ] && [ -f "$backup_found/Contents/marker.txt" ] || fail "R1 double-mv ($label) backup missing on disk"
-  [ "$(cat "$backup_found/Contents/marker.txt")" = "old-app" ] || fail "R1 double-mv ($label) backup contents mismatch"
+  [ -n "$backup_found" ] && [ -f "$backup_found/Contents/Resources/marker.txt" ] || fail "R1 double-mv ($label) backup missing on disk"
+  [ "$(cat "$backup_found/Contents/Resources/marker.txt")" = "old-app" ] || fail "R1 double-mv ($label) backup contents mismatch"
   pass "R1 double-mv failure ($label) reports rollback failure honestly and prints backup path"
 }
 
@@ -536,8 +565,8 @@ run_r1_double_mv_fail "update-sh" "bash '$FAKE_REPO/update.sh'"
 R1_OK_HOME="$WORK/r1-rollback-ok-home"
 R1_OK_STUBS="$WORK/r1-rollback-ok-stubs"
 R1_OK_COUNT="$WORK/r1-rollback-ok-count"
-mkdir -p "$R1_OK_HOME/Applications/Quotum.app/Contents"
-printf 'old-app\n' > "$R1_OK_HOME/Applications/Quotum.app/Contents/marker.txt"
+mkdir -p "$R1_OK_HOME/Applications/Quotum.app/Contents/Resources"
+printf 'old-app\n' > "$R1_OK_HOME/Applications/Quotum.app/Contents/Resources/marker.txt"
 make_base_stubs "$R1_OK_STUBS"
 printf '0\n' > "$R1_OK_COUNT"
 cat > "$R1_OK_STUBS/mv" <<EOF
@@ -556,8 +585,89 @@ rc=0
 OUT=$(HOME="$R1_OK_HOME" QUOTUM_APP_DIR="$R1_OK_HOME/Applications/" QUOTUM_NO_OPEN=1 run_guarded "$R1_OK_STUBS" bash "$ROOT/get.sh" 2>&1) || rc=$?
 [ "$rc" -ne 0 ] || fail "R1 single-mv rollback expected non-zero exit"
 printf '%s' "$OUT" | grep -q "已回滚恢复原有应用" || fail "R1 single-mv rollback missing rollback confirmation: $OUT"
-[ -f "$R1_OK_HOME/Applications/Quotum.app/Contents/marker.txt" ] || fail "R1 single-mv rollback target missing"
-[ "$(cat "$R1_OK_HOME/Applications/Quotum.app/Contents/marker.txt")" = "old-app" ] || fail "R1 single-mv rollback did not restore original app"
+[ -f "$R1_OK_HOME/Applications/Quotum.app/Contents/Resources/marker.txt" ] || fail "R1 single-mv rollback target missing"
+[ "$(cat "$R1_OK_HOME/Applications/Quotum.app/Contents/Resources/marker.txt")" = "old-app" ] || fail "R1 single-mv rollback did not restore original app"
 pass "R1 single-mv failure restores original app and verifies [ -d TARGET_APP ]"
+
+# === R7：无签名/损坏包及 SHA-256 篡改拒绝覆盖现有应用；open 失败或启动后崩溃（pgrep 未存活）均自动回滚备份并保留其他目录旧版 ===
+R7_BAD_HOME="$WORK/r7-bad-bundle-home"
+R7_BAD_STUBS="$WORK/r7-bad-bundle-stubs"
+R7_UNSIGNED_SRC="$WORK/r7-unsigned-src"
+mkdir -p "$R7_BAD_HOME/Applications" "$R7_UNSIGNED_SRC/Quotum.app/Contents/MacOS" "$R7_UNSIGNED_SRC/Quotum.app/Contents/Resources"
+make_signed_fake_bundle "$R7_BAD_HOME/Applications/Quotum.app" "healthy-existing"
+cat > "$R7_UNSIGNED_SRC/Quotum.app/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>io.github.quotum</string>
+  <key>CFBundleExecutable</key><string>Quotum</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>
+PLIST
+printf '#!/bin/sh\nexit 0\n' > "$R7_UNSIGNED_SRC/Quotum.app/Contents/MacOS/Quotum"
+chmod +x "$R7_UNSIGNED_SRC/Quotum.app/Contents/MacOS/Quotum"
+printf 'unsigned-bundle\n' > "$R7_UNSIGNED_SRC/Quotum.app/Contents/Resources/marker.txt"
+(cd "$R7_UNSIGNED_SRC" && ditto -c -k --norsrc --noextattr --keepParent Quotum.app "$WORK/Quotum-unsigned.zip")
+(cd "$WORK" && shasum -a 256 Quotum-unsigned.zip > "$WORK/Quotum-unsigned.zip.sha256")
+make_base_stubs "$R7_BAD_STUBS"
+cat > "$R7_BAD_STUBS/curl" <<EOF
+#!/usr/bin/env bash
+out=""
+prev=""
+for arg in "\$@"; do
+  [ "\$prev" = "-o" ] && out="\$arg"
+  prev="\$arg"
+done
+for arg in "\$@"; do
+  if [ "\$arg" = "-fsSLI" ]; then
+    printf 'https://github.com/Invictus0127/quotum/releases/tag/v2.1.1-unsigned'
+    exit 0
+  fi
+  [ "\$arg" = "-fsIL" ] && exit 0
+done
+if [ -n "\$out" ] && [ "\$out" != "/dev/null" ]; then
+  last_arg="\${@: -1}"
+  case "\$last_arg" in
+    *.sha256) cp "$WORK/Quotum-unsigned.zip.sha256" "\$out"; exit 0 ;;
+  esac
+  cp "$WORK/Quotum-unsigned.zip" "\$out"
+fi
+exit 0
+EOF
+chmod +x "$R7_BAD_STUBS/curl"
+
+rc=0
+OUT=$(HOME="$R7_BAD_HOME" QUOTUM_APP_DIR="$R7_BAD_HOME/Applications" QUOTUM_NO_OPEN=1 run_guarded "$R7_BAD_STUBS" bash "$ROOT/get.sh" 2>&1) || rc=$?
+[ "$rc" -ne 0 ] || fail "R7 unsigned zip without _CodeSignature must be rejected"
+[ "$(cat "$R7_BAD_HOME/Applications/Quotum.app/Contents/Resources/marker.txt")" = "healthy-existing" ] || fail "R7 unsigned zip overwrote healthy existing app"
+
+# SHA-256 校验失败拒绝安装
+rc=0
+OUT=$(HOME="$R7_BAD_HOME" QUOTUM_APP_DIR="$R7_BAD_HOME/Applications" QUOTUM_EXPECTED_SHA256="0000000000000000000000000000000000000000000000000000000000000000" QUOTUM_NO_OPEN=1 run_guarded "$B0_STUBS" bash "$ROOT/get.sh" 2>&1) || rc=$?
+[ "$rc" -ne 0 ] || fail "R7 SHA-256 mismatch must abort install"
+[ "$(cat "$R7_BAD_HOME/Applications/Quotum.app/Contents/Resources/marker.txt")" = "healthy-existing" ] || fail "R7 SHA-256 mismatch touched existing app"
+
+# 新包替换后 open 返回 0 但新进程崩溃未存活（pgrep 返回 1），必须自动将原备份回滚恢复，且绝不误删 QUOTUM_SYSTEM_APP_DIR 中的旧版本
+R7_CRASH_HOME="$WORK/r7-crash-home"
+R7_CRASH_SYS="$WORK/r7-crash-sys"
+R7_CRASH_STUBS="$WORK/r7-crash-stubs"
+mkdir -p "$R7_CRASH_HOME/Applications" "$R7_CRASH_SYS"
+make_signed_fake_bundle "$R7_CRASH_HOME/Applications/Quotum.app" "healthy-before-crash"
+make_signed_fake_bundle "$R7_CRASH_SYS/Quotum.app" "system-old-preserved"
+make_base_stubs "$R7_CRASH_STUBS"
+# 加速测试：sleep 设为空操作，open 返回 0 但 pgrep 保持返回 1（模拟启动即退出/崩溃）
+cat > "$R7_CRASH_STUBS/sleep" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "$R7_CRASH_STUBS/sleep"
+
+rc=0
+OUT=$(HOME="$R7_CRASH_HOME" QUOTUM_SYSTEM_APP_DIR="$R7_CRASH_SYS" QUOTUM_APP_DIR="$R7_CRASH_HOME/Applications" run_guarded "$R7_CRASH_STUBS" bash "$ROOT/get.sh" 2>&1) || rc=$?
+[ "$rc" -ne 0 ] || fail "R7 post-open crash must exit non-zero"
+printf '%s' "$OUT" | grep -q "已自动回滚恢复原有应用" || fail "R7 post-open crash missing rollback confirmation: $OUT"
+[ "$(cat "$R7_CRASH_HOME/Applications/Quotum.app/Contents/Resources/marker.txt")" = "healthy-before-crash" ] || fail "R7 post-open crash did not roll back original app"
+[ -d "$R7_CRASH_SYS/Quotum.app" ] || fail "R7 post-open crash deleted system-dir copy prematurely!"
+pass "R7 strict codesign/Info.plist/SHA-256 verification & post-launch crash rollback"
 
 echo "ALL SCRIPT REGRESSION TESTS PASSED"

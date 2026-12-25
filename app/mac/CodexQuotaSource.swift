@@ -3,7 +3,7 @@ import Foundation
 
 // MARK: GPT（Codex）本地 CLI 额度来源
 // 起 `codex app-server`，问 account/rateLimits/read——Codex 用它自己的登录状态向 OpenAI 查实时额度
-// （不对话、不耗额度；Quotum 不碰凭据）。
+// （不对话、不耗额度；若 RPC 未返回账号 ID，仅在内存中对本机 auth.json 计算一次性随机盐单向摘要以检测切号清理缓存，绝不解析、存储、打印或外发任何凭据字段）。
 enum CodexQuotaSource {
     struct WindowReading: Equatable {
         let usedPercent: Double
@@ -35,7 +35,73 @@ enum CodexQuotaSource {
 
     static let legacyV1CacheDefaultsKey = "codexQuotaCache.v1"
     static let cacheDefaultsKey = "codexQuotaCache.v2"
+    static let maxOutputBytes = 1_048_576
+    /// 持久化缓存最长保留 7 天，避免跨周陈旧数据无限驻留
+    static let maxCachedSampleAge: TimeInterval = 7 * 86_400
     static var cachedBinary: String?
+
+    /// 计算非敏感加盐账号摘要（仅用于检测本机 Codex 账号切换以自动清空旧账号缓存，绝不落盘原始标识或凭据）
+    static func accountDigest(for rawAccountId: String?, store: UserDefaults = defaults) -> String? {
+        guard let raw = rawAccountId?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        return saltedDigest(prefix: "codex-id", bytes: Array(raw.utf8), store: store)
+    }
+
+    private static func saltedDigest(prefix: String, bytes: [UInt8], store: UserDefaults = defaults) -> String {
+        let salt: String
+        if let s = store.string(forKey: "agyCacheSalt"), !s.isEmpty {
+            salt = s
+        } else {
+            salt = UUID().uuidString
+            store.set(salt, forKey: "agyCacheSalt")
+        }
+        var hash: UInt64 = 14695981039346656037
+        for b in (salt + "|" + prefix + "|").utf8 {
+            hash ^= UInt64(b)
+            hash &*= 1099511628211
+        }
+        for b in bytes {
+            hash ^= UInt64(b)
+            hash &*= 1099511628211
+        }
+        return String(format: "%016llx", hash)
+    }
+
+    /// 判断当前运行环境是否启用本机 `auth.json` 登录态校验（生产环境或显式指定 `QUOTUM_CODEX_AUTH_FILE` 时启用；无测试 auth 文件的纯隔离单测跳过宿主机文件）。
+    static func isAuthFileCheckActive(env: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
+        if let override = env["QUOTUM_CODEX_AUTH_FILE"]?.trimmingCharacters(in: .whitespacesAndNewlines), !override.isEmpty {
+            return true
+        }
+        if let binOverride = env["QUOTUM_CODEX_BIN"]?.trimmingCharacters(in: .whitespacesAndNewlines), !binOverride.isEmpty {
+            return false
+        }
+        if let testSuite = env["QUOTUM_TEST_DEFAULTS_SUITE"]?.trimmingCharacters(in: .whitespacesAndNewlines), !testSuite.isEmpty {
+            return false
+        }
+        return true
+    }
+
+    /// 独立计算本机 `~/.codex/auth.json`（或 `CODEX_HOME/auth.json`）的内存加盐摘要（与 RPC `accountDigest` 严格分域，绝不混比）。
+    static func authFileDigest(store: UserDefaults = defaults,
+                               env: [String: String] = ProcessInfo.processInfo.environment) -> String? {
+        guard isAuthFileCheckActive(env: env) else { return nil }
+        let authURL: URL = {
+            if let override = env["QUOTUM_CODEX_AUTH_FILE"]?.trimmingCharacters(in: .whitespacesAndNewlines), !override.isEmpty {
+                return URL(fileURLWithPath: override)
+            }
+            if let codexHome = env["CODEX_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines), !codexHome.isEmpty {
+                return URL(fileURLWithPath: codexHome, isDirectory: true).appendingPathComponent("auth.json")
+            }
+            return FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".codex/auth.json")
+        }()
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: authURL.path),
+              let size = (attrs[.size] as? NSNumber)?.intValue,
+              size > 0, size <= 131_072,
+              let data = try? Data(contentsOf: authURL), !data.isEmpty else {
+            return nil
+        }
+        return saltedDigest(prefix: "codex-auth", bytes: [UInt8](data), store: store)
+    }
 
     /// 找 codex 程序：测试覆盖 → 缓存 → PATH → Homebrew/usr-local 正式版 → 登录 shell → ChatGPT.app 内嵌兜底
     static func findBinary() -> String? {
@@ -191,6 +257,8 @@ enum CodexQuotaSource {
     static func saveCachedReadings(fiveHour: MenuQuotaReading?,
                                    weekly: MenuQuotaReading?,
                                    extras: [CodexExtraReading] = [],
+                                   accountDigest: String? = nil,
+                                   authDigest: String? = nil,
                                    store: UserDefaults = defaults,
                                    now: Date = Date()) {
         if store.object(forKey: legacyV1CacheDefaultsKey) != nil {
@@ -243,20 +311,28 @@ enum CodexQuotaSource {
         if !encodedExtras.isEmpty {
             payload["others"] = encodedExtras
         }
+        if let accountDigest, !accountDigest.isEmpty {
+            payload["accountDigest"] = accountDigest
+        }
+        if let authDigest, !authDigest.isEmpty {
+            payload["authDigest"] = authDigest
+        }
         if let data = try? JSONSerialization.data(withJSONObject: payload) {
             store.set(data, forKey: cacheDefaultsKey)
         }
     }
 
     static func loadCachedState(store: UserDefaults = defaults,
-                                now: Date = Date()) -> (windows: [MenuQuotaWindow: MenuQuotaReading], extras: [CodexExtraReading]) {
+                                now: Date = Date()) -> (windows: [MenuQuotaWindow: MenuQuotaReading], extras: [CodexExtraReading], accountDigest: String?, authDigest: String?) {
         // 冷启动遇到旧版无验证时长的 v1 缓存直接忽略并清理，绝不恢复进「5 小时 / 本周」固定槽位
         if store.object(forKey: legacyV1CacheDefaultsKey) != nil {
             store.removeObject(forKey: legacyV1CacheDefaultsKey)
         }
         guard let data = store.data(forKey: cacheDefaultsKey),
               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              strictPositiveInt(root["version"]) == 2 else { return ([:], []) }
+              strictPositiveInt(root["version"]) == 2 else { return ([:], [], nil, nil) }
+        let cachedDigest = (root["accountDigest"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let cachedAuthDigest = (root["authDigest"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let maxValidEpochSec = PowertoolsQuotaCache.maxValidEpochMs / 1000.0
         func decode(_ item: [String: Any]?) -> MenuQuotaReading? {
             guard let item,
@@ -270,7 +346,8 @@ enum CodexQuotaSource {
             let rawRem = remNum.doubleValue
             let sampledEpoch = sampledNum.doubleValue
             let sampledAt = Date(timeIntervalSince1970: sampledEpoch)
-            guard sampledAt <= now.addingTimeInterval(60) else { return nil }
+            guard sampledAt <= now.addingTimeInterval(60),
+                  now.timeIntervalSince(sampledAt) <= maxCachedSampleAge else { return nil }
             var resetsAt: Date? = nil
             if let rawReset = item["resetsAt"] as? NSNumber, CFGetTypeID(rawReset) != CFBooleanGetTypeID() {
                 let d = rawReset.doubleValue
@@ -314,7 +391,7 @@ enum CodexQuotaSource {
                 }
             }
         }
-        return (out, extras)
+        return (out, extras, cachedDigest, cachedAuthDigest)
     }
 
     static func loadCachedReadings(store: UserDefaults = defaults,
@@ -395,58 +472,83 @@ enum CodexQuotaSource {
         }
     }
 
-    /// GUI 程序的 PATH 不全（npm / nvm 装的找不到），问一次登录 shell
+    /// GUI 程序的 PATH 不全（npm / nvm 装的找不到），通过非阻塞受限管道问一次登录 shell（R5 修复：并发排空 + 输出上限 + 3 秒硬超时）
     static func loginShellWhich(_ name: String) -> String? {
-        let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/zsh"); p.arguments = ["-lc", "command -v \(name)"]
-        let out = Pipe(); p.standardOutput = out; p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return nil }
-        let deadline = Date().addingTimeInterval(5)
-        while p.isRunning && Date() < deadline { usleep(50_000) }
-        if p.isRunning { terminateWithFallback(p); return nil }
-        let s = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-            .split(separator: "\n").last.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
-        return s.hasPrefix("/") ? s : nil
+        let sem = DispatchSemaphore(value: 0)
+        var resolved: String?
+        AgyQuotaSource.runBounded(executable: "/bin/zsh", arguments: ["-lc", "command -v \(name)"], timeout: 3.0, maxBytes: 64 * 1024) { res in
+            if res.error == nil, res.exitCode == 0 {
+                let s = String(decoding: res.data, as: UTF8.self)
+                    .split(separator: "\n")
+                    .last
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+                if s.hasPrefix("/") { resolved = s }
+            }
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + 4.0)
+        return resolved
     }
 
     /// 问一次额度。done 在后台线程调用且只调一次：(rateLimits, error, 毫秒)
     static func queryLive(binary: String, timeout: TimeInterval = 15, done: @escaping ([String: Any]?, String?, Int) -> Void) {
-        queryLiveDetailed(binary: binary, timeout: timeout) { rl, err, _, _, ms in
+        queryLiveDetailed(binary: binary, timeout: timeout) { rl, _, err, _, _, ms in
             done(rl, err, ms)
         }
     }
 
-    /// 带纯白名单错误分类的查询入口：stderr 仅在内存中归类，绝不透传或落盘原始/脱敏文本。
+    /// 带纯白名单错误分类与非敏感账号摘要的查询入口：
+    /// - B5 修复：仅在 `p.run()` 真正成功（`processLaunched == true`）后才访问 `p.isRunning` / `p.terminationStatus`；
+    /// - R4 修复：所有 stdin 写入与关闭均在 `lock` 内串行执行，杜绝与超时关闭发生 fd 竞态；
+    /// - R5 修复：stdout 缓冲区严格限制 `maxOutputBytes` 上限。
     static func queryLiveDetailed(binary: String,
                                   timeout: TimeInterval = 15,
-                                  done: @escaping ([String: Any]?, String?, SubprocessErrorCategory?, Int32?, Int) -> Void) {
+                                  done: @escaping ([String: Any]?, String?, String?, SubprocessErrorCategory?, Int32?, Int) -> Void) {
         let started = Date()
         let p = Process(); p.executableURL = URL(fileURLWithPath: binary); p.arguments = ["app-server"]
         let inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
         p.standardInput = inPipe; p.standardOutput = outPipe; p.standardError = errPipe
-        let lock = NSLock(); var finished = false; var buffer = Data(); var errBuffer = Data()
-        let send = { (o: [String: Any]) in
-            if let d = try? JSONSerialization.data(withJSONObject: o) {
-                try? inPipe.fileHandleForWriting.write(contentsOf: d + Data([0x0A]))
-            }
-        }
+        let lock = NSLock()
+        var finished = false
+        var processLaunched = false
+        var stdinClosed = false
         var sentRateLimitsRead = false
-        func finish(_ rl: [String: Any]?, _ err: String?) {
+        var totalStdoutBytes = 0
+        var buffer = Data()
+        var errBuffer = Data()
+
+        let sendLocked = { (o: [String: Any]) in
+            guard !finished, !stdinClosed,
+                  let d = try? JSONSerialization.data(withJSONObject: o) else { return }
+            try? inPipe.fileHandleForWriting.write(contentsOf: d + Data([0x0A]))
+        }
+
+        func finish(_ rl: [String: Any]?, _ rawAccountId: String?, _ err: String?) {
             lock.lock()
             guard !finished else { lock.unlock(); return }
             finished = true
+            let wasLaunched = processLaunched
             let capturedErr = errBuffer
+            if !stdinClosed {
+                stdinClosed = true
+                try? inPipe.fileHandleForWriting.close()
+            }
             lock.unlock()
             outPipe.fileHandleForReading.readabilityHandler = nil
             errPipe.fileHandleForReading.readabilityHandler = nil
-            try? inPipe.fileHandleForWriting.close()
-            let exitCode: Int32? = p.isRunning ? nil : p.terminationStatus
-            if p.isRunning { terminateWithFallback(p) }
+            let exitCode: Int32?
+            if wasLaunched {
+                exitCode = p.isRunning ? nil : p.terminationStatus
+                if p.isRunning { terminateWithFallback(p) }
+            } else {
+                exitCode = nil
+            }
             let rawErrText = String(decoding: capturedErr, as: UTF8.self)
             let category: SubprocessErrorCategory? = (rl == nil)
                 ? classifyErrorCategory(error: err, stderr: rawErrText, exitCode: exitCode)
                 : nil
             let ms = Int(Date().timeIntervalSince(started) * 1000)
-            done(rl, err, category, exitCode, ms)
+            done(rl, rawAccountId, err, category, exitCode, ms)
         }
         errPipe.fileHandleForReading.readabilityHandler = { h in
             let chunk = h.availableData
@@ -463,11 +565,16 @@ enum CodexQuotaSource {
         }
         outPipe.fileHandleForReading.readabilityHandler = { h in
             let chunk = h.availableData
-            if chunk.isEmpty { finish(nil, "Codex 服务提前退出"); return }
+            if chunk.isEmpty { finish(nil, nil, "Codex 服务提前退出"); return }
             lock.lock()
+            totalStdoutBytes += chunk.count
+            if totalStdoutBytes > maxOutputBytes || buffer.count + chunk.count > maxOutputBytes {
+                lock.unlock()
+                finish(nil, nil, "Codex 输出超出上限")
+                return
+            }
             buffer.append(chunk)
             var initErrorMsg: String?
-            var shouldSendRead = false
             var matchedLine: Data?
             while let nl = buffer.firstIndex(of: 0x0A) {
                 let line = buffer.subdata(in: buffer.startIndex..<nl)
@@ -480,7 +587,8 @@ enum CodexQuotaSource {
                         break
                     } else if !sentRateLimitsRead {
                         sentRateLimitsRead = true
-                        shouldSendRead = true
+                        sendLocked(["method": "initialized"])
+                        sendLocked(["id": 2, "method": "account/rateLimits/read"])
                     }
                 } else if msgId == 2 {
                     matchedLine = line
@@ -489,24 +597,36 @@ enum CodexQuotaSource {
             }
             lock.unlock()
             if let initErrorMsg {
-                finish(nil, initErrorMsg)
+                finish(nil, nil, initErrorMsg)
                 return
-            }
-            if shouldSendRead {
-                send(["method": "initialized"])
-                send(["id": 2, "method": "account/rateLimits/read"])
             }
             if let line = matchedLine,
                let msg = try? JSONSerialization.jsonObject(with: line) as? [String: Any] {
-                if let e = msg["error"] as? [String: Any] { finish(nil, e["message"] as? String ?? "Codex 服务返回错误"); return }
+                if let e = msg["error"] as? [String: Any] { finish(nil, nil, e["message"] as? String ?? "Codex 服务返回错误"); return }
                 let r = msg["result"] as? [String: Any]
+                let acctObj = r?["account"] as? [String: Any]
+                let acctId = (r?["accountId"] as? String)
+                    ?? (acctObj?["id"] as? String)
+                    ?? (acctObj?["accountId"] as? String)
+                    ?? (acctObj?["email"] as? String)
+                    ?? (r?["userId"] as? String)
+                    ?? (r?["email"] as? String)
                 let rl = (r?["rateLimitsByLimitId"] as? [String: Any])?["codex"] as? [String: Any] ?? r?["rateLimits"] as? [String: Any]
-                finish(rl, rl == nil ? "Codex 服务没给额度" : nil); return
+                finish(rl, acctId, rl == nil ? "Codex 服务没给额度" : nil); return
             }
         }
-        do { try p.run() } catch { finish(nil, "起不来 Codex"); return }
-        send(["id": 1, "method": "initialize", "params": ["clientInfo": ["name": "quotum", "version": "2"]]])
-        DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { finish(nil, "超时（\(Int(timeout)) 秒没回）") }
+        lock.lock()
+        do {
+            try p.run()
+            processLaunched = true
+            sendLocked(["id": 1, "method": "initialize", "params": ["clientInfo": ["name": "quotum", "version": "2"]]])
+            lock.unlock()
+        } catch {
+            lock.unlock()
+            finish(nil, nil, "起不来 Codex")
+            return
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { finish(nil, nil, "超时（\(Int(timeout)) 秒没回）") }
     }
 
     /// 运行状态里的简写：按真实周期展示（如 5 小时已用 3%，本周已用 40%，24 小时已用 60%）

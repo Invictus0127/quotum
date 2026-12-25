@@ -178,13 +178,76 @@ stop_quotum_checked() {
   fi
 }
 
+verify_app_bundle() {
+  local bundle="$1" bid=""
+  [ -d "$bundle" ] || return 1
+  [ -f "$bundle/Contents/MacOS/Quotum" ] && [ ! -L "$bundle/Contents/MacOS/Quotum" ] && [ -x "$bundle/Contents/MacOS/Quotum" ] || return 1
+  [ -f "$bundle/Contents/Info.plist" ] && [ ! -L "$bundle/Contents/Info.plist" ] || return 1
+  plutil -lint "$bundle/Contents/Info.plist" >/dev/null 2>&1 || return 1
+  bid=$(plutil -extract CFBundleIdentifier raw -o - "$bundle/Contents/Info.plist" 2>/dev/null || true)
+  [ "$bid" = "io.github.quotum" ] || return 1
+  codesign --verify --deep --strict "$bundle" >/dev/null 2>&1 || return 1
+  "$bundle/Contents/MacOS/Quotum" --codex-tick-probe 120 -1 >/dev/null 2>&1 || return 1
+  return 0
+}
+
+is_target_quotum_running() {
+  local target_bin="$1/Contents/MacOS/Quotum" rc=0
+  pgrep -f "$target_bin" >/dev/null 2>&1 || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    1) return 1 ;;
+    *) die "错误：目标进程检测（pgrep）异常退出（退出码 ${rc}）。" ;;
+  esac
+}
+
+ACTIVE_BACKUP=""
+rollback_from_backup() {
+  local target="$1" reason="$2"
+  pkill -f "$target/Contents/MacOS/Quotum" 2>/dev/null || true
+  if [ -n "$ACTIVE_BACKUP" ] && [ -d "$ACTIVE_BACKUP" ]; then
+    rm -rf "$target" 2>/dev/null || true
+    if [ ! -e "$target" ] && [ ! -L "$target" ] && mv "$ACTIVE_BACKUP" "$target" 2>/dev/null && [ ! -e "$ACTIVE_BACKUP" ] && [ -d "$target" ]; then
+      ACTIVE_BACKUP=""
+      die "错误：${reason}，已自动回滚恢复原有应用。"
+    else
+      die "错误：${reason}，且自动回滚失败！原应用备份仍保存在：${ACTIVE_BACKUP}，请手动恢复。"
+    fi
+  fi
+  rm -rf "$target" 2>/dev/null || true
+  die "错误：${reason}。"
+}
+
+launch_and_verify_quotum() {
+  local target="$1" started_ok=0
+  if ! open "$target"; then
+    rollback_from_backup "$target" "新版本启动命令执行失败"
+  fi
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    if is_target_quotum_running "$target"; then
+      started_ok=1
+      break
+    fi
+    sleep 0.2
+  done
+  if [ "$started_ok" -eq 1 ]; then
+    sleep 0.3
+    is_target_quotum_running "$target" || started_ok=0
+  fi
+  if [ "$started_ok" -ne 1 ]; then
+    rollback_from_backup "$target" "新版本启动后未能稳定运行"
+  fi
+}
+
 install_app_atomically() {
   local src="$1"
   local dest_dir target staging backup
+  verify_app_bundle "$src" || die "错误：下载的应用包不完整或签名校验未通过，请重试。"
   dest_dir=$(normalize_dir "$2")
   target=$(app_bundle_path "$dest_dir")
   staging="${target}.new.$$"
   backup="${target}.old.$$"
+  ACTIVE_BACKUP=""
 
   rm -rf "$staging" "$backup"
   if ! ditto "$src" "$staging"; then
@@ -192,6 +255,10 @@ install_app_atomically() {
     die "错误：复制新版本到临时目录失败，已保留原有应用。"
   fi
   xattr -dr com.apple.quarantine "$staging" 2>/dev/null || true
+  if ! verify_app_bundle "$staging"; then
+    rm -rf "$staging"
+    die "错误：临时应用包校验未通过，已保留原有应用。"
+  fi
 
   if [ -e "$target" ] || [ -L "$target" ]; then
     if ! mv "$target" "$backup"; then
@@ -199,14 +266,14 @@ install_app_atomically() {
       die "错误：无法备份现有 ${target}，已保留原有应用。"
     fi
     if ! mv "$staging" "$target"; then
-      rm -rf "$staging" 2>/dev/null || true
-      if mv "$backup" "$target" 2>/dev/null && [ -d "$target" ]; then
+      rm -rf "$staging" "$target" 2>/dev/null || true
+      if [ ! -e "$target" ] && [ ! -L "$target" ] && mv "$backup" "$target" 2>/dev/null && [ ! -e "$backup" ] && [ -d "$target" ]; then
         die "错误：无法替换 ${target}，已回滚恢复原有应用。"
       else
         die "错误：无法替换 ${target}，且自动回滚失败！原应用备份仍保存在：${backup}，请手动恢复。"
       fi
     fi
-    rm -rf "$backup"
+    ACTIVE_BACKUP="$backup"
   else
     if ! mv "$staging" "$target"; then
       rm -rf "$staging"
@@ -214,7 +281,9 @@ install_app_atomically() {
     fi
   fi
 
-  [ -d "$target" ] || die "错误：安装完成后未检测到目标应用 ${target}。"
+  if ! verify_app_bundle "$target"; then
+    rollback_from_backup "$target" "安装后应用完整性或签名校验未通过"
+  fi
 }
 
 if [ "$ACTION" = "uninstall" ]; then
@@ -285,8 +354,17 @@ if [ -n "${QUOTUM_PROGRESS_FILE:-}" ]; then
 else
   curl -fL --progress-bar -o "$TMP/Quotum.zip" "$ASSET"
 fi
+EXPECTED_SHA256="${QUOTUM_EXPECTED_SHA256:-}"
+if [ -z "$EXPECTED_SHA256" ]; then
+  curl -fsSL -o "$TMP/Quotum.zip.sha256" "${ASSET}.sha256" || die "错误：无法获取发布包 SHA-256 校验文件（${ASSET}.sha256），已中止安装。"
+  EXPECTED_SHA256=$(awk '{print $1}' "$TMP/Quotum.zip.sha256" | tr 'A-F' 'a-f')
+fi
+EXPECTED_LOWER=$(printf '%s' "$EXPECTED_SHA256" | tr 'A-F' 'a-f')
+printf '%s' "$EXPECTED_LOWER" | grep -Eq '^[0-9a-f]{64}$' || die "错误：发布包 SHA-256 校验摘要格式无效，已中止安装。"
+ACTUAL_SHA256=$(shasum -a 256 "$TMP/Quotum.zip" | awk '{print $1}' | tr 'A-F' 'a-f')
+[ "$ACTUAL_SHA256" = "$EXPECTED_LOWER" ] || die "错误：下载包 SHA-256 校验不匹配（期望 ${EXPECTED_LOWER}，实际 ${ACTUAL_SHA256}），已中止安装。"
 ditto -x -k "$TMP/Quotum.zip" "$TMP/app"
-[ -d "$TMP/app/Quotum.app" ] || die "下载的安装包不完整，请重试。"
+verify_app_bundle "$TMP/app/Quotum.app" || die "下载的安装包不完整或签名校验未通过，请重试。"
 
 bold "2/2 安装"
 if [ -n "${APP_DIR:-}" ]; then
@@ -309,7 +387,14 @@ if ! is_custom_app_dir; then
 fi
 
 install_app_atomically "$TMP/app/Quotum.app" "$DEST"
+[ -d "$TARGET_APP" ] || die "错误：安装完成后未检测到目标应用 ${TARGET_APP}。"
 
+echo "已安装到 $TARGET_APP"
+if [ -z "${QUOTUM_NO_OPEN:-}" ]; then
+  launch_and_verify_quotum "$TARGET_APP"
+fi
+
+[ -z "$ACTIVE_BACKUP" ] || rm -rf "$ACTIVE_BACKUP"
 if ! is_custom_app_dir; then
   for other in "$SYSTEM_APP_DIR" "$HOME/Applications"; do
     other_norm=$(normalize_dir "$other")
@@ -321,11 +406,7 @@ if ! is_custom_app_dir; then
   done
 fi
 
-[ -d "$TARGET_APP" ] || die "错误：安装完成后未检测到目标应用 ${TARGET_APP}。"
-
-echo "已安装到 $TARGET_APP"
 if [ -z "${QUOTUM_NO_OPEN:-}" ]; then
-  open "$TARGET_APP"
   bold "装好了！Quotum 已在顶部菜单栏启动。"
 else
   bold "已安装（未自动启动）：$TARGET_APP"

@@ -64,6 +64,7 @@ enum PowertoolsQuotaCache {
         let identity: AccountIdentity
         let scope: String?
         let readings: [MenuQuotaWindow: MenuQuotaReading]
+        let disabledWindows: [MenuQuotaWindow: Date]
         let summary: [String: Any]
     }
 
@@ -158,6 +159,7 @@ enum PowertoolsQuotaCache {
             let resetMs: Double
             let lastAt: Double
             let fromSnapshot: Bool
+            let isDisabled: Bool
         }
 
         let nowMs = now.timeIntervalSince1970 * 1000.0
@@ -196,10 +198,23 @@ enum PowertoolsQuotaCache {
                 allScopedAccounts.insert(email)
 
                 for b in rawBuckets {
-                    if b["disabled"] as? Bool == true { continue }
                     guard let rawBucketId = (b["bucketId"] as? String) ?? (b["id"] as? String) else { continue }
                     let bucket = rawBucketId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                     guard supportedBuckets.contains(bucket) else { continue }
+                    if b["disabled"] as? Bool == true {
+                        // B2 修复：保留快照中的 disabled 状态及其观测时间，防止 quota-samples.json 中更早的活跃样本越权覆盖更新的禁用状态
+                        freshSamples.append(ParsedSample(
+                            scope: email,
+                            bucket: bucket,
+                            left: 0.0,
+                            reset: nil,
+                            resetMs: 0,
+                            lastAt: observedAt,
+                            fromSnapshot: true,
+                            isDisabled: true
+                        ))
+                        continue
+                    }
                     guard let fraction = finiteDouble(b["remainingFraction"]),
                           (0.0...1.0).contains(fraction) else { continue }
 
@@ -221,7 +236,8 @@ enum PowertoolsQuotaCache {
                         reset: resetDate,
                         resetMs: effectiveResetMs,
                         lastAt: observedAt,
-                        fromSnapshot: true
+                        fromSnapshot: true,
+                        isDisabled: false
                     ))
                 }
             }
@@ -271,7 +287,8 @@ enum PowertoolsQuotaCache {
                     reset: Date(timeIntervalSince1970: resetMs / 1000.0),
                     resetMs: resetMs,
                     lastAt: lastAt,
-                    fromSnapshot: false
+                    fromSnapshot: false,
+                    isDisabled: false
                 ))
             }
         }
@@ -326,17 +343,19 @@ enum PowertoolsQuotaCache {
         iso.formatOptions = [.withInternetDateTime]
 
         var readings: [MenuQuotaWindow: MenuQuotaReading] = [:]
+        var disabledWindows: [MenuQuotaWindow: Date] = [:]
         var groups: [[String: Any]] = []
 
         var geminiBuckets: [[String: Any]] = []
-        let gw = bestBucket("gemini-weekly")
-        if let g5 = bestBucket("gemini-5h") {
-            readings[.geminiFiveHour] = MenuQuotaReading(remaining: g5.left, resetsAt: g5.reset, sampledAt: observedDate(for: g5), stale: false)
-            var dict: [String: Any] = ["id": "gemini-5h", "window": "5h", "remainingFraction": g5.left]
-            if let r = g5.reset { dict["resetTime"] = iso.string(from: r) }
-            geminiBuckets.append(dict)
-        } else if let gw, gw.left <= 0 {
-            // 同家族周额度已归零，上游将 5h 桶置为 disabled 而从快照省略 -> 诚实标记为受周限额封顶
+        let gwRaw = bestBucket("gemini-weekly")
+        let gw = gwRaw.flatMap { $0.isDisabled ? nil : $0 }
+        if let gwRaw, gwRaw.isDisabled {
+            disabledWindows[.geminiWeekly] = observedDate(for: gwRaw)
+        }
+        let g5Raw = bestBucket("gemini-5h")
+        // B2 修复：只要当前有效周期内周额度已归零（gw.left <= 0），同家族 5h 窗口一律受周限额封顶（0%，绑定周重置时间），
+        // 绝不允许 quota-samples.json 中更早的未过期 5h 样本绕过封顶分支；若快照显式标记 5h disabled 且周未归零，记录带观测时间的 disabledWindows 供应用层清理旧内存读数。
+        if let gw, gw.left <= 0 {
             readings[.geminiFiveHour] = MenuQuotaReading(
                 remaining: 0.0,
                 resetsAt: gw.reset,
@@ -347,25 +366,37 @@ enum PowertoolsQuotaCache {
             var dict: [String: Any] = ["id": "gemini-5h", "window": "5h", "disabled": true, "remainingFraction": 1.0]
             if let r = gw.reset { dict["resetTime"] = iso.string(from: r) }
             geminiBuckets.append(dict)
+        } else if let g5 = g5Raw {
+            if g5.isDisabled {
+                disabledWindows[.geminiFiveHour] = observedDate(for: g5)
+                geminiBuckets.append(["id": "gemini-5h", "window": "5h", "disabled": true])
+            } else {
+                readings[.geminiFiveHour] = MenuQuotaReading(remaining: g5.left, resetsAt: g5.reset, sampledAt: observedDate(for: g5), stale: false)
+                var dict: [String: Any] = ["id": "gemini-5h", "window": "5h", "remainingFraction": g5.left]
+                if let r = g5.reset { dict["resetTime"] = iso.string(from: r) }
+                geminiBuckets.append(dict)
+            }
         }
         if let gw {
             readings[.geminiWeekly] = MenuQuotaReading(remaining: gw.left, resetsAt: gw.reset, sampledAt: observedDate(for: gw), stale: false)
             var dict: [String: Any] = ["id": "gemini-weekly", "window": "weekly", "remainingFraction": gw.left]
             if let r = gw.reset { dict["resetTime"] = iso.string(from: r) }
             geminiBuckets.append(dict)
+        } else if gwRaw?.isDisabled == true {
+            geminiBuckets.append(["id": "gemini-weekly", "window": "weekly", "disabled": true])
         }
         if !geminiBuckets.isEmpty {
             groups.append(["displayName": "Gemini Models", "buckets": geminiBuckets])
         }
 
         var claudeBuckets: [[String: Any]] = []
-        let cw = bestBucket("3p-weekly")
-        if let c5 = bestBucket("3p-5h") {
-            readings[.claudeFiveHour] = MenuQuotaReading(remaining: c5.left, resetsAt: c5.reset, sampledAt: observedDate(for: c5), stale: false)
-            var dict: [String: Any] = ["id": "3p-5h", "window": "5h", "remainingFraction": c5.left]
-            if let r = c5.reset { dict["resetTime"] = iso.string(from: r) }
-            claudeBuckets.append(dict)
-        } else if let cw, cw.left <= 0 {
+        let cwRaw = bestBucket("3p-weekly")
+        let cw = cwRaw.flatMap { $0.isDisabled ? nil : $0 }
+        if let cwRaw, cwRaw.isDisabled {
+            disabledWindows[.claudeWeekly] = observedDate(for: cwRaw)
+        }
+        let c5Raw = bestBucket("3p-5h")
+        if let cw, cw.left <= 0 {
             readings[.claudeFiveHour] = MenuQuotaReading(
                 remaining: 0.0,
                 resetsAt: cw.reset,
@@ -376,20 +407,32 @@ enum PowertoolsQuotaCache {
             var dict: [String: Any] = ["id": "3p-5h", "window": "5h", "disabled": true, "remainingFraction": 1.0]
             if let r = cw.reset { dict["resetTime"] = iso.string(from: r) }
             claudeBuckets.append(dict)
+        } else if let c5 = c5Raw {
+            if c5.isDisabled {
+                disabledWindows[.claudeFiveHour] = observedDate(for: c5)
+                claudeBuckets.append(["id": "3p-5h", "window": "5h", "disabled": true])
+            } else {
+                readings[.claudeFiveHour] = MenuQuotaReading(remaining: c5.left, resetsAt: c5.reset, sampledAt: observedDate(for: c5), stale: false)
+                var dict: [String: Any] = ["id": "3p-5h", "window": "5h", "remainingFraction": c5.left]
+                if let r = c5.reset { dict["resetTime"] = iso.string(from: r) }
+                claudeBuckets.append(dict)
+            }
         }
         if let cw {
             readings[.claudeWeekly] = MenuQuotaReading(remaining: cw.left, resetsAt: cw.reset, sampledAt: observedDate(for: cw), stale: false)
             var dict: [String: Any] = ["id": "3p-weekly", "window": "weekly", "remainingFraction": cw.left]
             if let r = cw.reset { dict["resetTime"] = iso.string(from: r) }
             claudeBuckets.append(dict)
+        } else if cwRaw?.isDisabled == true {
+            claudeBuckets.append(["id": "3p-weekly", "window": "weekly", "disabled": true])
         }
         if !claudeBuckets.isEmpty {
             groups.append(["displayName": "Claude and GPT models", "buckets": claudeBuckets])
         }
 
-        guard !readings.isEmpty,
-              let summary = App.antigravitySummary(["response": ["groups": groups]]) else { return nil }
-        return Snapshot(identity: identity, scope: selectedScope, readings: readings, summary: summary)
+        guard !readings.isEmpty || !disabledWindows.isEmpty else { return nil }
+        let summary = App.antigravitySummary(["response": ["groups": groups]]) ?? [:]
+        return Snapshot(identity: identity, scope: selectedScope, readings: readings, disabledWindows: disabledWindows, summary: summary)
     }
 
     private static func loadTimelineIdentity(in dir: URL) -> AccountIdentity {

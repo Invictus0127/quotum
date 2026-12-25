@@ -10,6 +10,7 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
         let resetsAt: Date?
         let sampledAt: Date
         let stale: Bool
+        var rolledOverFromReset: Bool = false
         var blockedByWeeklyLimit: Bool = false
     }
 
@@ -151,6 +152,7 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
                     resetsAt: item.resetsAt,
                     sampledAt: item.sampledAt,
                     stale: item.stale,
+                    rolledOverFromReset: item.rolledOverFromReset,
                     blockedByWeeklyLimit: item.blockedByWeeklyLimit
                 )
                 menuQuotaReadings[window] = candidate.rolledOver(now: now)

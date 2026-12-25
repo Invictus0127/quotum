@@ -28,6 +28,8 @@ final class App: NSObject, NSApplicationDelegate {
     var codexPendingFollowUp = false
     var codexRequestGen: UInt64 = 0
     var codexLast: (rateLimits: [String: Any], at: Date)?
+    var codexActiveAccountDigest: String?
+    var codexActiveAuthDigest: String?
     var codexNote = ""
     var lastGptQuota = "还没读过"
     /// 本机 Codex 返回非常规周期（如 1 小时 / 24 小时 / 14 天）时的动态读数
@@ -57,6 +59,8 @@ final class App: NSObject, NSApplicationDelegate {
     var agyLastResult = ""
     var lastAgyNote = "还没查过"
     var agyNotReportedWindows: Set<MenuQuotaWindow> = []
+    /// 记录各窗口最近一次被上游显式标记 `disabled: true` 的观测时间，防止更早的旧快照或慢 CLI 回包重新覆盖禁用状态
+    var agyDisabledAt: [MenuQuotaWindow: Date] = [:]
     var powertoolsQuotaFingerprint: PowertoolsQuotaCache.FileFingerprint?
     var agyVerifiedIdentity: PowertoolsQuotaCache.AccountIdentity?
     var agyIdentityBadSince: Date?

@@ -41,20 +41,27 @@ enum SingleInstanceLock {
         var attempt = 0
         while attempt < 3 {
             attempt += 1
-            let fd = Darwin.open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+            let fd = Darwin.open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
             guard fd >= 0 else {
                 return .failed(errnoCode: errno)
+            }
+            var initialStat = stat()
+            if fstat(fd, &initialStat) != 0 || (initialStat.st_mode & S_IFMT) != S_IFREG {
+                Darwin.close(fd)
+                return .failed(errnoCode: EPERM)
             }
             if !tryLockFD(fd) {
                 let err = errno
                 Darwin.close(fd)
                 return (err == EWOULDBLOCK || err == EAGAIN) ? .alreadyRunning : .failed(errnoCode: err)
             }
-            // 防止锁文件在 open 与 flock 之间被外部删除/重建导致双实例持有不同 inode
+            // 防止锁文件在 open 与 flock 之间被外部删除/重建或替换为符号链接导致双实例持有不同 inode
             var fdStat = stat()
             var pathStat = stat()
             if fstat(fd, &fdStat) == 0,
-               stat(lockURL.path, &pathStat) == 0,
+               (fdStat.st_mode & S_IFMT) == S_IFREG,
+               lstat(lockURL.path, &pathStat) == 0,
+               (pathStat.st_mode & S_IFMT) == S_IFREG,
                fdStat.st_dev == pathStat.st_dev,
                fdStat.st_ino == pathStat.st_ino {
                 _ = Darwin.ftruncate(fd, 0)

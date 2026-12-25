@@ -198,6 +198,7 @@ struct StatusMenuTest {
         checkAgyPreflightWakeQuietAndCooldown()
         checkReopenGuardAndGptEnhancements(logFile: testLogFile)
         checkFirstAuditBlockersAndRisks()
+        checkGptReviewBlockersAndRisks()
 
         preferences(gemini: false, claude: false, codex: true)
         app.updateMenuQuota(.geminiWeekly, remaining: 0.85)
@@ -1530,7 +1531,7 @@ struct StatusMenuTest {
         var secretCat: SubprocessErrorCategory?
         var secretExit: Int32?
         var secretMs = 0
-        CodexQuotaSource.queryLiveDetailed(binary: fakeSecretCodex.path, timeout: 5) { rl, err, cat, code, ms in
+        CodexQuotaSource.queryLiveDetailed(binary: fakeSecretCodex.path, timeout: 5) { rl, _, err, cat, code, ms in
             secretRl = rl; secretErr = err; secretCat = cat; secretExit = code; secretMs = ms
             semSecret.signal()
         }
@@ -2567,5 +2568,437 @@ struct StatusMenuTest {
         precondition(migStore.object(forKey: "sub2AccountId.@1.2.3.4:ssh-config") == nil)
         precondition(migStore.object(forKey: "sub2WeeklyVerified.@1.2.3.4:ssh-config") == nil)
         precondition(migStore.bool(forKey: retiredSub2CleanupMarkerKey) == true)
+    }
+
+    /// GPT 代码审核（B1–B5、R1–R6、S3）专项回归测试
+    @MainActor
+    static func checkGptReviewBlockersAndRisks() {
+        let now = Date()
+        let nowMs = now.timeIntervalSince1970 * 1000.0
+        let reset5hMs = nowMs + 3600 * 1000.0
+        let resetWeekMs = nowMs + 2 * 86400 * 1000.0
+
+        // === B1：旧版 agy 不支持 `usage --json`（stderr 返回 unknown command）时，串行队列原子回退 `--print /usage` 且恰好回调一次、释放 isBusy ===
+        let b1Dir = FileManager.default.temporaryDirectory.appendingPathComponent("quotum-b1-\(UUID().uuidString)", isDirectory: true)
+        try! FileManager.default.createDirectory(at: b1Dir, withIntermediateDirectories: true)
+        defer {
+            AgyQuotaSource.resetCacheForTesting()
+            try? FileManager.default.removeItem(at: b1Dir)
+        }
+        let b1Calls = b1Dir.appendingPathComponent("calls.log")
+        let b1Bin = b1Dir.appendingPathComponent("legacy-agy.sh")
+        try! """
+        #!/bin/sh
+        echo "$*" >> "\(b1Calls.path)"
+        if [ "$1" = "usage" ]; then
+          echo "error: unknown command 'usage'" >&2
+          exit 2
+        fi
+        if [ "$1" = "--print" ] && [ "$2" = "/usage" ]; then
+          echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.88,"reset_time":"2099-12-28T02:04:54Z"}]}]}}}'
+          exit 0
+        fi
+        exit 1
+        """.write(to: b1Bin, atomically: true, encoding: .utf8)
+        chmod(b1Bin.path, 0o755)
+        AgyQuotaSource.preflightProbe = { $0(true) }
+        defer { AgyQuotaSource.preflightProbe = nil }
+        let b1Sem = DispatchSemaphore(value: 0)
+        var b1DoneCount = 0
+        var b1IdleCount = 0
+        var b1Obj: Any?
+        AgyQuotaSource.queryLive(binary: b1Bin.path, timeout: 8, onIdle: {
+            b1IdleCount += 1
+        }) { obj, err, _ in
+            b1DoneCount += 1
+            b1Obj = obj
+            precondition(err == nil, "B1 fallback expected nil error, got \(String(describing: err))")
+            b1Sem.signal()
+        }
+        precondition(b1Sem.wait(timeout: .now() + 5) == .success)
+        waitUntilIdle()
+        precondition(b1Obj != nil && b1DoneCount == 1 && b1IdleCount == 1,
+                     "B1 legacy fallback must invoke done and onIdle exactly once, got done=\(b1DoneCount), idle=\(b1IdleCount)")
+        precondition(!AgyQuotaSource.isBusy)
+        let b1LogLines = ((try? String(contentsOf: b1Calls, encoding: .utf8)) ?? "").split(separator: "\n")
+        precondition(b1LogLines.count == 2 && b1LogLines[0] == "usage --json" && b1LogLines[1].hasPrefix("--print /usage"),
+                     "B1 expected primary 'usage --json' followed by '--print /usage', got: \(b1LogLines)")
+
+        // === B2：新快照中 3p-weekly 已耗尽（0%）且 3p-5h 被省略（或显式 disabled:true），即使 quota-samples.json 仍留有 2 分钟前未过期的 3p-5h=45% 样本，也必须判定为 0% 受周限封顶 ===
+        let b2Dir = FileManager.default.temporaryDirectory.appendingPathComponent("quotum-b2-\(UUID().uuidString)", isDirectory: true)
+        try! FileManager.default.createDirectory(at: b2Dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: b2Dir) }
+        try! JSONSerialization.data(withJSONObject: [["email": "u@example.com", "sinceMs": 1_000_000]])
+            .write(to: b2Dir.appendingPathComponent("account-timeline.json"))
+        let b2Snap: [String: Any] = [
+            "u@example.com": [
+                "email": "u@example.com",
+                "observedAt": nowMs - 5_000,
+                "buckets": [
+                    ["bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 0.0, "resetTimeMs": resetWeekMs],
+                    ["bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.70, "resetTimeMs": resetWeekMs],
+                    ["bucketId": "gemini-5h", "window": "5h", "disabled": true, "remainingFraction": 1.0]
+                ]
+            ]
+        ]
+        try! JSONSerialization.data(withJSONObject: b2Snap).write(to: b2Dir.appendingPathComponent("quota-snapshots.json"))
+        let b2Samples: [[String: Any]] = [
+            [
+                "id": "u@example.com::3p-5h",
+                "active": true,
+                "resetTimeMs": reset5hMs,
+                "lastAt": nowMs - 120_000,
+                "curve": [["atMs": nowMs - 120_000, "fraction": 0.45]]
+            ],
+            [
+                "id": "u@example.com::gemini-5h",
+                "active": true,
+                "resetTimeMs": reset5hMs,
+                "lastAt": nowMs - 120_000,
+                "curve": [["atMs": nowMs - 120_000, "fraction": 0.62]]
+            ]
+        ]
+        try! JSONSerialization.data(withJSONObject: b2Samples).write(to: b2Dir.appendingPathComponent("quota-samples.json"))
+        let b2Parsed = PowertoolsQuotaCache.readSnapshot(now: now, source: .directory(b2Dir))!
+        precondition(b2Parsed.readings[.claudeFiveHour]?.blockedByWeeklyLimit == true)
+        precondition(MenuQuotaWindow.claudeFiveHour.percent(for: b2Parsed.readings[.claudeFiveHour], now: now) == 0,
+                     "B2: stale 3p-5h sample (45%) must NOT override weekly-exhausted 0% cap!")
+        precondition(b2Parsed.readings[.geminiFiveHour] == nil,
+                     "B2: older gemini-5h sample must NOT override newer snapshot disabled:true!")
+
+        // === B3：周额度耗尽封顶的 5h 桶即使自带更早的 reset_time（+1h），也必须绑定周重置时间（+2d），绝不在 +1h 提前 rolledOver 回满 100% ===
+        let iso = ISO8601DateFormatter()
+        let early5hISO = iso.string(from: now.addingTimeInterval(3600))
+        let lateWeekISO = iso.string(from: now.addingTimeInterval(2 * 86400))
+        let b3Payload: [String: Any] = [
+            "status": "SUCCESS",
+            "command": [
+                "name": "usage",
+                "data": [
+                    "groups": [[
+                        "name": "Claude and GPT models",
+                        "buckets": [
+                            ["id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.0, "reset_time": lateWeekISO],
+                            ["id": "3p-5h", "window": "5h", "disabled": true, "remaining_fraction": 1.0, "reset_time": early5hISO]
+                        ]
+                    ]]
+                ]
+            ]
+        ]
+        let b3Parsed = App.antigravityParse(b3Payload)!
+        defaults.setVolatileDomain(["geminiQuota": false, "claudeQuota": true, "agyQuota": true, "gptQuota": false],
+                                   forName: UserDefaults.argumentDomain)
+        setenv("QUOTUM_POWERTOOLS_QUOTA_DIR", "", 1)
+        let b3App = App()
+        b3App.applyAntigravityQuota(b3Parsed, state: .ok, note: "", gen: b3App.agyRequestGen, cliStartedAt: now, now: now)
+        // 推进到 +2 小时（早于周重置 +2 天，但已过 5h 旧 reset +1 小时）：Claude 5 小时仍必须保持 0% 受周限封顶，绝不回满 100%
+        let afterEarly5h = now.addingTimeInterval(7200)
+        b3App.purgeExpiredQuotaDisplay(now: afterEarly5h)
+        precondition(MenuQuotaWindow.claudeFiveHour.percent(for: b3App.menuQuotaReadings[.claudeFiveHour], now: afterEarly5h) == 0,
+                     "B3: blocked 5h window must bind weekly reset and MUST NOT roll over to 100% at +2h!")
+        precondition(b3App.menuQuotaReadings[.claudeFiveHour]?.blockedByWeeklyLimit == true)
+
+        // === B4：收到不含结构化 `bars` 的旧格式载荷时，降级为 .failed 并保留既有缓存读数（标 stale），绝不假报 .ok 并清空全部窗口 ===
+        let b4App = App()
+        b4App.menuQuotaReadings[.claudeWeekly] = MenuQuotaReading(remaining: 0.64, resetsAt: now.addingTimeInterval(86400), sampledAt: now, stale: false)
+        let legacyBarless: [String: Any] = ["text": "Claude/GPT 剩余 64%", "low": false]
+        b4App.applyAntigravityQuota(legacyBarless, state: .ok, note: "", gen: b4App.agyRequestGen, cliStartedAt: now, now: now)
+        if case .failed = b4App.agySyncState {} else {
+            preconditionFailure("B4: barless payload must degrade to .failed, got \(b4App.agySyncState)")
+        }
+        precondition(MenuQuotaWindow.claudeWeekly.percent(for: b4App.menuQuotaReadings[.claudeWeekly], now: now) == 64)
+        precondition(b4App.menuQuotaReadings[.claudeWeekly]?.stale == true)
+        precondition(b4App.agyNotReportedWindows.isEmpty, "B4: barless failure must NOT mark windows as notReported")
+
+        // === B5：Codex 二进制不存在或不可执行（p.run 抛错）时安全回调，绝不访问未启动 Process.terminationStatus 触发 ObjC 异常崩溃 ===
+        let b5Sem = DispatchSemaphore(value: 0)
+        var b5Err: String?
+        var b5Code: Int32? = 99
+        CodexQuotaSource.queryLiveDetailed(binary: b1Dir.appendingPathComponent("missing-codex-bin").path, timeout: 3) { rl, acct, err, _, code, _ in
+            precondition(rl == nil && acct == nil)
+            b5Err = err
+            b5Code = code
+            b5Sem.signal()
+        }
+        precondition(b5Sem.wait(timeout: .now() + 3) == .success)
+        precondition(b5Err == "起不来 Codex" && b5Code == nil,
+                     "B5: failed launch must report nil exitCode cleanly without crashing, got err=\(String(describing: b5Err)) code=\(String(describing: b5Code))")
+
+        // === R1 & R2：Antigravity 已验证缓存保留 rolledOverFromReset；时间线损坏 10s 宽限期内只保旧显示、拒绝合入或落盘新 CLI 结果 ===
+        let r12Dir = FileManager.default.temporaryDirectory.appendingPathComponent("quotum-r12-\(UUID().uuidString)", isDirectory: true)
+        try! FileManager.default.createDirectory(at: r12Dir, withIntermediateDirectories: true)
+        defer {
+            unsetenv("QUOTUM_POWERTOOLS_QUOTA_DIR")
+            try? FileManager.default.removeItem(at: r12Dir)
+        }
+        try! JSONSerialization.data(withJSONObject: [["email": "grace@example.com", "sinceMs": 2_000_000]])
+            .write(to: r12Dir.appendingPathComponent("account-timeline.json"))
+        setenv("QUOTUM_POWERTOOLS_QUOTA_DIR", r12Dir.path, 1)
+        defaults.setVolatileDomain(["geminiQuota": true, "claudeQuota": false, "agyQuota": true, "gptQuota": false],
+                                   forName: UserDefaults.argumentDomain)
+        let r12App = App()
+        let soonISO = iso.string(from: now.addingTimeInterval(60))
+        let r1Payload = App.antigravityParse([
+            "status": "SUCCESS",
+            "command": ["name": "usage", "data": ["groups": [[
+                "name": "Gemini Models",
+                "buckets": [
+                    ["id": "gemini-5h", "window": "5h", "remaining_fraction": 0.30, "reset_time": soonISO],
+                    ["id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.80, "reset_time": lateWeekISO]
+                ]
+            ]]]]
+        ])!
+        r12App.applyAntigravityQuota(r1Payload, state: .ok, note: "", gen: r12App.agyRequestGen, cliStartedAt: now, now: now)
+        // 65 秒后 5h 推算回满（resetsAt 已清空为 nil，仅靠 rolledOverFromReset = true 标识其为推算值）
+        let tAfterRoll = now.addingTimeInterval(65)
+        r12App.purgeExpiredQuotaDisplay(now: tAfterRoll)
+        precondition(r12App.menuQuotaReadings[.geminiFiveHour]?.rolledOverFromReset == true)
+        precondition(r12App.menuQuotaReadings[.geminiFiveHour]?.resetsAt == nil)
+        // 此时仅周窗口通过本地缓存刷新并触发 persistAgyVerifiedCache，随后冷启动恢复必须仍保留 rolledOverFromReset == true（不会伪装成已确认满额）
+        let r1SamplesOnlyWeekly: [[String: Any]] = [[
+            "id": "grace@example.com::gemini-weekly",
+            "active": true,
+            "resetTimeMs": resetWeekMs,
+            "lastAt": tAfterRoll.timeIntervalSince1970 * 1000.0,
+            "curve": [["atMs": tAfterRoll.timeIntervalSince1970 * 1000.0, "fraction": 0.78]]
+        ]]
+        try! JSONSerialization.data(withJSONObject: r1SamplesOnlyWeekly)
+            .write(to: r12Dir.appendingPathComponent("quota-samples.json"))
+        _ = r12App.syncAntigravityFromPowertoolsCache(now: tAfterRoll)
+        precondition(MenuQuotaWindow.geminiWeekly.percent(for: r12App.menuQuotaReadings[.geminiWeekly], now: tAfterRoll) == 78)
+        try? FileManager.default.removeItem(at: r12Dir.appendingPathComponent("quota-samples.json"))
+        let r1ColdApp = App()
+        _ = r1ColdApp.reconcileAntigravityIdentity(now: tAfterRoll.addingTimeInterval(1))
+        precondition(r1ColdApp.menuQuotaReadings[.geminiFiveHour]?.rolledOverFromReset == true,
+                     "R1: cold-restored rolled-over reading (resetsAt == nil) MUST preserve rolledOverFromReset == true!")
+
+        // R2：弄坏 account-timeline.json 进入 10s 宽限期，此时带着更新时间戳（tGrace > tAfterRoll）返回的 CLI 结果（12%）必须被拒绝合入，继续保留旧显示 78%
+        try! Data("{broken-json".utf8).write(to: r12Dir.appendingPathComponent("account-timeline.json"))
+        let tGrace = tAfterRoll.addingTimeInterval(3)
+        let unattributedPayload = App.antigravityParse([
+            "status": "SUCCESS",
+            "command": ["name": "usage", "data": ["groups": [[
+                "name": "Gemini Models",
+                "buckets": [
+                    ["id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.12, "reset_time": lateWeekISO]
+                ]
+            ]]]]
+        ])!
+        r12App.applyAntigravityQuota(unattributedPayload, state: .ok, note: "", gen: r12App.agyRequestGen, cliStartedAt: tGrace, now: tGrace)
+        precondition(MenuQuotaWindow.geminiWeekly.percent(for: r12App.menuQuotaReadings[.geminiWeekly], now: tGrace) == 78,
+                     "R2: CLI response during 10s corrupt-timeline grace period must NOT overwrite display or cache!")
+
+        // === R3：Codex 切换账号（accountId 变化）时自动清空上一账号残留的 extraReadings / 窗口读数与持久化缓存，且超过 7 天陈旧缓存不恢复 ===
+        defaults.setVolatileDomain(["agyQuota": false, "gptQuota": true], forName: UserDefaults.argumentDomain)
+        let r3App = App()
+        r3App.applyCodex(
+            rateLimits: [
+                "primary": ["windowDurationMins": 300, "usedPercent": 20, "resetsAt": now.timeIntervalSince1970 + 3600],
+                "secondary": ["windowDurationMins": 20160, "usedPercent": 40, "resetsAt": now.timeIntervalSince1970 + 864000]
+            ],
+            accountId: "acct-alpha",
+            error: nil,
+            ms: 25,
+            now: now
+        )
+        precondition(r3App.codexExtraReadings.count == 1 && MenuQuotaWindow.codexFiveHour.percent(for: r3App.menuQuotaReadings[.codexFiveHour], now: now) == 80)
+        // 切到 acct-beta（仅返回 weekly 90%，无 5h 与 14d）：旧账号的 5h (80%) 和 14d extra 必须被彻底清空！
+        r3App.applyCodex(
+            rateLimits: [
+                "secondary": ["windowDurationMins": 10080, "usedPercent": 10, "resetsAt": now.timeIntervalSince1970 + 500000]
+            ],
+            accountId: "acct-beta",
+            error: nil,
+            ms: 25,
+            now: now
+        )
+        precondition(r3App.menuQuotaReadings[.codexFiveHour] == nil, "R3: previous Codex account 5h reading must be cleared on account switch")
+        precondition(r3App.codexExtraReadings.isEmpty, "R3: previous Codex account extra readings must be cleared on account switch")
+        precondition(MenuQuotaWindow.codexWeekly.percent(for: r3App.menuQuotaReadings[.codexWeekly], now: now) == 90)
+        // 超过 7 天有效期后冷启动不再恢复陈旧 Codex 缓存
+        let expiredCodexCache = CodexQuotaSource.loadCachedState(now: now.addingTimeInterval(8 * 86400))
+        precondition(expiredCodexCache.windows.isEmpty && expiredCodexCache.extras.isEmpty,
+                     "R3: Codex cache older than 7 days must expire cleanly")
+
+        // === R6：本地 PowertoolsQuotaCache 完整且新鲜（5s 前）时，自动 `.now` 零进程短路，但点击「立即刷新」(`.manual`) 强制拉起实时 CLI ===
+        let r6Dir = FileManager.default.temporaryDirectory.appendingPathComponent("quotum-r6-\(UUID().uuidString)", isDirectory: true)
+        try! FileManager.default.createDirectory(at: r6Dir, withIntermediateDirectories: true)
+        defer {
+            unsetenv("QUOTUM_POWERTOOLS_QUOTA_DIR")
+            unsetenv("QUOTUM_AGY_BIN")
+            AgyQuotaSource.resetCacheForTesting()
+            try? FileManager.default.removeItem(at: r6Dir)
+        }
+        try! JSONSerialization.data(withJSONObject: [["email": "manual@example.com", "sinceMs": 1_000_000]])
+            .write(to: r6Dir.appendingPathComponent("account-timeline.json"))
+        let r6Snap: [String: Any] = [
+            "manual@example.com": [
+                "email": "manual@example.com",
+                "observedAt": nowMs - 5_000,
+                "buckets": [
+                    ["bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.90, "resetTimeMs": resetWeekMs],
+                    ["bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.95, "resetTimeMs": reset5hMs]
+                ]
+            ]
+        ]
+        try! JSONSerialization.data(withJSONObject: r6Snap).write(to: r6Dir.appendingPathComponent("quota-snapshots.json"))
+        let r6Hit = r6Dir.appendingPathComponent("manual-hit.txt")
+        let r6Bin = r6Dir.appendingPathComponent("fake-manual-agy.sh")
+        try! """
+        #!/bin/sh
+        echo hit >> "\(r6Hit.path)"
+        echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.85,"reset_time":"\(lateWeekISO)"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.91,"reset_time":"\(early5hISO)"}]}]}}}'
+        """.write(to: r6Bin, atomically: true, encoding: .utf8)
+        chmod(r6Bin.path, 0o755)
+        setenv("QUOTUM_POWERTOOLS_QUOTA_DIR", r6Dir.path, 1)
+        setenv("QUOTUM_AGY_BIN", r6Bin.path, 1)
+        AgyQuotaSource.resetCacheForTesting()
+        defaults.setVolatileDomain(["geminiQuota": true, "claudeQuota": false, "agyQuota": true, "gptQuota": false],
+                                   forName: UserDefaults.argumentDomain)
+        let r6App = App()
+        r6App.refreshAntigravityQuota(.now, now: now)
+        precondition(!r6App.agyInFlight && !FileManager.default.fileExists(atPath: r6Hit.path),
+                     "R6: automatic .now with warm complete cache must short-circuit with zero subprocesses")
+        r6App.refreshAntigravityQuota(.manual, now: now)
+        let r6Deadline = Date().addingTimeInterval(5)
+        while (r6App.agyInFlight || AgyQuotaSource.isBusy) && Date() < r6Deadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        }
+        let r6Count = ((try? String(contentsOf: r6Hit, encoding: .utf8)) ?? "").split(separator: "\n").count
+        precondition(r6Count == 1, "R6: manual '立即刷新' MUST spawn live CLI even when local cache is warm, got count=\(r6Count)")
+
+        // === S3：migrateLegacyPreferencesIfNeeded 严格过滤非布尔脏值（字符串/字典/非法整数均拒绝迁入） ===
+        defaults.setVolatileDomain([:], forName: UserDefaults.argumentDomain)
+        let s3Suite = "io.github.quotum.test.s3.\(UUID().uuidString)"
+        let s3Store = UserDefaults(suiteName: s3Suite)!
+        defer { s3Store.removePersistentDomain(forName: s3Suite) }
+        let dirtyLegacy: [String: Any] = [
+            "geminiQuota": "not-a-bool",
+            "claudeQuota": 42,
+            "gptQuota": ["bad": true],
+            "agyQuota": true
+        ]
+        precondition(migrateLegacyPreferencesIfNeeded(into: s3Store, from: dirtyLegacy) == true)
+        precondition(s3Store.object(forKey: "geminiQuota") == nil, "S3: string value must NOT be migrated into bool preference")
+        precondition(s3Store.object(forKey: "claudeQuota") == nil, "S3: non-0/1 integer must NOT be migrated into bool preference")
+        precondition(s3Store.object(forKey: "gptQuota") == nil, "S3: dictionary value must NOT be migrated into bool preference")
+        precondition(s3Store.bool(forKey: "agyQuota") == true)
+
+        // === 二轮复审加固回归：1) 快照 disabled 状态主动清除内存中旧 100% 读数；2) CLI 周额度=0 但 5h 仍标 active 或缺失时统一强制封顶；3) RPC 省略 accountId 时基于 auth 文件摘要隔离账号 ===
+        setenv("QUOTUM_POWERTOOLS_QUOTA_DIR", b2Dir.path, 1)
+        defaults.setVolatileDomain(["geminiQuota": true, "claudeQuota": true, "agyQuota": true, "gptQuota": false],
+                                   forName: UserDefaults.argumentDomain)
+        let r2B1App = App()
+        // 种入一条更早的 Gemini 5h = 100% 旧内存读数（t - 60s），而 b2Dir 快照在 t - 5s 显式标记 gemini-5h disabled:true（且 gemini-weekly = 70% > 0）
+        r2B1App.menuQuotaReadings[.geminiFiveHour] = MenuQuotaReading(remaining: 1.0, resetsAt: nil, sampledAt: now.addingTimeInterval(-60), stale: false)
+        _ = r2B1App.syncAntigravityFromPowertoolsCache(now: now)
+        precondition(r2B1App.menuQuotaReadings[.geminiFiveHour] == nil,
+                     "Round2-B1: newer snapshot disabled:true MUST clear older 100% in-memory reading!")
+        precondition(r2B1App.agyNotReportedWindows.contains(.geminiFiveHour))
+        // 即使随后迟到的慢 CLI 回包带着更早的 cliStartedAt（t - 30s < disabledAt t - 5s）返回 gemini-5h = 100%，也必须被 agyDisabledAt 拦截，不得复活已禁用的窗口！
+        let staleActive5hCLI = App.antigravityParse([
+            "status": "SUCCESS",
+            "command": ["name": "usage", "data": ["groups": [[
+                "name": "Gemini Models",
+                "buckets": [
+                    ["id": "gemini-5h", "window": "5h", "remaining_fraction": 1.0, "reset_time": early5hISO],
+                    ["id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.70, "reset_time": lateWeekISO]
+                ]
+            ]]]]
+        ])!
+        r2B1App.applyAntigravityQuota(staleActive5hCLI, state: .ok, note: "", gen: r2B1App.agyRequestGen, cliStartedAt: now.addingTimeInterval(-30), now: now)
+        precondition(r2B1App.menuQuotaReadings[.geminiFiveHour] == nil,
+                     "Round3-B1: agyDisabledAt MUST block older CLI reading from resurrecting a disabled window!")
+
+        // CLI 返回 3p-weekly = 0 且 3p-5h 直接缺失（或仍为 active 100%）时，应用层统一强制将 Claude 5 小时封顶为 0%
+        setenv("QUOTUM_POWERTOOLS_QUOTA_DIR", "", 1)
+        let r2CapApp = App()
+        let omitted5hWhenWeeklyZero = App.antigravityParse([
+            "status": "SUCCESS",
+            "command": ["name": "usage", "data": ["groups": [[
+                "name": "Claude and GPT models",
+                "buckets": [
+                    ["id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.0, "reset_time": lateWeekISO]
+                ]
+            ]]]]
+        ])!
+        r2CapApp.menuQuotaReadings[.claudeFiveHour] = MenuQuotaReading(remaining: 1.0, resetsAt: nil, sampledAt: now.addingTimeInterval(-30), stale: false)
+        r2CapApp.applyAntigravityQuota(omitted5hWhenWeeklyZero, state: .ok, note: "", gen: r2CapApp.agyRequestGen, cliStartedAt: now, now: now)
+        precondition(MenuQuotaWindow.claudeFiveHour.percent(for: r2CapApp.menuQuotaReadings[.claudeFiveHour], now: now) == 0,
+                     "Round2-B1: omitted 5h when weekly==0 MUST still be capped at 0%!")
+        precondition(r2CapApp.menuQuotaReadings[.claudeFiveHour]?.blockedByWeeklyLimit == true)
+
+        // RPC 未返回 accountId 时，基于 QUOTUM_CODEX_AUTH_FILE 文件字节摘要检测本机 Codex 账号切换
+        let authFile = b1Dir.appendingPathComponent("mock-codex-auth.json")
+        try! Data("{\"user\":\"one\"}".utf8).write(to: authFile)
+        setenv("QUOTUM_CODEX_AUTH_FILE", authFile.path, 1)
+        defer { unsetenv("QUOTUM_CODEX_AUTH_FILE") }
+        defaults.setVolatileDomain(["agyQuota": false, "gptQuota": true], forName: UserDefaults.argumentDomain)
+        let authSwitchApp = App()
+        authSwitchApp.applyCodex(
+            rateLimits: ["primary": ["windowDurationMins": 300, "usedPercent": 10, "resetsAt": now.timeIntervalSince1970 + 3600]],
+            accountId: nil,
+            error: nil,
+            ms: 15,
+            now: now
+        )
+        precondition(MenuQuotaWindow.codexFiveHour.percent(for: authSwitchApp.menuQuotaReadings[.codexFiveHour], now: now) == 90)
+        // 切换本机 auth.json 文件内容且 RPC 仍不返回 accountId（且新账号仅返回 weekly）
+        try! Data("{\"user\":\"two\"}".utf8).write(to: authFile)
+        authSwitchApp.applyCodex(
+            rateLimits: ["secondary": ["windowDurationMins": 10080, "usedPercent": 30, "resetsAt": now.timeIntervalSince1970 + 500000]],
+            accountId: nil,
+            error: nil,
+            ms: 15,
+            now: now
+        )
+        precondition(authSwitchApp.menuQuotaReadings[.codexFiveHour] == nil,
+                     "Round2-Risk: auth.json change MUST clear previous Codex account readings even when RPC omits accountId!")
+        precondition(MenuQuotaWindow.codexWeekly.percent(for: authSwitchApp.menuQuotaReadings[.codexWeekly], now: now) == 70)
+
+        // 同账号同时拥有 RPC accountId 与 auth.json 时，冷启动绝不因摘要分域不同而误清同账号缓存；删除 auth.json（关机退登）则拒绝恢复
+        authSwitchApp.applyCodex(
+            rateLimits: ["secondary": ["windowDurationMins": 10080, "usedPercent": 22, "resetsAt": now.timeIntervalSince1970 + 500000]],
+            accountId: "rpc-acct-two",
+            error: nil,
+            ms: 12,
+            now: now
+        )
+        let sameAccountColdApp = App()
+        sameAccountColdApp.restoreCachedGptQuota(now: now)
+        precondition(MenuQuotaWindow.codexWeekly.percent(for: sameAccountColdApp.menuQuotaReadings[.codexWeekly], now: now) == 78,
+                     "Codex cold start MUST preserve cache when auth.json belongs to the same account even if RPC accountId was also saved!")
+
+        // 冷启动时若磁盘 auth.json 已切换至 user three，restoreCachedGptQuota 必须拒绝恢复 user two 的持久化缓存；删除 auth.json 或退出登录（codexAuthRequired）同样清空
+        try! Data("{\"user\":\"three\"}".utf8).write(to: authFile)
+        let coldSwitchedApp = App()
+        coldSwitchedApp.restoreCachedGptQuota(now: now)
+        precondition(coldSwitchedApp.menuQuotaReadings[.codexWeekly] == nil,
+                     "Round3-B4: cold start after auth.json switch MUST NOT restore previous account cache!")
+        authSwitchApp.applyCodex(
+            rateLimits: ["secondary": ["windowDurationMins": 10080, "usedPercent": 15, "resetsAt": now.timeIntervalSince1970 + 500000]],
+            accountId: "rpc-acct-three",
+            error: nil,
+            ms: 12,
+            now: now
+        )
+        try? FileManager.default.removeItem(at: authFile)
+        let coldLoggedOutApp = App()
+        coldLoggedOutApp.restoreCachedGptQuota(now: now)
+        precondition(coldLoggedOutApp.menuQuotaReadings[.codexWeekly] == nil,
+                     "Codex cold start after auth.json removal MUST NOT restore logged-out account cache!")
+        authSwitchApp.applyCodex(rateLimits: nil, accountId: nil, error: "login required", errorCategory: .codexAuthRequired, exitCode: 1, ms: 10, now: now)
+        precondition(authSwitchApp.menuQuotaReadings[.codexWeekly] == nil,
+                     "Round3-B4: codexAuthRequired MUST clear previous account in-memory quota!")
+
+        // SingleInstanceLock O_NOFOLLOW：锁路径被替换为符号链接时拒绝跟随并返回 .failed
+        let symTarget = b1Dir.appendingPathComponent("sym-target.txt")
+        try! Data("x".utf8).write(to: symTarget)
+        let symLock = b1Dir.appendingPathComponent("symlink.lock")
+        try! FileManager.default.createSymbolicLink(at: symLock, withDestinationURL: symTarget)
+        SingleInstanceLock.release()
+        if case .failed = SingleInstanceLock.acquire(at: symLock) {} else {
+            preconditionFailure("SingleInstanceLock MUST reject symlink lock file via O_NOFOLLOW")
+        }
     }
 }

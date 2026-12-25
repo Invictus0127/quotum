@@ -1,8 +1,8 @@
 import Darwin
 import Foundation
 
-// MARK: Gemini（Antigravity）本地 CLI 额度来源
-// 调用本机 `agy --print /usage --output-format json` 查询实时额度：
+// MARK: Gemini / Claude（Antigravity）本地 CLI 额度来源
+// 优先调用本机轻量命令 `agy usage --json`（旧版 CLI 自动回退 `agy --print /usage --output-format json`）查询实时额度：
 // 不建会话、不发模型请求、0 token 消耗、不碰登录凭据、不需要辅助功能权限。
 enum AgyQuotaSource {
     struct RunResult {
@@ -120,8 +120,8 @@ enum AgyQuotaSource {
     /// - 用 `DispatchSourceRead` + `O_NONBLOCK` 独占读端 fd，读取与关闭均在 `queue` 上串行执行（无并发 close / ObjC 异常）
     /// - 父进程 `run()` 后立即关闭写端；子进程退出后若子孙仍持有写端，短暂排空后主动取消读源
     /// - 仅在 `run()` 成功后安装超时 watchdog：先 SIGTERM，2s 宽限后 SIGKILL
-    /// - 严格等到「读端已关闭 (`readClosed`) 且进程已确认退出 (`exited`)」后才触发 `onCleanup` 释放并发锁
-    /// - `done` 与 `onCleanup` 的外部回调均在 `queue` 之外异步派发，且 `done` 至多触发一次
+    /// - 严格等到「读端已关闭 (`readClosed`) 且进程已确认退出 (`exited`)」后才在串行 `queue` 上触发 `onCleanup` 释放并发锁
+    /// - `done` 回调在 `queue` 之外异步派发且至多触发一次；`onCleanup` 在串行 `queue` 上执行以便原子更新锁状态
     static func runBounded(executable: String,
                            arguments: [String],
                            timeout: TimeInterval,
@@ -221,13 +221,37 @@ enum AgyQuotaSource {
             }
         }
 
+        var trackedDescendants: [pid_t] = []
+        var descendantWatchTimer: DispatchSourceTimer?
+
+        func captureDescendants() {
+            guard launchedPID > 0 else { return }
+            for d in descendantPIDs(of: launchedPID) where !trackedDescendants.contains(d) {
+                trackedDescendants.append(d)
+            }
+        }
+
         func maybeFinishCleanup() {
             guard !cleanedUp, exited, readClosed, errClosed else { return }
             cleanedUp = true
+            descendantWatchTimer?.cancel()
+            descendantWatchTimer = nil
             timeoutWork?.cancel()
             killWork?.cancel()
             reapPollWork?.cancel()
             drainWork?.cancel()
+            // 无论正常退出、提前退出还是超时强杀，只要本次查询衍生的子孙进程（如冷启动的辅助进程）仍存活，立即发 SIGTERM 并在 2s 后兜底 SIGKILL，杜绝孤儿进程残留
+            if !trackedDescendants.isEmpty {
+                let lingering = trackedDescendants.filter { $0 > 0 && Darwin.kill($0, 0) == 0 }
+                if !lingering.isEmpty {
+                    for d in lingering { _ = Darwin.kill(d, SIGTERM) }
+                    queue.asyncAfter(deadline: .now() + 2.0) {
+                        for d in lingering where Darwin.kill(d, 0) == 0 {
+                            _ = Darwin.kill(d, SIGKILL)
+                        }
+                    }
+                }
+            }
             onCleanup?()
         }
 
@@ -240,21 +264,27 @@ enum AgyQuotaSource {
                 return
             }
             guard remainingChecks > 0 else {
-                if !p.isRunning {
+                if !stillAlive && !p.isRunning {
                     exited = true
                     maybeFinishCleanup()
                     return
                 }
-                // 进程迟迟不被回收：再给 5 秒，之后强制释放并发锁，避免额度刷新永久停摆
+                // 进程仍未被回收：继续每 2 秒补发 SIGKILL 轮询直至真正消亡，绝不在进程仍存活时提前释放并发锁
                 let fw = DispatchWorkItem {
                     guard !exited else { maybeFinishCleanup(); return }
                     if launchedPID > 0 { _ = Darwin.kill(launchedPID, SIGKILL) }
-                    exited = true
-                    cancelRead()
-                    maybeFinishCleanup()
+                    for d in trackedDescendants where d > 0 { _ = Darwin.kill(d, SIGKILL) }
+                    let aliveNow = launchedPID > 0 && (Darwin.kill(launchedPID, 0) == 0 || errno == EPERM)
+                    if !aliveNow && !p.isRunning {
+                        exited = true
+                        cancelRead()
+                        maybeFinishCleanup()
+                    } else {
+                        pollReapedAfterKill(remainingChecks: 10)
+                    }
                 }
                 reapPollWork = fw
-                queue.asyncAfter(deadline: .now() + 5.0, execute: fw)
+                queue.asyncAfter(deadline: .now() + 2.0, execute: fw)
                 return
             }
             let pw = DispatchWorkItem { pollReapedAfterKill(remainingChecks: remainingChecks - 1) }
@@ -263,14 +293,9 @@ enum AgyQuotaSource {
         }
 
         // agy 会冷启动 MCP 服务等子进程：超时强杀时连同子孙一起清理，避免孤儿进程长期占用 CPU / 内存
-        var trackedDescendants: [pid_t] = []
 
         func signalDescendants(_ sig: Int32) {
-            if launchedPID > 0 {
-                for d in descendantPIDs(of: launchedPID) where !trackedDescendants.contains(d) {
-                    trackedDescendants.append(d)
-                }
-            }
+            captureDescendants()
             for d in trackedDescendants { _ = Darwin.kill(d, sig) }
         }
 
@@ -348,6 +373,7 @@ enum AgyQuotaSource {
 
         readSource.setEventHandler {
             guard !readCancelled, !timedOut, !oversized else { return }
+            captureDescendants()
             var temp = [UInt8](repeating: 0, count: 16 * 1024)
             while true {
                 let n = Darwin.read(readFD, &temp, temp.count)
@@ -382,6 +408,7 @@ enum AgyQuotaSource {
 
         errSource.setEventHandler {
             guard !errCancelled, !timedOut, !oversized else { return }
+            captureDescendants()
             var temp = [UInt8](repeating: 0, count: 4096)
             while true {
                 let n = Darwin.read(errReadFD, &temp, temp.count)
@@ -429,6 +456,18 @@ enum AgyQuotaSource {
             do {
                 try p.run()
                 launchedPID = p.processIdentifier
+                captureDescendants()
+                let timer = DispatchSource.makeTimerSource(queue: queue)
+                timer.schedule(deadline: .now() + 0.04, repeating: 0.08)
+                timer.setEventHandler {
+                    guard !exited, !cleanedUp else {
+                        timer.cancel()
+                        return
+                    }
+                    captureDescendants()
+                }
+                descendantWatchTimer = timer
+                timer.resume()
             } catch {
                 try? writeHandle.close()
                 try? errWriteHandle.close()
@@ -531,6 +570,7 @@ enum AgyQuotaSource {
 
         let cliTimeoutSecs = max(1, Int(timeout.rounded(.down)) - 3)
         let releaseAndNotifyIdle = {
+            // 必须在 queue 上调用，确保 activeQuery 释放与回调严格串行无竞态
             activeQuery = false
             if let onIdle {
                 DispatchQueue.global(qos: .utility).async { onIdle() }
@@ -552,20 +592,69 @@ enum AgyQuotaSource {
             }
             done(obj, nil, ms)
         }
+        let shouldFallbackToLegacy: (RunResult) -> Bool = { res in
+            guard res.error == nil, res.exitCode != 0, extractJSON(from: res.data) == nil else {
+                return false
+            }
+            let errLow = res.stderrText.lowercased()
+            let explicitSubcommandReject = errLow.contains("unknown command: usage")
+                || errLow.contains("unknown command 'usage'")
+                || errLow.contains("unknown command \"usage\"")
+                || errLow.contains("unknown subcommand: usage")
+                || errLow.contains("unknown subcommand 'usage'")
+                || errLow.contains("unknown subcommand \"usage\"")
+                || errLow.contains("unrecognized command 'usage'")
+                || errLow.contains("unrecognized command \"usage\"")
+                || errLow.contains("unrecognized command: usage")
+                || errLow.contains("unrecognized subcommand 'usage'")
+                || errLow.contains("invalid subcommand 'usage'")
+                || errLow.contains("no such command 'usage'")
+                || errLow.contains("no such command: usage")
+            let explicitFlagReject = errLow.contains("unknown flag: --json")
+                || errLow.contains("unknown option '--json'")
+                || errLow.contains("unknown option \"--json\"")
+                || errLow.contains("unknown option: --json")
+                || errLow.contains("unrecognized option '--json'")
+                || errLow.contains("unrecognized option \"--json\"")
+                || errLow.contains("unrecognized arguments: --json")
+            return explicitSubcommandReject || explicitFlagReject
+        }
         let launchLegacyCLI = {
+            let remainingBudget = timeout - Date().timeIntervalSince(started)
+            guard remainingBudget >= 1.0 else {
+                releaseAndNotifyIdle()
+                let ms = Int(Date().timeIntervalSince(started) * 1000)
+                DispatchQueue.global(qos: .utility).async {
+                    done(nil, "超时（\(Int(timeout)) 秒未响应）", ms)
+                }
+                return
+            }
+            let legacyPrintSecs = max(1, min(cliTimeoutSecs, Int(remainingBudget.rounded(.down)) - 1))
             runBounded(
                 executable: binary,
-                arguments: ["--print", "/usage", "--output-format", "json", "--print-timeout", "\(cliTimeoutSecs)s"],
-                timeout: max(4, timeout - Date().timeIntervalSince(started)),
+                arguments: ["--print", "/usage", "--output-format", "json", "--print-timeout", "\(legacyPrintSecs)s"],
+                timeout: remainingBudget,
                 maxBytes: maxBytes,
                 environment: nonInteractiveEnvironment(),
                 onCleanup: releaseAndNotifyIdle,
                 done: finishResponse
             )
         }
-        // 参考 CodexBar：优先使用专用轻量命令 `agy usage --json`（无需启动交互式会话与 MCP 服务）；若旧版 CLI 不支持该子命令则自动回退
+        // B1 修复：超时或无需回退的结果立即通过 finishResponse 返回（保留 SIGTERM->SIGKILL 收尾期间 isBusy 保护语义），
+        // 而锁释放与旧版 CLI 回退启动严格在串行 queue 上等待 primaryCleaned 与 primaryResult 双双就绪后原子执行，彻底消除竞态。
         let launchCLI = {
-            var needsLegacyFallback = false
+            var primaryResult: RunResult?
+            var primaryCleaned = false
+            var settledCleanup = false
+            func trySettleCleanupOnQueue() {
+                guard !settledCleanup, primaryCleaned, let res = primaryResult else { return }
+                settledCleanup = true
+                if shouldFallbackToLegacy(res) {
+                    launchLegacyCLI()
+                } else {
+                    releaseAndNotifyIdle()
+                }
+            }
             runBounded(
                 executable: binary,
                 arguments: ["usage", "--json"],
@@ -573,22 +662,16 @@ enum AgyQuotaSource {
                 maxBytes: maxBytes,
                 environment: nonInteractiveEnvironment(),
                 onCleanup: {
-                    if needsLegacyFallback {
-                        launchLegacyCLI()
-                    } else {
-                        releaseAndNotifyIdle()
-                    }
+                    primaryCleaned = true
+                    trySettleCleanupOnQueue()
                 }
             ) { res in
-                if res.error == nil, res.exitCode != 0, extractJSON(from: res.data) == nil {
-                    let errLow = res.stderrText.lowercased()
-                    if errLow.contains("unknown") || errLow.contains("unrecognized") || errLow.contains("flag") {
-                        needsLegacyFallback = true
-                        return
-                    }
-                }
-                if !needsLegacyFallback {
+                if !shouldFallbackToLegacy(res) {
                     finishResponse(res)
+                }
+                queue.async {
+                    primaryResult = res
+                    trySettleCleanupOnQueue()
                 }
             }
         }
