@@ -302,6 +302,6 @@ else
   say "安装完成！已安装（未自动启动）：$TARGET_APP"
 fi
 echo "· 左键点击菜单栏图标：查看 Gemini / Claude / GPT 实时额度进度条"
-echo "· 右键点击菜单栏图标：立即刷新、开关各平台显示、设置开机自启或打开「偏好设置…」"
+echo "· 右键点击菜单栏图标：查看 Gemini API 支出与赠金、开关各平台显示、设置开机自启或打开「偏好设置…」"
 echo "· 后续源码更新：./update.sh"
 echo "· 卸载：./uninstall.sh"

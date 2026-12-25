@@ -2,35 +2,59 @@ import Cocoa
 
 /// 官方品牌彩色高分矢量图标与顶部菜单栏组合视图（Retina 像素级锐利，彩色与系统/官方黑白图标自然区分）
 enum QuotaBrandIcons {
+    private static let geminiBrandColor = NSColor(name: nil) { appearance in
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return isDark
+            ? NSColor(srgbRed: 0.36, green: 0.62, blue: 1.00, alpha: 1.0)
+            : NSColor(srgbRed: 0.192, green: 0.525, blue: 1.00, alpha: 1.0) // Google Blue #3186FF
+    }
+
+    private static let claudeBrandColor = NSColor(name: nil) { appearance in
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return isDark
+            ? NSColor(srgbRed: 0.90, green: 0.51, blue: 0.36, alpha: 1.0)   // #E6825C
+            : NSColor(srgbRed: 0.851, green: 0.467, blue: 0.341, alpha: 1.0) // Anthropic #D97757
+    }
+
+    private static let gptBrandColor = NSColor(name: nil) { appearance in
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return isDark
+            ? NSColor(srgbRed: 0.14, green: 0.78, blue: 0.58, alpha: 1.0)   // #24C794
+            : NSColor(srgbRed: 0.063, green: 0.639, blue: 0.498, alpha: 1.0) // ChatGPT #10A37F
+    }
+
+    private static let iconCacheLock = NSLock()
+    private static var iconCache: [String: NSImage] = [:]
+
     /// 三家官方品牌色（用于弹窗进度条以及 Claude / OpenAI 图标，深浅色模式自动保持高可读性）
     static func brandColor(for provider: MenuQuotaProvider) -> NSColor {
-        NSColor(name: nil) { appearance in
-            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            switch provider {
-            case .gemini:
-                return isDark
-                    ? NSColor(srgbRed: 0.36, green: 0.62, blue: 1.00, alpha: 1.0)
-                    : NSColor(srgbRed: 0.192, green: 0.525, blue: 1.00, alpha: 1.0) // Google Blue #3186FF
-            case .claude:
-                return isDark
-                    ? NSColor(srgbRed: 0.90, green: 0.51, blue: 0.36, alpha: 1.0)   // #E6825C
-                    : NSColor(srgbRed: 0.851, green: 0.467, blue: 0.341, alpha: 1.0) // Anthropic #D97757
-            case .gpt:
-                return isDark
-                    ? NSColor(srgbRed: 0.14, green: 0.78, blue: 0.58, alpha: 1.0)   // #24C794
-                    : NSColor(srgbRed: 0.063, green: 0.639, blue: 0.498, alpha: 1.0) // ChatGPT #10A37F
-            }
+        switch provider {
+        case .gemini: return geminiBrandColor
+        case .claude: return claudeBrandColor
+        case .gpt: return gptBrandColor
         }
     }
 
-    /// 返回单家官方彩色品牌矢量图标（供弹窗卡片行与菜单栏共用）；自动拦截零、负数与非有限尺寸
+    /// 返回单家官方彩色品牌矢量图标（供弹窗卡片行与菜单栏共用）；缓存动态绘制包装避免重复分配，自动拦截零、负数与非有限尺寸
     static func iconImage(for provider: MenuQuotaProvider, size: CGFloat = 13) -> NSImage {
         let safeSize = (size.isFinite && size > 0) ? size : 13
+        let key = "\(provider)-\(safeSize.bitPattern)"
+        iconCacheLock.lock()
+        if let cached = iconCache[key] {
+            iconCacheLock.unlock()
+            return cached
+        }
+        iconCacheLock.unlock()
+
         let img = NSImage(size: NSSize(width: safeSize, height: safeSize), flipped: false) { rect in
             drawBrandGlyph(provider, in: rect)
             return true
         }
         img.isTemplate = false
+
+        iconCacheLock.lock()
+        iconCache[key] = img
+        iconCacheLock.unlock()
         return img
     }
 

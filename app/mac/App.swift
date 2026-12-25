@@ -11,6 +11,7 @@ final class App: NSObject, NSApplicationDelegate {
     var quotaPopover: NSPopover?
     var quotaPopoverController: NSViewController?
     var quotaPopoverView: QuotaPopoverView?
+    var lastPopoverClosedUptime: TimeInterval = 0
     var preferencesController: PreferencesWindowController?
 
     // GPT 额度状态（仅本机 Codex 登录态）
@@ -131,6 +132,9 @@ final class App: NSObject, NSApplicationDelegate {
         restoreCachedGptQuota()
         _ = syncAntigravityFromPowertoolsCache()
         setupStatusItem()
+        // 启动时预热弹窗视图与布局，确保首次点击顶部图标也零冷启动延迟
+        _ = ensureQuotaPopover()
+        refreshQuotaPopover(force: true)
 
         DistributedNotificationCenter.default().addObserver(
             forName: Self.reopenNotification, object: nil, queue: .main

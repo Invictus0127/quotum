@@ -841,20 +841,10 @@ extension App {
             return
         }
         let cacheFullyCovered = syncAntigravityFromPowertoolsCache(now: now)
-        // R6 修复：用户显式点击「立即刷新」(.manual) 时永不被本地缓存短路，始终发起一次实时 CLI 查询；
-        // 点开弹窗 (.menuOpen) 时若缓存超过 90 秒也补刷 CLI；其余自动触发 (.now / .tick / .turnEnd) 命中完整新鲜缓存直接零进程返回。
+        // 本地 agy-powertools 缓存已完整且在有效期内时，所有自动/打开弹窗触发 (.now / .menuOpen / .tick / .turnEnd) 均零子进程直接返回，
+        // 避免无谓拉起 `agy` 触发 macOS 授权弹窗。
         if cacheFullyCovered && why != .manual {
-            if why == .menuOpen {
-                let newestAgyAge: TimeInterval = activeAntigravityWindows()
-                    .compactMap { menuQuotaReadings[$0]?.sampledAt }
-                    .max()
-                    .map { now.timeIntervalSince($0) } ?? .infinity
-                if newestAgyAge < 90 {
-                    return
-                }
-            } else {
-                return
-            }
+            return
         }
         let (alignedIdentity, _) = reconcileAntigravityIdentity(now: now)
         // R2 修复：10 秒时间线损坏宽限期内（agyIdentityBadSince != nil）仅维持旧显示，暂停发起新的 CLI 查询

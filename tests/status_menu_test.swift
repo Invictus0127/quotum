@@ -44,7 +44,7 @@ struct StatusMenuTest {
         }
         let initialMenu = menuTitles()
         precondition(initialMenu == [
-            "立即刷新",
+            "查看 Gemini API 支出与赠金…",
             "显示 Gemini 额度",
             "显示 Claude 额度",
             "显示 GPT 额度",
@@ -52,7 +52,10 @@ struct StatusMenuTest {
             "偏好设置…",
             "退出"
         ])
+        precondition(!initialMenu.contains("立即刷新"))
         precondition(!initialMenu.contains("显示桌宠") && !initialMenu.contains("隐藏桌宠"))
+        precondition(App.geminiApiCreditsURL.absoluteString == "https://aistudio.google.com/spend")
+        precondition(app.ensureQuotaPopover().animates == true, "popover should keep smooth native open/close animation")
 
         app.updateMenuQuota(.geminiWeekly, remaining: 0)
         app.updateMenuQuota(.geminiFiveHour, remaining: 1)
@@ -215,7 +218,8 @@ struct StatusMenuTest {
         let item = NSStatusItem()
         app.statusItem = item
         item.menu = menu
-        precondition(menu.item(withTitle: "立即刷新")?.action == #selector(App.refreshAllNow))
+        precondition(menu.item(withTitle: "立即刷新") == nil)
+        precondition(menu.item(withTitle: "查看 Gemini API 支出与赠金…")?.action == #selector(App.openGeminiApiCredits))
         precondition(menu.item(withTitle: "显示 Gemini 额度")?.action == #selector(App.toggleGeminiQuota))
         precondition(menu.item(withTitle: "显示 Claude 额度")?.action == #selector(App.toggleClaudeQuota))
         precondition(menu.item(withTitle: "显示 GPT 额度")?.action == #selector(App.toggleGPTQuota))
@@ -297,11 +301,9 @@ struct StatusMenuTest {
     @MainActor
     static func checkSingleWindowExpiryAndPopover(now: Date, soon: Date, later: Date) {
         // R1/R2: 两个 Gemini 窗口中仅 5 小时过期、周额度仍有效
-        var refreshed = 0
         var openedPrefs = 0
         var quitted = 0
         let view = QuotaPopoverView(
-            onRefreshNow: { refreshed += 1 },
             onOpenPreferences: { openedPrefs += 1 },
             onQuit: { quitted += 1 }
         )
@@ -322,13 +324,11 @@ struct StatusMenuTest {
                     agySyncState: .ok,
                     now: afterFiveExpired)
         precondition(view.freshnessLabel.stringValue == "部分沿用上次记录")
-        precondition(view.refreshButton.title == "立即刷新")
         precondition(view.preferencesButton.title == "偏好设置…")
         precondition(view.quitButton.title == "退出")
-        view.refreshButton.performClick(nil)
         view.preferencesButton.performClick(nil)
         view.quitButton.performClick(nil)
-        precondition(refreshed == 1 && openedPrefs == 1 && quitted == 1)
+        precondition(openedPrefs == 1 && quitted == 1)
 
         // 混合新鲜与沿用读数 -> 「部分沿用上次记录」
         view.update(windows: [.geminiFiveHour, .codexWeekly],
@@ -933,7 +933,7 @@ struct StatusMenuTest {
         writeTimeline([["email": accountA, "sinceMs": 10_000]])
 
         // GPT stale 与 Gemini fresh 同时存在但 Claude 缺数 -> 顶栏状态绝不能被「部分沿用上次记录」掩盖
-        let popView = QuotaPopoverView(onRefreshNow: {}, onOpenPreferences: {}, onQuit: {})
+        let popView = QuotaPopoverView(onOpenPreferences: {}, onQuit: {})
         popView.update(
             windows: [.geminiFiveHour, .geminiWeekly, .claudeFiveHour, .claudeWeekly, .codexWeekly],
             readings: [
@@ -1650,7 +1650,7 @@ struct StatusMenuTest {
             for sub in view.subviews { texts.append(contentsOf: allTextFields(in: sub)) }
             return texts
         }
-        let cyclePop = QuotaPopoverView(onRefreshNow: {}, onOpenPreferences: {}, onQuit: {})
+        let cyclePop = QuotaPopoverView(onOpenPreferences: {}, onQuit: {})
         cyclePop.update(
             windows: [.codexFiveHour, .codexWeekly],
             readings: cycleApp.menuQuotaReadings,
@@ -1733,7 +1733,7 @@ struct StatusMenuTest {
         precondition(capturedStderr.contains("err-tail"))
 
         // 9. Popover 渲染带错误态的 GPT 沿用记录与无读数错误文案
-        let pop = QuotaPopoverView(onRefreshNow: {}, onOpenPreferences: {}, onQuit: {})
+        let pop = QuotaPopoverView(onOpenPreferences: {}, onQuit: {})
         pop.update(
             windows: [.codexFiveHour, .codexWeekly],
             readings: [
@@ -1894,7 +1894,7 @@ struct StatusMenuTest {
         precondition(rolled.remaining == 1.0 && rolled.resetsAt == nil && rolled.stale == true && rolled.rolledOverFromReset == true)
         precondition(rolled.sampledAt == tSample, "rolledOver must preserve real sampledAt and NEVER fabricate resetsAt as sampledAt")
 
-        let rollPop = QuotaPopoverView(onRefreshNow: {}, onOpenPreferences: {}, onQuit: {})
+        let rollPop = QuotaPopoverView(onOpenPreferences: {}, onQuit: {})
         rollPop.update(
             windows: [.geminiWeekly],
             readings: [.geminiWeekly: preReset],
@@ -2446,7 +2446,12 @@ struct StatusMenuTest {
         precondition(!blockedApp.antigravityNeedsRecovery(now: now))
 
         // === 4. 现场 Bug 3 回归：macOS 26 NSPopover 布局几何零裁切验证（translatesAutoresizingMaskIntoConstraints == true + 右侧留白 >= 17pt） ===
-        let geomPop = QuotaPopoverView(onRefreshNow: {}, onOpenPreferences: {}, onQuit: {})
+        var openedCreditsCount = 0
+        let geomPop = QuotaPopoverView(
+            onOpenGeminiCredits: { openedCreditsCount += 1 },
+            onOpenPreferences: {},
+            onQuit: {}
+        )
         precondition(geomPop.translatesAutoresizingMaskIntoConstraints == true,
                      "QuotaPopoverView MUST keep translatesAutoresizingMaskIntoConstraints == true for NSPopover frame hosting")
         let geomReadings: [MenuQuotaWindow: MenuQuotaReading] = [
@@ -2490,6 +2495,14 @@ struct StatusMenuTest {
         let quitRect = geomPop.quitButton.convert(geomPop.quitButton.bounds, to: geomPop)
         precondition(quitRect.maxX <= geomPop.bounds.width - 10.0,
                      "quit button clipped on right edge! rect=\(quitRect)")
+        precondition(geomPop.geminiCreditsRow != nil, "expected Gemini API credits shortcut row when Gemini is enabled")
+        if let creditsRow = geomPop.geminiCreditsRow {
+            let midInSuper = NSPoint(x: creditsRow.frame.midX, y: creditsRow.frame.midY)
+            precondition(creditsRow.hitTest(midInSuper) === creditsRow,
+                         "PopoverLinkRow hitTest must return itself so clicks on text/icon fire action")
+        }
+        geomPop.geminiCreditsRow?.performClick(nil)
+        precondition(openedCreditsCount == 1, "clicking Gemini API credits row must invoke callback")
 
         // === 5. AgyQuotaSource 优先调用 `agy usage --json` + 旧版 CLI 自动回退验证 ===
         let agyCmdTmp = FileManager.default.temporaryDirectory.appendingPathComponent("quotum-agy-cmd-\(UUID().uuidString)", isDirectory: true)
@@ -2859,6 +2872,10 @@ struct StatusMenuTest {
         r6App.refreshAntigravityQuota(.now, now: now)
         precondition(!r6App.agyInFlight && !FileManager.default.fileExists(atPath: r6Hit.path),
                      "R6: automatic .now with warm complete cache must short-circuit with zero subprocesses")
+        // 即使缓存已过去 120s（仍在 300s 有效期内），点开弹窗 (.menuOpen) 也不得强拉 agy 触发授权弹窗
+        r6App.refreshAntigravityQuota(.menuOpen, now: now.addingTimeInterval(115))
+        precondition(!r6App.agyInFlight && !FileManager.default.fileExists(atPath: r6Hit.path),
+                     ".menuOpen with valid complete cache (< 300s) must stay zero-subprocess without spawning agy")
         r6App.refreshAntigravityQuota(.manual, now: now)
         let r6Deadline = Date().addingTimeInterval(5)
         while (r6App.agyInFlight || AgyQuotaSource.isBusy) && Date() < r6Deadline {

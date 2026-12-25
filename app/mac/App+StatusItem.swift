@@ -22,7 +22,8 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
             button.toolTip = "Quotum 实时额度"
             button.target = self
             button.action = #selector(statusItemClicked(_:))
-            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            // 按下瞬间即触发（对齐原生菜单栏手感，消除抬手延迟）
+            button.sendAction(on: [.leftMouseDown, .rightMouseDown])
         }
         statusItem = item
         updateStatusBarButton()
@@ -30,7 +31,9 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
 
     @objc func statusItemClicked(_ sender: NSStatusBarButton) {
         let event = NSApp.currentEvent
-        let openMenu = event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true
+        let openMenu = event?.type == .rightMouseDown
+            || event?.type == .rightMouseUp
+            || event?.modifierFlags.contains(.control) == true
         if openMenu {
             quotaPopover?.performClose(nil)
             statusItem?.menu = buildStatusMenu()
@@ -48,26 +51,51 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
         toggleQuotaPopover(relativeTo: button)
     }
 
+    func popoverWillClose(_ notification: Notification) {
+        lastPopoverClosedUptime = ProcessInfo.processInfo.systemUptime
+    }
+
     private func toggleQuotaPopover(relativeTo button: NSStatusBarButton) {
         if let popover = quotaPopover, popover.isShown {
             popover.performClose(nil)
             return
         }
-        refreshAntigravityQuota(.menuOpen)
-        refreshCodexQuota(.menuOpen)
+        // `.transient` 在按下顶部图标瞬间可能刚触发关闭，同一点击事件（< 80ms）内不立即重开
+        if ProcessInfo.processInfo.systemUptime - lastPopoverClosedUptime < 0.08 {
+            return
+        }
 
         let popover = ensureQuotaPopover()
         refreshQuotaPopover(force: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        refreshQuotaPopover(force: true)
+        if let view = quotaPopoverView {
+            let postShowHeight = view.measuredHeight(forWidth: QuotaPopoverView.popoverWidth)
+            if postShowHeight > 0, abs(popover.contentSize.height - postShowHeight) > 0.5 {
+                popover.contentSize = NSSize(width: QuotaPopoverView.popoverWidth, height: postShowHeight)
+            }
+        }
         popover.contentViewController?.view.window?.makeKey()
+
+        // 弹窗立即可见后再异步做按需刷新，避免点击瞬间在主线程读盘阻塞弹出
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.refreshAntigravityQuota(.menuOpen)
+            self.refreshCodexQuota(.menuOpen)
+        }
+    }
+
+    static let geminiApiCreditsURL = URL(string: "https://aistudio.google.com/spend")!
+
+    @objc func openGeminiApiCredits() {
+        NSWorkspace.shared.open(Self.geminiApiCreditsURL)
     }
 
     func ensureQuotaPopover() -> NSPopover {
         if let popover = quotaPopover { return popover }
         let view = QuotaPopoverView(
-            onRefreshNow: { [weak self] in
-                self?.refreshAllNow()
+            onOpenGeminiCredits: { [weak self] in
+                self?.quotaPopover?.performClose(nil)
+                self?.openGeminiApiCredits()
             },
             onOpenPreferences: { [weak self] in
                 guard let self else { return }
@@ -98,12 +126,12 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
         if statusItem?.menu === menu { statusItem?.menu = nil }
     }
 
-    /// 精简右键菜单：立即刷新、各平台显示开关、开机自动启动、偏好设置…、退出。
+    /// 精简右键菜单：Gemini API 支出与赠金入口、各平台显示开关、开机自动启动、偏好设置…、退出。
     func buildStatusMenu() -> NSMenu {
         let menu = NSMenu()
         menu.delegate = self
 
-        add(menu, "立即刷新", #selector(refreshAllNow))
+        add(menu, "查看 Gemini API 支出与赠金…", #selector(openGeminiApiCredits))
         menu.addItem(.separator())
 
         let geminiItem = add(menu, "显示 Gemini 额度", #selector(toggleGeminiQuota))
@@ -342,14 +370,15 @@ final class QuotaPopoverView: NSView {
     private let rowsStack = NSStackView()
     private let emptyLabel = NSTextField(labelWithString: "尚未开启任何平台额度显示")
     private let divider = NSView()
-    let refreshButton: HoverActionButton
+    private let onOpenGeminiCredits: (() -> Void)?
+    private(set) var geminiCreditsRow: PopoverLinkRow?
     let preferencesButton: HoverActionButton
     let quitButton: HoverActionButton
 
-    init(onRefreshNow: @escaping () -> Void,
+    init(onOpenGeminiCredits: (() -> Void)? = nil,
          onOpenPreferences: @escaping () -> Void,
          onQuit: @escaping () -> Void) {
-        self.refreshButton = HoverActionButton(title: "立即刷新", action: onRefreshNow)
+        self.onOpenGeminiCredits = onOpenGeminiCredits
         self.preferencesButton = HoverActionButton(title: "偏好设置…", action: onOpenPreferences)
         self.quitButton = HoverActionButton(title: "退出", action: onQuit)
         super.init(frame: NSRect(x: 0, y: 0, width: Self.popoverWidth, height: 220))
@@ -409,17 +438,11 @@ final class QuotaPopoverView: NSView {
         divider.wantsLayer = true
         divider.heightAnchor.constraint(equalToConstant: 1).isActive = true
 
-        let rightFooterGroup = NSStackView(views: [preferencesButton, quitButton])
-        rightFooterGroup.orientation = .horizontal
-        rightFooterGroup.alignment = .centerY
-        rightFooterGroup.spacing = 4
-        rightFooterGroup.setContentCompressionResistancePriority(.required, for: .horizontal)
-
         let footerSpacer = NSView()
         footerSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         footerSpacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        let footer = NSStackView(views: [refreshButton, footerSpacer, rightFooterGroup])
+        let footer = NSStackView(views: [preferencesButton, footerSpacer, quitButton])
         footer.orientation = .horizontal
         footer.alignment = .centerY
         footer.translatesAutoresizingMaskIntoConstraints = false
@@ -491,6 +514,7 @@ final class QuotaPopoverView: NSView {
             rowsStack.removeArrangedSubview(v)
             v.removeFromSuperview()
         }
+        geminiCreditsRow = nil
 
         let hasGptWindow = windows.contains(where: { !$0.isAntigravity })
         let activeExtras = hasGptWindow ? codexExtraReadings : []
@@ -553,6 +577,20 @@ final class QuotaPopoverView: NSView {
                 )
                 rowsStack.addArrangedSubview(row)
                 row.widthAnchor.constraint(equalTo: rowsStack.widthAnchor).isActive = true
+            }
+            if windows.contains(where: { $0.provider == .gemini }), let openCredits = onOpenGeminiCredits {
+                let sep = PopoverGroupSeparator()
+                rowsStack.addArrangedSubview(sep)
+                sep.widthAnchor.constraint(equalTo: rowsStack.widthAnchor).isActive = true
+                let linkRow = PopoverLinkRow(
+                    title: "Gemini API 赠金",
+                    trailingText: "去查看 ↗",
+                    provider: .gemini,
+                    action: openCredits
+                )
+                rowsStack.addArrangedSubview(linkRow)
+                linkRow.widthAnchor.constraint(equalTo: rowsStack.widthAnchor).isActive = true
+                geminiCreditsRow = linkRow
             }
         }
 
@@ -636,9 +674,7 @@ final class QuotaPopoverView: NSView {
             freshnessLabel.stringValue = "沿用上次记录"
         }
         refreshAppearanceColors()
-
         needsLayout = true
-        layoutSubtreeIfNeeded()
     }
 }
 
@@ -866,6 +902,11 @@ final class HoverActionButton: NSButton {
         onClick()
     }
 
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, isEnabled else { return nil }
+        return super.hitTest(point) != nil ? self : nil
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let tracking { removeTrackingArea(tracking) }
@@ -890,6 +931,108 @@ final class HoverActionButton: NSButton {
                 .foregroundColor: hovered ? NSColor.labelColor : NSColor.secondaryLabelColor
             ]
             attributedTitle = NSAttributedString(string: title, attributes: attrs)
+        }
+    }
+}
+
+/// 弹层内紧凑单行外链按钮（保留 NSButton 键盘聚焦与辅助功能语义，悬停轻底色高亮）
+final class PopoverLinkRow: NSButton {
+    private let onClick: () -> Void
+    private let titleLabel: NSTextField
+    private let trailingLabel: NSTextField
+    private var hovered = false { didSet { updateStyle() } }
+    private var tracking: NSTrackingArea?
+
+    init(title: String, trailingText: String, provider: MenuQuotaProvider, action: @escaping () -> Void) {
+        self.onClick = action
+        self.titleLabel = NSTextField(labelWithString: title)
+        self.trailingLabel = NSTextField(labelWithString: trailingText)
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        isBordered = false
+        setButtonType(.momentaryChange)
+        focusRingType = .default
+        self.title = ""
+        setAccessibilityLabel("\(title)，\(trailingText)")
+        wantsLayer = true
+        layer?.cornerRadius = 6
+        target = self
+        self.action = #selector(handlePress)
+
+        let iconView = NSImageView(image: QuotaBrandIcons.iconImage(for: provider, size: 13))
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            iconView.widthAnchor.constraint(equalToConstant: 13),
+            iconView.heightAnchor.constraint(equalToConstant: 13)
+        ])
+
+        titleLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let leftGroup = NSStackView(views: [iconView, titleLabel])
+        leftGroup.orientation = .horizontal
+        leftGroup.alignment = .centerY
+        leftGroup.spacing = 6
+        leftGroup.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        trailingLabel.font = .systemFont(ofSize: 11.5, weight: .regular)
+        trailingLabel.alignment = .right
+        trailingLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        trailingLabel.setContentHuggingPriority(.required, for: .horizontal)
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let row = NSStackView(views: [leftGroup, spacer, trailingLabel])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8
+        row.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(row)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 26),
+            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            row.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+        updateStyle()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    @objc private func handlePress() {
+        onClick()
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, isEnabled else { return nil }
+        return super.hitTest(point) != nil ? self : nil
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovered = true }
+    override func mouseExited(with event: NSEvent) { hovered = false }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateStyle()
+    }
+
+    private func updateStyle() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = hovered ? NSColor.labelColor.withAlphaComponent(0.06).cgColor : NSColor.clear.cgColor
+            titleLabel.textColor = hovered ? .labelColor : .secondaryLabelColor
+            trailingLabel.textColor = hovered ? .labelColor : .tertiaryLabelColor
         }
     }
 }
