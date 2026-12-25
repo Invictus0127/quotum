@@ -152,20 +152,37 @@ verify_app_bundle() {
   return 0
 }
 
-is_target_quotum_running() {
-  local target_bin="$1/Contents/MacOS/Quotum" rc=0
-  pgrep -f "$target_bin" >/dev/null 2>&1 || rc=$?
+find_target_quotum_pids() {
+  local target_bin="$1/Contents/MacOS/Quotum"
+  local pids="" pid="" comm="" matched="" rc=0
+  pids=$(pgrep -x Quotum 2>/dev/null) || rc=$?
   case "$rc" in
-    0) return 0 ;;
+    0) ;;
     1) return 1 ;;
     *) die "错误：目标进程检测（pgrep）异常退出（退出码 ${rc}）。" ;;
   esac
+  for pid in $pids; do
+    comm=$(ps -ww -o comm= -p "$pid" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//') || continue
+    if [ "$comm" = "$target_bin" ] || { [ -n "$comm" ] && [ -e "$comm" ] && [ -e "$target_bin" ] && [ "$comm" -ef "$target_bin" ]; }; then
+      matched="${matched}${matched:+ }${pid}"
+    fi
+  done
+  [ -n "$matched" ] || return 1
+  printf '%s' "$matched"
+  return 0
+}
+
+is_target_quotum_running() {
+  find_target_quotum_pids "$1" >/dev/null
 }
 
 ACTIVE_BACKUP=""
 rollback_from_backup() {
-  local target="$1" reason="$2"
-  pkill -f "$target/Contents/MacOS/Quotum" 2>/dev/null || true
+  local target="$1" reason="$2" pids="" pid=""
+  pids=$(find_target_quotum_pids "$target" 2>/dev/null) || pids=""
+  for pid in $pids; do
+    kill "$pid" 2>/dev/null || true
+  done
   if [ -n "$ACTIVE_BACKUP" ] && [ -d "$ACTIVE_BACKUP" ]; then
     rm -rf "$target" 2>/dev/null || true
     if [ ! -e "$target" ] && [ ! -L "$target" ] && mv "$ACTIVE_BACKUP" "$target" 2>/dev/null && [ ! -e "$ACTIVE_BACKUP" ] && [ -d "$target" ]; then
@@ -268,11 +285,20 @@ install_app_atomically "build/Quotum.app" "$DEST"
 [ -d "$TARGET_APP" ] || die "错误：更新完成后未检测到目标应用 ${TARGET_APP}。"
 
 VERSION=$(cat VERSION 2>/dev/null || echo "dev")
+SKIPPED_OPEN_DUE_TO_RUNNING=0
 if [ -z "${QUOTUM_NO_OPEN:-}" ]; then
-  launch_and_verify_quotum "$TARGET_APP"
-  [ -z "$ACTIVE_BACKUP" ] || rm -rf "$ACTIVE_BACKUP"
+  if is_custom_app_dir && is_quotum_running; then
+    SKIPPED_OPEN_DUE_TO_RUNNING=1
+  else
+    launch_and_verify_quotum "$TARGET_APP"
+  fi
+fi
+[ -z "$ACTIVE_BACKUP" ] || rm -rf "$ACTIVE_BACKUP"
+
+if [ "$SKIPPED_OPEN_DUE_TO_RUNNING" -eq 1 ]; then
+  echo "已更新到 ${VERSION}（${TARGET_APP}），当前已有 Quotum 在运行，未自动切换。"
+elif [ -z "${QUOTUM_NO_OPEN:-}" ]; then
   echo "已更新到 ${VERSION}（${TARGET_APP}）并重启 Quotum。"
 else
-  [ -z "$ACTIVE_BACKUP" ] || rm -rf "$ACTIVE_BACKUP"
   echo "已更新到 ${VERSION}（${TARGET_APP}，未自动启动）。"
 fi

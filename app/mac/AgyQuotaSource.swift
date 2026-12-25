@@ -42,13 +42,13 @@ enum AgyQuotaSource {
         queue.sync { activeQuery }
     }
 
-    /// 告知 `agy` 当前处于无终端的非交互后台环境，并补全 GUI 启动缺失的 CLI `PATH`
+    /// 告知 `agy` 当前处于无终端的非交互后台环境，并补全 GUI 启动缺失的 CLI `PATH`（R3：不触发登录 shell 查 `node`，避免串行队列自等）
     static func nonInteractiveEnvironment(forBinary binary: String? = nil,
                                           base: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
         var env = base
         env["CI"] = "true"
         env["NO_BROWSER"] = "1"
-        env["PATH"] = CodexQuotaSource.effectivePATH(forBinary: binary, base: base)
+        env["PATH"] = CodexQuotaSource.effectivePATH(forBinary: binary, base: base, allowLoginShellNodeLookup: false)
         return env
     }
 

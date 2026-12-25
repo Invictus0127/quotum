@@ -198,7 +198,7 @@ struct StatusMenuTest {
         checkAgyPreflightWakeQuietAndCooldown()
         checkReopenGuardAndGptEnhancements(logFile: testLogFile)
         checkFirstAuditBlockersAndRisks()
-        checkGptReviewBlockersAndRisks()
+        checkGptReviewBlockersAndRisks(logFile: testLogFile)
 
         preferences(gemini: false, claude: false, codex: true)
         app.updateMenuQuota(.geminiWeekly, remaining: 0.85)
@@ -2570,9 +2570,9 @@ struct StatusMenuTest {
         precondition(migStore.bool(forKey: retiredSub2CleanupMarkerKey) == true)
     }
 
-    /// GPT 代码审核（B1–B5、R1–R6、S3）专项回归测试
+    /// GPT 代码审核（B1–B5、R1–R6、S3）与 Opus 对抗复核（v2.1.3 B1/R1/R2/R3）专项回归测试
     @MainActor
-    static func checkGptReviewBlockersAndRisks() {
+    static func checkGptReviewBlockersAndRisks(logFile: URL) {
         let now = Date()
         let nowMs = now.timeIntervalSince1970 * 1000.0
         let reset5hMs = nowMs + 3600 * 1000.0
@@ -2928,68 +2928,337 @@ struct StatusMenuTest {
                      "Round2-B1: omitted 5h when weekly==0 MUST still be capped at 0%!")
         precondition(r2CapApp.menuQuotaReadings[.claudeFiveHour]?.blockedByWeeklyLimit == true)
 
-        // RPC 未返回 accountId 时，基于 QUOTUM_CODEX_AUTH_FILE 文件字节摘要检测本机 Codex 账号切换
+        // === v2.1.3 B1：auth.json 仅取稳定 `tokens.account_id` 算加盐指纹；刷新令牌/改 last_refresh 不清缓存；account_id 变化才清；删文件/钥匙串(nil)保留缓存不空白 ===
         let authFile = b1Dir.appendingPathComponent("mock-codex-auth.json")
-        try! Data("{\"user\":\"one\"}".utf8).write(to: authFile)
+        func writeAuth(accountId: String, accessToken: String, lastRefresh: String) {
+            let obj: [String: Any] = [
+                "auth_mode": "chatgpt",
+                "last_refresh": lastRefresh,
+                "tokens": [
+                    "access_token": accessToken,
+                    "account_id": accountId,
+                    "refresh_token": "ref-\(accessToken)"
+                ]
+            ]
+            try! JSONSerialization.data(withJSONObject: obj).write(to: authFile)
+        }
+        let secretAcctA = "acct_secret_stable_alpha_9981"
+        let secretAcctB = "acct_secret_stable_beta_7742"
+        writeAuth(accountId: secretAcctA, accessToken: "tok-v1", lastRefresh: "2026-12-25T10:00:00Z")
         setenv("QUOTUM_CODEX_AUTH_FILE", authFile.path, 1)
         defer { unsetenv("QUOTUM_CODEX_AUTH_FILE") }
         defaults.setVolatileDomain(["agyQuota": false, "gptQuota": true], forName: UserDefaults.argumentDomain)
+
         let authSwitchApp = App()
         authSwitchApp.applyCodex(
-            rateLimits: ["primary": ["windowDurationMins": 300, "usedPercent": 10, "resetsAt": now.timeIntervalSince1970 + 3600]],
-            accountId: nil,
+            rateLimits: [
+                "primary": ["windowDurationMins": 300, "usedPercent": 10, "resetsAt": now.timeIntervalSince1970 + 3600],
+                "secondary": ["windowDurationMins": 10080, "usedPercent": 22, "resetsAt": now.timeIntervalSince1970 + 500000]
+            ],
+            accountId: "rpc-acct-A",
             error: nil,
             ms: 15,
             now: now
         )
         precondition(MenuQuotaWindow.codexFiveHour.percent(for: authSwitchApp.menuQuotaReadings[.codexFiveHour], now: now) == 90)
-        // 切换本机 auth.json 文件内容且 RPC 仍不返回 accountId（且新账号仅返回 weekly）
-        try! Data("{\"user\":\"two\"}".utf8).write(to: authFile)
+        precondition(MenuQuotaWindow.codexWeekly.percent(for: authSwitchApp.menuQuotaReadings[.codexWeekly], now: now) == 78)
+
+        // 1) 同账号仅刷新 access_token 与 last_refresh（tokens.account_id 不变）：内存读数与冷启动缓存均必须保留！
+        writeAuth(accountId: secretAcctA, accessToken: "tok-v2-refreshed", lastRefresh: "2026-12-25T16:30:00Z")
         authSwitchApp.applyCodex(
+            rateLimits: nil,
+            accountId: nil,
+            error: "failed to refresh auth token: connection refused",
+            ms: 15,
+            now: now
+        )
+        precondition(authSwitchApp.gptSyncState == .failed("本机 Codex 网络未连接"),
+                     "R1: 'failed to refresh auth token: connection refused' MUST classify as offline, got \(authSwitchApp.gptSyncState)")
+        precondition(MenuQuotaWindow.codexWeekly.percent(for: authSwitchApp.menuQuotaReadings[.codexWeekly], now: now) == 78,
+                     "B1+R1: token refresh + network failure MUST preserve existing quota reading!")
+        let sameAccountColdApp = App()
+        sameAccountColdApp.restoreCachedGptQuota(now: now)
+        precondition(MenuQuotaWindow.codexWeekly.percent(for: sameAccountColdApp.menuQuotaReadings[.codexWeekly], now: now) == 78,
+                     "B1: cold start after access_token/last_refresh rotation MUST preserve cache!")
+
+        // 2) 删除 auth.json（或钥匙串存储无 auth.json）：nil 代表未知，冷启动照常恢复缓存，且查询失败后继续显示“暂显上次记录”而非空白
+        try? FileManager.default.removeItem(at: authFile)
+        let keychainColdApp = App()
+        keychainColdApp.restoreCachedGptQuota(now: now)
+        precondition(MenuQuotaWindow.codexWeekly.percent(for: keychainColdApp.menuQuotaReadings[.codexWeekly], now: now) == 78,
+                     "B1: missing auth.json (e.g. Keychain store) MUST restore cache instead of discarding!")
+        keychainColdApp.applyCodex(rateLimits: nil, accountId: nil, error: "超时（15 秒没回）", ms: 15000, now: now)
+        precondition(MenuQuotaWindow.codexWeekly.percent(for: keychainColdApp.menuQuotaReadings[.codexWeekly], now: now) == 78,
+                     "B1: failed query without auth.json MUST retain last known quota (stale), NEVER blank!")
+        precondition(keychainColdApp.menuQuotaReadings[.codexWeekly]?.stale == true)
+
+        // 3) 兼容旧版 v2.1.1/v2.1.2 缓存（无 authDigestVersion: 2）：升级后冷启动不丢弃旧缓存
+        writeAuth(accountId: secretAcctA, accessToken: "tok-v3", lastRefresh: "2026-12-25T16:31:00Z")
+        let legacyWholeFileCache: [String: Any] = [
+            "version": 2,
+            "authDigest": "deadbeef12345678",
+            "windows": [
+                "weekly": ["remaining": 0.66, "sampledAt": now.timeIntervalSince1970, "windowDurationMins": 10080]
+            ]
+        ]
+        defaults.set(try! JSONSerialization.data(withJSONObject: legacyWholeFileCache), forKey: CodexQuotaSource.cacheDefaultsKey)
+        let upgradeColdApp = App()
+        upgradeColdApp.restoreCachedGptQuota(now: now)
+        precondition(MenuQuotaWindow.codexWeekly.percent(for: upgradeColdApp.menuQuotaReadings[.codexWeekly], now: now) == 66,
+                     "B1: legacy cache without authDigestVersion==2 must be treated as unknown digest and restored on upgrade!")
+
+        // 4) 真正切换账号（tokens.account_id 从 A 变 B）：必须立即清空旧账号读数与缓存
+        writeAuth(accountId: secretAcctA, accessToken: "tok-a", lastRefresh: "2026-12-25T16:32:00Z")
+        let switchedApp = App()
+        switchedApp.applyCodex(
+            rateLimits: [
+                "primary": ["windowDurationMins": 300, "usedPercent": 10, "resetsAt": now.timeIntervalSince1970 + 3600],
+                "secondary": ["windowDurationMins": 10080, "usedPercent": 22, "resetsAt": now.timeIntervalSince1970 + 500000]
+            ],
+            accountId: nil,
+            error: nil,
+            ms: 15,
+            now: now
+        )
+        writeAuth(accountId: secretAcctB, accessToken: "tok-b", lastRefresh: "2026-12-25T16:33:00Z")
+        let coldSwitchedApp = App()
+        coldSwitchedApp.restoreCachedGptQuota(now: now)
+        precondition(coldSwitchedApp.menuQuotaReadings[.codexWeekly] == nil,
+                     "B1: cold start after tokens.account_id switch A->B MUST discard previous account cache!")
+        switchedApp.applyCodex(
             rateLimits: ["secondary": ["windowDurationMins": 10080, "usedPercent": 30, "resetsAt": now.timeIntervalSince1970 + 500000]],
             accountId: nil,
             error: nil,
             ms: 15,
             now: now
         )
-        precondition(authSwitchApp.menuQuotaReadings[.codexFiveHour] == nil,
-                     "Round2-Risk: auth.json change MUST clear previous Codex account readings even when RPC omits accountId!")
-        precondition(MenuQuotaWindow.codexWeekly.percent(for: authSwitchApp.menuQuotaReadings[.codexWeekly], now: now) == 70)
+        precondition(switchedApp.menuQuotaReadings[.codexFiveHour] == nil,
+                     "B1: live switch tokens.account_id A->B MUST clear previous account's 5h reading!")
+        precondition(MenuQuotaWindow.codexWeekly.percent(for: switchedApp.menuQuotaReadings[.codexWeekly], now: now) == 70)
 
-        // 同账号同时拥有 RPC accountId 与 auth.json 时，冷启动绝不因摘要分域不同而误清同账号缓存；删除 auth.json（关机退登）则拒绝恢复
-        authSwitchApp.applyCodex(
-            rateLimits: ["secondary": ["windowDurationMins": 10080, "usedPercent": 22, "resetsAt": now.timeIntervalSince1970 + 500000]],
-            accountId: "rpc-acct-two",
-            error: nil,
-            ms: 12,
+        // 5) 断言持久化缓存 JSON 与运行日志中绝不出现原始 account_id
+        App.logQueue.sync {}
+        let cachedRawStr = defaults.data(forKey: CodexQuotaSource.cacheDefaultsKey).map { String(decoding: $0, as: UTF8.self) } ?? ""
+        let logRawStr = (try? String(contentsOf: logFile, encoding: .utf8)) ?? ""
+        for forbidden in [secretAcctA, secretAcctB, "tok-v1", "tok-v2-refreshed", "tok-a", "tok-b"] {
+            precondition(!cachedRawStr.contains(forbidden), "B1: cache MUST NEVER contain raw account_id or token '\(forbidden)'!")
+            precondition(!logRawStr.contains(forbidden), "B1: log MUST NEVER contain raw account_id or token '\(forbidden)'!")
+        }
+
+        // === v2.1.3 R1：错误分类顺序（超时 -> 断网 -> 明确退登 -> 其他）+ 仅 JSON-RPC 明确返回退登才清缓存（仅 stderr 命中不清） ===
+        precondition(CodexQuotaSource.classifyErrorCategory(error: "failed to refresh auth token: connection refused") == .codexOffline)
+        precondition(CodexQuotaSource.classifyErrorCategory(error: "超时（15 秒没回）", stderr: "oauth token refresh pending") == .processTimeout)
+        precondition(CodexQuotaSource.classifyErrorCategory(error: "auth warning", stderr: "sign in hint") == .unknownError,
+                     "R1: loose 'auth'/'sign in' must NOT misclassify as codexAuthRequired!")
+        precondition(CodexQuotaSource.classifyErrorCategory(error: "codex account authentication required to read rate limits") == .codexAuthRequired)
+
+        // 仅 stderr 含 authentication required、进程提前退出（非 JSON-RPC 错误）时：UI 提示需登录，但绝不清缓存！
+        let stderrOnlyAuthBin = b1Dir.appendingPathComponent("codex-stderr-auth.sh")
+        try! """
+        #!/bin/sh
+        echo "authentication required" >&2
+        exit 1
+        """.write(to: stderrOnlyAuthBin, atomically: true, encoding: .utf8)
+        chmod(stderrOnlyAuthBin.path, 0o755)
+        let r1StderrSem = DispatchSemaphore(value: 0)
+        var r1StderrRes: CodexQuotaSource.LiveQueryResult?
+        CodexQuotaSource.queryLiveResult(binary: stderrOnlyAuthBin.path, timeout: 5) { res in
+            r1StderrRes = res
+            r1StderrSem.signal()
+        }
+        precondition(r1StderrSem.wait(timeout: .now() + 5) == .success)
+        precondition(r1StderrRes?.errorCategory == .codexAuthRequired && r1StderrRes?.rpcAuthRequired == false,
+                     "R1: stderr-only auth text must set errorCategory=.codexAuthRequired with rpcAuthRequired==false")
+        switchedApp.applyCodex(
+            rateLimits: r1StderrRes?.rateLimits,
+            accountId: r1StderrRes?.accountId,
+            error: r1StderrRes?.error,
+            errorCategory: r1StderrRes?.errorCategory,
+            rpcAuthRequired: r1StderrRes?.rpcAuthRequired,
+            exitCode: r1StderrRes?.exitCode,
+            ms: r1StderrRes?.durationMs ?? 10,
             now: now
         )
-        let sameAccountColdApp = App()
-        sameAccountColdApp.restoreCachedGptQuota(now: now)
-        precondition(MenuQuotaWindow.codexWeekly.percent(for: sameAccountColdApp.menuQuotaReadings[.codexWeekly], now: now) == 78,
-                     "Codex cold start MUST preserve cache when auth.json belongs to the same account even if RPC accountId was also saved!")
+        precondition(MenuQuotaWindow.codexWeekly.percent(for: switchedApp.menuQuotaReadings[.codexWeekly], now: now) == 70,
+                     "R1: stderr-only auth error MUST NOT wipe cached GPT reading!")
 
-        // 冷启动时若磁盘 auth.json 已切换至 user three，restoreCachedGptQuota 必须拒绝恢复 user two 的持久化缓存；删除 auth.json 或退出登录（codexAuthRequired）同样清空
-        try! Data("{\"user\":\"three\"}".utf8).write(to: authFile)
-        let coldSwitchedApp = App()
-        coldSwitchedApp.restoreCachedGptQuota(now: now)
-        precondition(coldSwitchedApp.menuQuotaReadings[.codexWeekly] == nil,
-                     "Round3-B4: cold start after auth.json switch MUST NOT restore previous account cache!")
-        authSwitchApp.applyCodex(
-            rateLimits: ["secondary": ["windowDurationMins": 10080, "usedPercent": 15, "resetsAt": now.timeIntervalSince1970 + 500000]],
-            accountId: "rpc-acct-three",
-            error: nil,
-            ms: 12,
+        // JSON-RPC 明确返回 authentication required 时：归类为需要登录且清空内存与缓存
+        let rpcAuthBin = b1Dir.appendingPathComponent("codex-rpc-auth.sh")
+        try! """
+        #!/usr/bin/env python3
+        import json, sys
+        for raw in sys.stdin:
+            msg = json.loads(raw)
+            mid = msg.get("id")
+            if mid == 1:
+                sys.stdout.write(json.dumps({"id": 1, "result": {"serverInfo": {"name": "codex"}}}) + "\\n")
+                sys.stdout.flush()
+            elif mid == 2:
+                sys.stdout.write(json.dumps({"id": 2, "error": {"code": -32000, "message": "codex account authentication required to read rate limits"}}) + "\\n")
+                sys.stdout.flush()
+                sys.exit(0)
+        """.write(to: rpcAuthBin, atomically: true, encoding: .utf8)
+        chmod(rpcAuthBin.path, 0o755)
+        let r1RpcSem = DispatchSemaphore(value: 0)
+        var r1RpcRes: CodexQuotaSource.LiveQueryResult?
+        CodexQuotaSource.queryLiveResult(binary: rpcAuthBin.path, timeout: 5) { res in
+            r1RpcRes = res
+            r1RpcSem.signal()
+        }
+        precondition(r1RpcSem.wait(timeout: .now() + 5) == .success)
+        precondition(r1RpcRes?.errorCategory == .codexAuthRequired && r1RpcRes?.rpcAuthRequired == true,
+                     "R1: explicit JSON-RPC auth error must set rpcAuthRequired==true")
+        switchedApp.applyCodex(
+            rateLimits: r1RpcRes?.rateLimits,
+            accountId: r1RpcRes?.accountId,
+            error: r1RpcRes?.error,
+            errorCategory: r1RpcRes?.errorCategory,
+            rpcAuthRequired: r1RpcRes?.rpcAuthRequired,
+            exitCode: r1RpcRes?.exitCode,
+            ms: r1RpcRes?.durationMs ?? 10,
             now: now
         )
-        try? FileManager.default.removeItem(at: authFile)
-        let coldLoggedOutApp = App()
-        coldLoggedOutApp.restoreCachedGptQuota(now: now)
-        precondition(coldLoggedOutApp.menuQuotaReadings[.codexWeekly] == nil,
-                     "Codex cold start after auth.json removal MUST NOT restore logged-out account cache!")
-        authSwitchApp.applyCodex(rateLimits: nil, accountId: nil, error: "login required", errorCategory: .codexAuthRequired, exitCode: 1, ms: 10, now: now)
-        precondition(authSwitchApp.menuQuotaReadings[.codexWeekly] == nil,
-                     "Round3-B4: codexAuthRequired MUST clear previous account in-memory quota!")
+        precondition(switchedApp.menuQuotaReadings[.codexWeekly] == nil,
+                     "R1: explicit JSON-RPC auth error MUST clear previous account in-memory quota!")
+        precondition(defaults.data(forKey: CodexQuotaSource.cacheDefaultsKey) == nil,
+                     "R1: explicit JSON-RPC auth error MUST clear persisted cache!")
+
+        // === v2.1.3 R2：Codex 出错退避（找不到/退登 10m 起步，超时 30s -> 2m -> 10m -> 15m）+ findBinary 60s 负缓存 ===
+        CodexQuotaSource.resetCacheForTesting()
+        defer { CodexQuotaSource.resetCacheForTesting() }
+        var shellLookups = 0
+        let missingFirst = CodexQuotaSource.findBinary(now: now, env: ["PATH": "/nonexistent"], shellLookup: { shellLookups += 1; return nil })
+        let missingSecond = CodexQuotaSource.findBinary(now: now.addingTimeInterval(30), env: ["PATH": "/nonexistent"], shellLookup: { shellLookups += 1; return nil })
+        // 仅当本机无标准路径 codex 时验证负缓存（若宿主机装了 /opt/homebrew/bin/codex 则跳过 shellLookups 计数断言，另测退避函数与 .tick）
+        if missingFirst == nil {
+            precondition(missingSecond == nil && shellLookups == 1,
+                         "R2: findBinary 60s negative cache must avoid repeated login-shell probes, got \(shellLookups)")
+        }
+
+        // 验证阶梯退避数值：超时 30s / 120s / 600s / 900s；找不到与需要登录 600s 起步 -> 900s
+        precondition(App.codexRetryBackoff(failures: 1, category: .processTimeout) == 30)
+        precondition(App.codexRetryBackoff(failures: 2, category: .processTimeout) == 120)
+        precondition(App.codexRetryBackoff(failures: 3, category: .processTimeout) == 600)
+        precondition(App.codexRetryBackoff(failures: 4, category: .processTimeout) == 900)
+        precondition(App.codexRetryBackoff(failures: 1, category: .codexBinaryMissing) == 600)
+        precondition(App.codexRetryBackoff(failures: 2, category: .codexBinaryMissing) == 900)
+        precondition(App.codexRetryBackoff(failures: 1, category: .codexAuthRequired) == 600)
+
+        // 模拟找不到 Codex：10 次间隔 30s 的 .tick（共 5 分钟）中实际拉起次数 <= 1（初始失败算第 1 次后 10 分钟内绝不重试）
+        setenv("QUOTUM_CODEX_BIN", b1Dir.appendingPathComponent("does-not-exist-codex").path, 1)
+        defer { unsetenv("QUOTUM_CODEX_BIN") }
+        let r2App = App()
+        r2App.applyCodex(rateLimits: nil, error: "没找到 codex 程序", errorCategory: .codexBinaryMissing, ms: 0, now: now)
+        precondition(r2App.codexConsecutiveFailures == 1)
+        precondition(abs(r2App.codexNextRetryAt.timeIntervalSince(now) - 600) < 1.0)
+        var launchedTicks = 0
+        for step in 1...10 {
+            let t = now.addingTimeInterval(Double(step) * 30.0)
+            let prevGen = r2App.codexRequestGen
+            r2App.refreshCodexQuota(.tick, now: t)
+            if r2App.codexRequestGen != prevGen { launchedTicks += 1 }
+        }
+        precondition(launchedTicks == 0, "R2: 10 ticks within 5 min of binaryMissing must NOT launch any retry, got \(launchedTicks)")
+        // 超过 10 分钟后允许触发一次重试
+        let genBefore10m = r2App.codexRequestGen
+        r2App.refreshCodexQuota(.tick, now: now.addingTimeInterval(605))
+        precondition(r2App.codexRequestGen == genBefore10m + 1, "R2: tick after 10m backoff must retry once")
+        let r2WaitDeadline = Date().addingTimeInterval(3)
+        while r2App.codexInFlight && Date() < r2WaitDeadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+
+        // 模拟超时阶梯：30s -> 120s -> 600s，一次成功后归零恢复正常节奏
+        let r2TimeoutApp = App()
+        r2TimeoutApp.applyCodex(rateLimits: nil, error: "超时（15 秒没回）", errorCategory: .processTimeout, ms: 15000, now: now)
+        precondition(abs(r2TimeoutApp.codexNextRetryAt.timeIntervalSince(now) - 30) < 1.0)
+        r2TimeoutApp.applyCodex(rateLimits: nil, error: "超时（15 秒没回）", errorCategory: .processTimeout, ms: 15000, now: now.addingTimeInterval(35))
+        precondition(abs(r2TimeoutApp.codexNextRetryAt.timeIntervalSince(now.addingTimeInterval(35)) - 120) < 1.0)
+        r2TimeoutApp.applyCodex(rateLimits: nil, error: "超时（15 秒没回）", errorCategory: .processTimeout, ms: 15000, now: now.addingTimeInterval(160))
+        precondition(abs(r2TimeoutApp.codexNextRetryAt.timeIntervalSince(now.addingTimeInterval(160)) - 600) < 1.0)
+        r2TimeoutApp.applyCodex(
+            rateLimits: ["secondary": ["windowDurationMins": 10080, "usedPercent": 20, "resetsAt": now.timeIntervalSince1970 + 500000]],
+            error: nil,
+            ms: 20,
+            now: now.addingTimeInterval(800)
+        )
+        precondition(r2TimeoutApp.codexConsecutiveFailures == 0 && r2TimeoutApp.codexNextRetryAt == .distantPast)
+        unsetenv("QUOTUM_CODEX_BIN")
+
+        // === v2.1.3 R3：asdf/mise node 路径覆盖 + 登录 shell 探测失败 5 分钟后可重试 + AgyQuotaSource 非阻塞零登录 shell ===
+        let fakeHome = b1Dir.appendingPathComponent("fake-home", isDirectory: true)
+        let asdfShims = fakeHome.appendingPathComponent(".asdf/shims", isDirectory: true)
+        let miseNodeBin = fakeHome.appendingPathComponent(".local/share/mise/installs/node/22.5.0/bin", isDirectory: true)
+        try! FileManager.default.createDirectory(at: asdfShims, withIntermediateDirectories: true)
+        try! FileManager.default.createDirectory(at: miseNodeBin, withIntermediateDirectories: true)
+        let fakeAsdfNode = asdfShims.appendingPathComponent("node")
+        let fakeMiseNode = miseNodeBin.appendingPathComponent("node")
+        try! "#!/bin/sh\nexit 0\n".write(to: fakeAsdfNode, atomically: true, encoding: .utf8)
+        try! "#!/bin/sh\nexit 0\n".write(to: fakeMiseNode, atomically: true, encoding: .utf8)
+        chmod(fakeAsdfNode.path, 0o755)
+        chmod(fakeMiseNode.path, 0o755)
+
+        let pathWithManagers = CodexQuotaSource.effectivePATH(
+            forBinary: nil,
+            base: ["PATH": "/usr/bin:/bin"],
+            homeDir: fakeHome.path,
+            allowLoginShellNodeLookup: false
+        )
+        let pathComponents = pathWithManagers.split(separator: ":").map(String.init)
+        precondition(pathComponents.contains(asdfShims.path), "R3: effectivePATH must include ~/.asdf/shims")
+        precondition(pathComponents.contains(miseNodeBin.path), "R3: effectivePATH must include latest mise node bin")
+        precondition(pathComponents.contains("/opt/local/bin"), "R3: effectivePATH must include MacPorts /opt/local/bin")
+
+        // 登录 shell 探测首次超时返回 nil -> 5 分钟内不重查 -> 5 分钟后重查成功并缓存
+        CodexQuotaSource.resetCacheForTesting()
+        let probeLock = NSLock()
+        var nodeLookupAttempts = 0
+        let firstProbeDone = DispatchSemaphore(value: 0)
+        let secondProbeDone = DispatchSemaphore(value: 0)
+        CodexQuotaSource.loginShellNodeLookup = {
+            probeLock.lock()
+            nodeLookupAttempts += 1
+            let n = nodeLookupAttempts
+            probeLock.unlock()
+            if n == 1 {
+                firstProbeDone.signal()
+                return nil
+            }
+            secondProbeDone.signal()
+            return "/custom/nix/bin/node"
+        }
+        _ = CodexQuotaSource.effectivePATH(forBinary: nil, base: ["PATH": "/usr/bin:/bin"], homeDir: fakeHome.path, allowLoginShellNodeLookup: true, now: now)
+        precondition(firstProbeDone.wait(timeout: .now() + 3) == .success)
+        usleep(50_000)
+        // 2 分钟后再调：未满 5 分钟退避，不触发二次查询
+        _ = CodexQuotaSource.effectivePATH(forBinary: nil, base: ["PATH": "/usr/bin:/bin"], homeDir: fakeHome.path, allowLoginShellNodeLookup: true, now: now.addingTimeInterval(120))
+        usleep(30_000)
+        probeLock.lock()
+        let attemptsBefore5m = nodeLookupAttempts
+        probeLock.unlock()
+        precondition(attemptsBefore5m == 1, "R3: failed node shell lookup must wait 5m before retrying, got \(attemptsBefore5m)")
+        // 5 分钟后再调：触发二次查询并缓存 /custom/nix/bin
+        _ = CodexQuotaSource.effectivePATH(forBinary: nil, base: ["PATH": "/usr/bin:/bin"], homeDir: fakeHome.path, allowLoginShellNodeLookup: true, now: now.addingTimeInterval(305))
+        precondition(secondProbeDone.wait(timeout: .now() + 3) == .success)
+        usleep(50_000)
+        let pathAfterRecovery = CodexQuotaSource.effectivePATH(forBinary: nil, base: ["PATH": "/usr/bin:/bin"], homeDir: fakeHome.path, allowLoginShellNodeLookup: true, now: now.addingTimeInterval(310))
+        precondition(pathAfterRecovery.split(separator: ":").first == "/custom/nix/bin",
+                     "R3: recovered login-shell node dir must be cached and prepended, got \(pathAfterRecovery)")
+
+        // AgyQuotaSource.nonInteractiveEnvironment 绝不触发登录 shell 查询且耗时 < 50ms
+        CodexQuotaSource.resetCacheForTesting()
+        var agyTriggeredNodeShell = false
+        CodexQuotaSource.loginShellNodeLookup = {
+            agyTriggeredNodeShell = true
+            return "/should/not/be/called/node"
+        }
+        let agyEnvStart = Date()
+        _ = AgyQuotaSource.nonInteractiveEnvironment(forBinary: "/Applications/Gemini.app/Contents/Helpers/agy", base: ["PATH": "/usr/bin:/bin"])
+        let agyEnvElapsedMs = Date().timeIntervalSince(agyEnvStart) * 1000.0
+        usleep(30_000)
+        precondition(!agyTriggeredNodeShell && agyEnvElapsedMs < 50.0,
+                     "R3: AgyQuotaSource.nonInteractiveEnvironment must NEVER invoke node login-shell lookup and must finish < 50ms (got \(agyEnvElapsedMs)ms)")
+        CodexQuotaSource.resetCacheForTesting()
 
         // SingleInstanceLock O_NOFOLLOW：锁路径被替换为符号链接时拒绝跟随并返回 .failed
         let symTarget = b1Dir.appendingPathComponent("sym-target.txt")

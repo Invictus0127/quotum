@@ -8,22 +8,20 @@ extension App {
     var gptQuotaEnabled: Bool { MenuQuotaWindow.codexWeekly.isEnabled() }
     var anyAntigravityQuotaEnabled: Bool { geminiQuotaEnabled || claudeQuotaEnabled }
 
-    /// 启动或重新开启 GPT 开关后，先在同域内校验当前本机 Codex `auth.json` 摘要未切换且未退出登录，再恢复上次已验证缓存（标 stale）。
+    /// 启动或重新开启 GPT 开关后，恢复本机 Codex 上次已验证缓存（标 stale）：
+    /// B1 修复：仅当缓存中的稳定账号指纹与当前 `tokens.account_id` 指纹**均存在且不相等**时才丢弃缓存；
+    /// 任一为空（如钥匙串存储、文件缺失或旧版缓存平滑升级）按未知处理，保留缓存以便查询失败时正常展示“暂显上次记录”。
     func restoreCachedGptQuota(now: Date = Date(), store: UserDefaults = defaults) {
         guard MenuQuotaWindow.codexWeekly.isEnabled(in: store) else { return }
         let cached = CodexQuotaSource.loadCachedState(store: store, now: now)
-        if CodexQuotaSource.isAuthFileCheckActive() {
-            let liveAuth = CodexQuotaSource.authFileDigest(store: store)
-            if liveAuth == nil || cached.authDigest == nil || cached.authDigest != liveAuth {
-                store.removeObject(forKey: CodexQuotaSource.cacheDefaultsKey)
-                codexActiveAccountDigest = nil
-                codexActiveAuthDigest = liveAuth
-                return
-            }
+        let liveAuth = CodexQuotaSource.authFileDigest(store: store)
+        if let cachedAuth = cached.authDigest, let liveAuth, cachedAuth != liveAuth {
+            store.removeObject(forKey: CodexQuotaSource.cacheDefaultsKey)
+            codexActiveAccountDigest = nil
             codexActiveAuthDigest = liveAuth
-        } else {
-            codexActiveAuthDigest = cached.authDigest
+            return
         }
+        codexActiveAuthDigest = liveAuth ?? cached.authDigest
         codexActiveAccountDigest = cached.accountDigest
         codexExtraReadings = cached.extras
         var changed = !cached.extras.isEmpty
@@ -45,6 +43,7 @@ extension App {
     @objc func refreshAllNow() {
         agyWakeQuietUntil = .distantPast
         agyNextRetryAt = .distantPast
+        codexNextRetryAt = .distantPast
         if anyAntigravityQuotaEnabled {
             refreshAntigravityQuota(.manual)
         }
@@ -64,52 +63,90 @@ extension App {
 
     enum CodexWhy { case now, menuOpen, turnEnd, tick }
 
-    func refreshCodexQuota(_ why: CodexWhy) {
+    /// R2 修复：Codex 连续出错后的 `.tick` 退避间隔：
+    /// - 找不到 Codex / 需先登录 / 版本不支持：直接 10 分钟起步，之后固定 15 分钟，避免每 30 秒空转拉起登录 shell 或后台服务；
+    /// - 超时 / 断网等临时错误：30 秒 → 2 分钟 → 10 分钟 → 固定 15 分钟。
+    static func codexRetryBackoff(failures: Int, category: SubprocessErrorCategory) -> TimeInterval {
+        let n = max(1, failures)
+        switch category {
+        case .codexBinaryMissing, .codexAuthRequired, .codexMethodUnsupported:
+            return n <= 1 ? 600 : 900
+        default:
+            switch n {
+            case 1: return 30
+            case 2: return 120
+            case 3: return 600
+            default: return 900
+            }
+        }
+    }
+
+    func refreshCodexQuota(_ why: CodexWhy, now: Date = Date()) {
         guard gptQuotaEnabled else { return }
         if codexInFlight {
             if why == .now { codexPendingFollowUp = true }
             return
         }
         if why == .tick && screensAsleep { return }
-        let since = Date().timeIntervalSince(codexLiveAt)
+        if codexNextRetryAt > now.addingTimeInterval(900) { codexNextRetryAt = now }
+        if codexLiveAt > now.addingTimeInterval(60) { codexLiveAt = .distantPast }
+        let since = max(0, now.timeIntervalSince(codexLiveAt))
         let askLive: Bool
         switch why {
         case .now:
+            codexNextRetryAt = .distantPast
             askLive = true
         case .menuOpen:
             let missingOrStale = [MenuQuotaWindow.codexFiveHour, MenuQuotaWindow.codexWeekly].contains { w in
-                guard let r = menuQuotaReadings[w], w.isFresh(r) else { return codexExtraReadings.isEmpty }
+                guard let r = menuQuotaReadings[w], w.isFresh(r, now: now) else { return codexExtraReadings.isEmpty }
                 return r.stale
             }
             askLive = missingOrStale ? (since >= 10) : (since >= 25)
         case .turnEnd:
             askLive = since >= 20
         case .tick:
-            if case .failed = gptSyncState {
-                askLive = since >= 28
+            if codexConsecutiveFailures > 0 || { if case .failed = gptSyncState { return true }; return false }() {
+                askLive = (now >= codexNextRetryAt)
             } else {
-                askLive = Self.codexTickDue(since: since, busyAgo: codexBusyAt.map { Date().timeIntervalSince($0) })
+                askLive = Self.codexTickDue(since: since, busyAgo: codexBusyAt.map { now.timeIntervalSince($0) })
             }
         }
         if !askLive { return }
 
-        codexLiveAt = Date()
+        codexLiveAt = now
         codexRequestGen &+= 1
         let gen = codexRequestGen
         codexActiveInFlightGen = gen
         gptSyncState = .syncing
-        if quotaPopover?.isShown == true { refreshQuotaPopover() }
+        if quotaPopover?.isShown == true { refreshQuotaPopover(now: now) }
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let finish = { (rl: [String: Any]?, acctId: String?, err: String?, category: SubprocessErrorCategory?, exitCode: Int32?, ms: Int) in
+            let finish = { (res: CodexQuotaSource.LiveQueryResult) in
                 DispatchQueue.main.async {
-                    self?.applyCodex(rateLimits: rl, accountId: acctId, error: err, errorCategory: category, exitCode: exitCode, ms: ms, gen: gen)
+                    self?.applyCodex(
+                        rateLimits: res.rateLimits,
+                        accountId: res.accountId,
+                        error: res.error,
+                        errorCategory: res.errorCategory,
+                        rpcAuthRequired: res.rpcAuthRequired,
+                        exitCode: res.exitCode,
+                        ms: res.durationMs,
+                        gen: gen
+                    )
                 }
             }
             guard let bin = CodexQuotaSource.findBinary() else {
-                finish(nil, nil, "没找到 codex 程序", .codexBinaryMissing, nil, 0)
+                finish(CodexQuotaSource.LiveQueryResult(
+                    rateLimits: nil,
+                    accountId: nil,
+                    error: "没找到 codex 程序",
+                    errorCategory: .codexBinaryMissing,
+                    rpcAuthRequired: false,
+                    exitCode: nil,
+                    durationMs: 0
+                ))
                 return
             }
-            CodexQuotaSource.queryLiveDetailed(binary: bin, done: finish)
+            CodexQuotaSource.queryLiveResult(binary: bin, done: finish)
         }
     }
 
@@ -122,6 +159,7 @@ extension App {
                     accountId: String? = nil,
                     error: String?,
                     errorCategory: SubprocessErrorCategory? = nil,
+                    rpcAuthRequired: Bool? = nil,
                     exitCode: Int32? = nil,
                     ms: Int,
                     gen: UInt64? = nil,
@@ -138,11 +176,23 @@ extension App {
         if let gen, gen != codexRequestGen { return }
         guard gptQuotaEnabled else { return }
 
-        // R3 修复：将 RPC `accountDigest` 与本地 `authFileDigest` 严格分域存储与比对（绝不跨类型混比导致误清同账号缓存）；
-        // 任一账号域发生切换、退出登录（authRequired）或本地认证文件消失时，立即同步清空内存与持久化缓存。
-        let authCheckActive = CodexQuotaSource.isAuthFileCheckActive()
-        let incomingRpcDigest = (errorCategory == .codexAuthRequired) ? nil : CodexQuotaSource.accountDigest(for: accountId)
-        let incomingAuthDigest = (errorCategory == .codexAuthRequired) ? nil : CodexQuotaSource.authFileDigest()
+        // B1 + R1 修复：
+        // 1. 指纹为空表示“未知”，绝不当作“已退登”清空旧读数或缓存；仅当两边指纹均非空且不同时才认定换号并清理；
+        // 2. 退登清理仅在 JSON-RPC 错误本身明确命中“需要登录”短语时触发（仅 stderr 命中只影响提示文案，不抹掉缓存）。
+        let liveExtracted = rateLimits.map { CodexQuotaSource.extractWindows(from: $0) }
+        let liveSucceeded = (liveExtracted?.hasAnyWindow == true)
+
+        let effectiveCategoryForClear: SubprocessErrorCategory? = liveSucceeded
+            ? nil
+            : (rateLimits != nil ? .codexEmptyWindows : (errorCategory ?? CodexQuotaSource.classifyErrorCategory(error: error, exitCode: exitCode)))
+        let confirmedRpcAuthRequired: Bool = {
+            guard !liveSucceeded, effectiveCategoryForClear == .codexAuthRequired else { return false }
+            if let rpcAuthRequired { return rpcAuthRequired }
+            return CodexQuotaSource.isExplicitAuthRequiredMessage(error)
+        }()
+
+        let incomingRpcDigest = confirmedRpcAuthRequired ? nil : CodexQuotaSource.accountDigest(for: accountId)
+        let incomingAuthDigest = confirmedRpcAuthRequired ? nil : CodexQuotaSource.authFileDigest()
         let clearPreviousCodexState = {
             self.codexLast = nil
             self.codexExtraReadings = []
@@ -151,30 +201,37 @@ extension App {
             defaults.removeObject(forKey: CodexQuotaSource.cacheDefaultsKey)
         }
         let rpcSwitched = (codexActiveAccountDigest != nil && incomingRpcDigest != nil && codexActiveAccountDigest != incomingRpcDigest)
-        let rpcLostWithoutAuth = (codexActiveAccountDigest != nil && incomingRpcDigest == nil && rateLimits != nil && !authCheckActive)
-        let authSwitchedOrRemoved = authCheckActive
-            ? (incomingAuthDigest == nil || (codexActiveAuthDigest != nil && codexActiveAuthDigest != incomingAuthDigest))
-            : (codexActiveAuthDigest != nil && incomingAuthDigest != codexActiveAuthDigest)
-        if errorCategory == .codexAuthRequired || rpcSwitched || rpcLostWithoutAuth || authSwitchedOrRemoved {
+        let authSwitched = (codexActiveAuthDigest != nil && incomingAuthDigest != nil && codexActiveAuthDigest != incomingAuthDigest)
+
+        if confirmedRpcAuthRequired {
             clearPreviousCodexState()
-            if errorCategory == .codexAuthRequired || (authCheckActive && incomingAuthDigest == nil) {
+            codexActiveAccountDigest = nil
+            codexActiveAuthDigest = nil
+        } else if rpcSwitched || authSwitched {
+            clearPreviousCodexState()
+            if let incomingRpcDigest {
+                codexActiveAccountDigest = incomingRpcDigest
+            } else if authSwitched {
                 codexActiveAccountDigest = nil
+            }
+            if let incomingAuthDigest {
+                codexActiveAuthDigest = incomingAuthDigest
+            } else if rpcSwitched {
                 codexActiveAuthDigest = nil
             }
+        } else {
+            if let incomingRpcDigest {
+                codexActiveAccountDigest = incomingRpcDigest
+            }
+            if let incomingAuthDigest {
+                codexActiveAuthDigest = incomingAuthDigest
+            }
         }
-        if let incomingRpcDigest {
-            codexActiveAccountDigest = incomingRpcDigest
-        } else if rpcLostWithoutAuth {
-            codexActiveAccountDigest = nil
-        }
-        if authCheckActive || incomingAuthDigest != nil {
-            codexActiveAuthDigest = incomingAuthDigest
-        }
-
-        let liveExtracted = rateLimits.map { CodexQuotaSource.extractWindows(from: $0) }
-        let liveSucceeded = (liveExtracted?.hasAnyWindow == true)
 
         if let rl = rateLimits, let extracted = liveExtracted, liveSucceeded {
+            codexConsecutiveFailures = 0
+            codexLastFailureCategory = nil
+            codexNextRetryAt = .distantPast
             codexLast = (rl, now)
             codexNote = ""
             gptSyncState = .ok
@@ -249,9 +306,14 @@ extension App {
                 appLog("Codex 额度：\(summary)")
             }
         } else {
-            let effectiveCategory: SubprocessErrorCategory = (rateLimits != nil)
-                ? .codexEmptyWindows
-                : (errorCategory ?? CodexQuotaSource.classifyErrorCategory(error: error, exitCode: exitCode))
+            let effectiveCategory: SubprocessErrorCategory = effectiveCategoryForClear ?? .unknownError
+            if codexLastFailureCategory == effectiveCategory {
+                codexConsecutiveFailures += 1
+            } else {
+                codexLastFailureCategory = effectiveCategory
+                codexConsecutiveFailures = 1
+            }
+            codexNextRetryAt = now.addingTimeInterval(Self.codexRetryBackoff(failures: codexConsecutiveFailures, category: effectiveCategory))
             let friendly = CodexQuotaSource.humanErrorMessage(for: effectiveCategory)
             codexNote = friendly
             gptSyncState = .failed(friendly)

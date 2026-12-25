@@ -670,4 +670,100 @@ printf '%s' "$OUT" | grep -q "已自动回滚恢复原有应用" || fail "R7 pos
 [ -d "$R7_CRASH_SYS/Quotum.app" ] || fail "R7 post-open crash deleted system-dir copy prematurely!"
 pass "R7 strict codesign/Info.plist/SHA-256 verification & post-launch crash rollback"
 
+# === R4-1：默认实例运行中 + 自定义目录安装（不带 QUOTUM_NO_OPEN）必须跳过自启与存活确认、正常退出 0 且不回滚 ===
+R4_CUSTOM_HOME="$WORK/r4-custom-running-home"
+R4_CUSTOM_DEST="$WORK/r4-custom-dest"
+R4_CUSTOM_STUBS="$WORK/r4-custom-stubs"
+mkdir -p "$R4_CUSTOM_HOME/Applications" "$R4_CUSTOM_DEST"
+make_signed_fake_bundle "$R4_CUSTOM_DEST/Quotum.app" "old-custom-version"
+make_base_stubs "$R4_CUSTOM_STUBS"
+cat > "$R4_CUSTOM_STUBS/pgrep" <<'EOF'
+#!/usr/bin/env bash
+printf '42424\n'
+exit 0
+EOF
+cat > "$R4_CUSTOM_STUBS/ps" <<EOF
+#!/usr/bin/env bash
+printf '%s/Applications/Quotum.app/Contents/MacOS/Quotum\n' "$R4_CUSTOM_HOME"
+exit 0
+EOF
+cat > "$R4_CUSTOM_STUBS/open" <<'EOF'
+#!/usr/bin/env bash
+echo "OPEN_SHOULD_NOT_BE_CALLED" >&2
+exit 99
+EOF
+chmod +x "$R4_CUSTOM_STUBS/pgrep" "$R4_CUSTOM_STUBS/ps" "$R4_CUSTOM_STUBS/open"
+
+for mode in get-sh install-sh update-sh; do
+  make_signed_fake_bundle "$R4_CUSTOM_DEST/Quotum.app" "old-custom-$mode"
+  if [ "$mode" = "get-sh" ]; then
+    OUT=$(HOME="$R4_CUSTOM_HOME" QUOTUM_APP_DIR="$R4_CUSTOM_DEST" run_guarded "$R4_CUSTOM_STUBS" bash "$ROOT/get.sh" 2>&1) || {
+      echo "$OUT" >&2
+      fail "R4-1 ($mode) custom dir install while default Quotum running failed"
+    }
+  elif [ "$mode" = "install-sh" ]; then
+    OUT=$(HOME="$R4_CUSTOM_HOME" QUOTUM_APP_DIR="$R4_CUSTOM_DEST" run_guarded "$R4_CUSTOM_STUBS" bash "$FAKE_REPO/install.sh" 2>&1) || {
+      echo "$OUT" >&2
+      fail "R4-1 ($mode) custom dir install while default Quotum running failed"
+    }
+  else
+    OUT=$(HOME="$R4_CUSTOM_HOME" QUOTUM_APP_DIR="$R4_CUSTOM_DEST" QUOTUM_SKIP_PULL=1 run_guarded "$R4_CUSTOM_STUBS" bash "$FAKE_REPO/update.sh" 2>&1) || {
+      echo "$OUT" >&2
+      fail "R4-1 ($mode) custom dir update while default Quotum running failed"
+    }
+  fi
+  [ "$(cat "$R4_CUSTOM_DEST/Quotum.app/Contents/Resources/marker.txt")" = "new-version" ] || fail "R4-1 ($mode) rolled back or did not install new version"
+  printf '%s' "$OUT" | grep -q "当前已有 Quotum 在运行，未自动切换" || fail "R4-1 ($mode) missing skip-open notice: $OUT"
+  if ls -d "$R4_CUSTOM_DEST"/Quotum.app.old.* >/dev/null 2>&1; then
+    fail "R4-1 ($mode) leaked backup directory"
+  fi
+done
+pass "R4-1 custom-dir install/update skips auto-open without rolling back when another Quotum is running"
+
+# === R4-2 / S3：路径含括号与加号（My Apps (v2+1)）时，用 pgrep -x + ps -ww -o comm= 精确匹配目标可执行路径 ===
+R4_SPECIAL_HOME="$WORK/r4-special-home"
+R4_SPECIAL_DEST="$WORK/My Apps (v2+1)"
+R4_SPECIAL_STUBS="$WORK/r4-special-stubs"
+R4_SPECIAL_FLAG="$WORK/r4-special-opened"
+mkdir -p "$R4_SPECIAL_HOME/Applications" "$R4_SPECIAL_DEST"
+make_base_stubs "$R4_SPECIAL_STUBS"
+cat > "$R4_SPECIAL_STUBS/sleep" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+cat > "$R4_SPECIAL_STUBS/open" <<EOF
+#!/usr/bin/env bash
+touch "$R4_SPECIAL_FLAG"
+exit 0
+EOF
+cat > "$R4_SPECIAL_STUBS/pgrep" <<EOF
+#!/usr/bin/env bash
+if [ -f "$R4_SPECIAL_FLAG" ]; then
+  printf '11111\n22222\n'
+  exit 0
+fi
+exit 1
+EOF
+cat > "$R4_SPECIAL_STUBS/ps" <<EOF
+#!/usr/bin/env bash
+pid=""
+for arg in "\$@"; do
+  pid="\$arg"
+done
+if [ "\$pid" = "11111" ]; then
+  printf '/Applications/Other/Quotum.app/Contents/MacOS/Quotum\n'
+elif [ "\$pid" = "22222" ]; then
+  printf '%s/Quotum.app/Contents/MacOS/Quotum\n' "$R4_SPECIAL_DEST"
+fi
+exit 0
+EOF
+chmod +x "$R4_SPECIAL_STUBS/sleep" "$R4_SPECIAL_STUBS/open" "$R4_SPECIAL_STUBS/pgrep" "$R4_SPECIAL_STUBS/ps"
+
+OUT=$(HOME="$R4_SPECIAL_HOME" QUOTUM_APP_DIR="$R4_SPECIAL_DEST" run_guarded "$R4_SPECIAL_STUBS" bash "$ROOT/get.sh" 2>&1) || {
+  echo "$OUT" >&2
+  fail "R4-2 special-char dir install with exact ps comm matching failed"
+}
+[ "$(cat "$R4_SPECIAL_DEST/Quotum.app/Contents/Resources/marker.txt")" = "new-version" ] || fail "R4-2 marker mismatch"
+pass "R4-2 / S3 exact executable path matching works with parentheses and plus signs in target directory"
+
 echo "ALL SCRIPT REGRESSION TESTS PASSED"

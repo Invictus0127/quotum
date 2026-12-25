@@ -45,7 +45,7 @@
 
 - **源码更新**：`./update.sh`（拉取更新、重新编译替换并重启 Quotum）
 - **卸载**：`./uninstall.sh`（停止进程、删除应用与运行锁，并可选清理偏好设置与日志）
-- **Release 一键脚本**：`get.sh`（支持 `install` 与 `uninstall`）
+- **Release 一键脚本**：`get.sh`（支持 `install` 与 `uninstall`；需先在公开仓库创建正式 GitHub Release 并同时上传 `Quotum-macOS.zip` 与 `Quotum-macOS.zip.sha256` 校验文件后才可用，当前私有仓库请使用源码安装 `./install.sh`）
 
 ## 操作说明
 

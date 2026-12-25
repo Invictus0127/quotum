@@ -3,7 +3,7 @@ import Foundation
 
 // MARK: GPT（Codex）本地 CLI 额度来源
 // 起 `codex app-server`，问 account/rateLimits/read——Codex 用它自己的登录状态向 OpenAI 查实时额度
-// （不对话、不耗额度；若 RPC 未返回账号 ID，仅在内存中对本机 auth.json 计算一次性随机盐单向摘要以检测切号清理缓存，绝不解析、存储、打印或外发任何凭据字段）。
+// （不对话、不耗额度；若需辅助识别切换账号，仅从本机 auth.json 读取稳定的 `tokens.account_id` 计算一次性随机盐单向摘要，绝不读取/存储/打印/外发任何令牌或凭据字段）。
 enum CodexQuotaSource {
     struct WindowReading: Equatable {
         let usedPercent: Double
@@ -38,18 +38,51 @@ enum CodexQuotaSource {
     static let maxOutputBytes = 1_048_576
     /// 持久化缓存最长保留 7 天，避免跨周陈旧数据无限驻留
     static let maxCachedSampleAge: TimeInterval = 7 * 86_400
-    static var cachedBinary: String?
+    static let negativeBinaryCacheTTL: TimeInterval = 60
+    static let loginNodeRetryInterval: TimeInterval = 300
+    private static let binaryCacheLock = NSLock()
+    private static var _cachedBinary: String?
+    private static var binaryMissingUntil = Date.distantPast
+    static var cachedBinary: String? {
+        get { binaryCacheLock.lock(); defer { binaryCacheLock.unlock() }; return _cachedBinary }
+        set { binaryCacheLock.lock(); defer { binaryCacheLock.unlock() }; _cachedBinary = newValue; if newValue != nil { binaryMissingUntil = .distantPast } }
+    }
     private static let nodePathLock = NSLock()
     private static var cachedLoginNodeDir: String?
-    private static var probedLoginNodeDir = false
+    private static var loginNodeProbeInFlight = false
+    private static var loginNodeNextRetryAt = Date.distantPast
+    /// 供测试注入自定义的登录 shell `node` 查找闭包；生产默认 `nil`（走 `loginShellWhich("node")`）
+    static var loginShellNodeLookup: (() -> String?)? {
+        get { nodePathLock.lock(); defer { nodePathLock.unlock() }; return _loginShellNodeLookup }
+        set { nodePathLock.lock(); defer { nodePathLock.unlock() }; _loginShellNodeLookup = newValue }
+    }
+    private static var _loginShellNodeLookup: (() -> String?)?
+
+    /// 供测试重置二进制与 node PATH 缓存
+    static func resetCacheForTesting() {
+        binaryCacheLock.lock()
+        _cachedBinary = nil
+        binaryMissingUntil = .distantPast
+        binaryCacheLock.unlock()
+        nodePathLock.lock()
+        cachedLoginNodeDir = nil
+        loginNodeProbeInFlight = false
+        loginNodeNextRetryAt = .distantPast
+        _loginShellNodeLookup = nil
+        nodePathLock.unlock()
+    }
 
     /// 参考 `steipete/CodexBar` 的 `PathBuilder.effectivePATH(purposes: [.rpc, .nodeTooling])`：
     /// macOS 通过访达 / `open` / 开机自启拉起 GUI 应用时，`PATH` 仅有 `/usr/bin:/bin:/usr/sbin:/sbin`，
-    /// 而 Homebrew / npm / nvm / volta / fnm / bun 安装的 `codex` 是 `#!/usr/bin/env node` 脚本；
+    /// 而 Homebrew / npm / nvm / volta / fnm / bun / asdf / mise / MacPorts 安装的 `codex` 是 `#!/usr/bin/env node` 脚本；
     /// 必须把 `binary` 所在目录及常见 Node / CLI 工具目录注入子进程 `PATH`，避免 `/usr/bin/env node` 报 `exit 127`。
+    /// - `allowLoginShellNodeLookup`：为 `true` 且常见目录均无 `node` 时，非阻塞在后台问登录 shell（绝不持锁等待，失败 5 分钟后可重试）；
+    ///   `AgyQuotaSource` 传 `false`，只做纯目录拼接，绝不触发登录 shell 查询。
     static func effectivePATH(forBinary binary: String?,
                               base: [String: String] = ProcessInfo.processInfo.environment,
-                              homeDir: String = FileManager.default.homeDirectoryForCurrentUser.path) -> String {
+                              homeDir: String = FileManager.default.homeDirectoryForCurrentUser.path,
+                              allowLoginShellNodeLookup: Bool = true,
+                              now: Date = Date()) -> String {
         let fm = FileManager.default
         var dirs: [String] = []
         func appendDir(_ raw: String?) {
@@ -71,9 +104,12 @@ enum CodexQuotaSource {
             "/opt/homebrew/sbin",
             "/usr/local/bin",
             "/usr/local/sbin",
+            "/opt/local/bin",
             "\(homeDir)/.volta/bin",
             "\(homeDir)/.bun/bin",
             "\(homeDir)/.local/bin",
+            "\(homeDir)/.asdf/shims",
+            "\(homeDir)/.local/share/mise/shims",
             "\(homeDir)/.fnm/aliases/default/bin",
             "\(homeDir)/Library/Application Support/fnm/aliases/default/bin"
         ]
@@ -81,14 +117,15 @@ enum CodexQuotaSource {
             appendDir(d)
         }
 
-        // 兼容 NVM 安装的 node（按版本号倒序取最新可用 bin 目录）
-        let nvmNodesDir = "\(homeDir)/.nvm/versions/node"
-        if let versions = try? fm.contentsOfDirectory(atPath: nvmNodesDir) {
-            for v in versions.sorted(by: { $0.compare($1, options: .numeric) == .orderedDescending }) {
-                let candidate = "\(nvmNodesDir)/\(v)/bin"
-                if fm.isExecutableFile(atPath: "\(candidate)/node") {
-                    appendDir(candidate)
-                    break
+        // 兼容 NVM / mise 安装的 node（按版本号倒序取最新可用 bin 目录）
+        for versionRoot in ["\(homeDir)/.nvm/versions/node", "\(homeDir)/.local/share/mise/installs/node"] {
+            if let versions = try? fm.contentsOfDirectory(atPath: versionRoot) {
+                for v in versions.sorted(by: { $0.compare($1, options: .numeric) == .orderedDescending }) {
+                    let candidate = "\(versionRoot)/\(v)/bin"
+                    if fm.isExecutableFile(atPath: "\(candidate)/node") {
+                        appendDir(candidate)
+                        break
+                    }
                 }
             }
         }
@@ -102,22 +139,43 @@ enum CodexQuotaSource {
             appendDir(sys)
         }
 
-        // 若上述目录均无 node 且非测试假二进制环境，向登录 shell 查一次 node 所在目录并缓存
-        let hasNodeInDirs = dirs.contains { fm.isExecutableFile(atPath: "\($0)/node") }
-        let isTestOverride = (base["QUOTUM_CODEX_BIN"]?.isEmpty == false) || (base["QUOTUM_TEST_DEFAULTS_SUITE"]?.isEmpty == false)
-        if !hasNodeInDirs && !isTestOverride {
+        // 若允许登录 shell 兜底且已知目录均无 node：仅读取已缓存目录，缺失时非阻塞后台探测（失败/超时后 5 分钟可重试，绝不持锁阻塞）
+        if allowLoginShellNodeLookup {
             nodePathLock.lock()
-            if !probedLoginNodeDir {
-                probedLoginNodeDir = true
-                if let nodeBin = loginShellWhich("node") {
-                    cachedLoginNodeDir = URL(fileURLWithPath: nodeBin).deletingLastPathComponent().path
-                }
+            let cachedDir = cachedLoginNodeDir
+            let customLookup = _loginShellNodeLookup
+            let hasNodeInDirs = dirs.contains { fm.isExecutableFile(atPath: "\($0)/node") }
+            let isTestOverride = (base["QUOTUM_CODEX_BIN"]?.isEmpty == false) || (base["QUOTUM_TEST_DEFAULTS_SUITE"]?.isEmpty == false)
+            let allowProbe = (customLookup != nil) || (!hasNodeInDirs && !isTestOverride)
+            let shouldSpawnProbe = (cachedDir == nil) && allowProbe && !loginNodeProbeInFlight && (now >= loginNodeNextRetryAt)
+            if shouldSpawnProbe {
+                loginNodeProbeInFlight = true
             }
-            let loginNodeDir = cachedLoginNodeDir
             nodePathLock.unlock()
-            if let loginNodeDir, !loginNodeDir.isEmpty {
-                dirs.removeAll { $0 == loginNodeDir }
-                dirs.insert(loginNodeDir, at: 0)
+
+            if let cachedDir, !cachedDir.isEmpty {
+                dirs.removeAll { $0 == cachedDir }
+                dirs.insert(cachedDir, at: 0)
+            }
+            if shouldSpawnProbe {
+                let probeStart = now
+                DispatchQueue.global(qos: .utility).async {
+                    let foundNode = customLookup != nil ? customLookup!() : loginShellWhich("node")
+                    let resolvedDir = foundNode.flatMap { raw -> String? in
+                        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard t.hasPrefix("/") else { return nil }
+                        return URL(fileURLWithPath: t).deletingLastPathComponent().path
+                    }
+                    nodePathLock.lock()
+                    loginNodeProbeInFlight = false
+                    if let resolvedDir, !resolvedDir.isEmpty {
+                        cachedLoginNodeDir = resolvedDir
+                        loginNodeNextRetryAt = .distantPast
+                    } else {
+                        loginNodeNextRetryAt = probeStart.addingTimeInterval(loginNodeRetryInterval)
+                    }
+                    nodePathLock.unlock()
+                }
             }
         }
 
@@ -171,7 +229,9 @@ enum CodexQuotaSource {
         return true
     }
 
-    /// 独立计算本机 `~/.codex/auth.json`（或 `CODEX_HOME/auth.json`）的内存加盐摘要（与 RPC `accountDigest` 严格分域，绝不混比）。
+    /// 仅解析本机 `~/.codex/auth.json`（或 `CODEX_HOME/auth.json`）中稳定的 `tokens.account_id` 字段并计算加盐摘要（B1 修复）：
+    /// - 不对整文件算指纹，避免 Codex 刷新 `access_token` / `last_refresh` 时误判换号清空缓存；
+    /// - 找不到该字段（文件不存在、钥匙串存储、API Key 登录或解析失败）一律返回 `nil`（表示“未知”，不视为退登）。
     static func authFileDigest(store: UserDefaults = defaults,
                                env: [String: String] = ProcessInfo.processInfo.environment) -> String? {
         guard isAuthFileCheckActive(env: env) else { return nil }
@@ -188,28 +248,50 @@ enum CodexQuotaSource {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: authURL.path),
               let size = (attrs[.size] as? NSNumber)?.intValue,
               size > 0, size <= 131_072,
-              let data = try? Data(contentsOf: authURL), !data.isEmpty else {
+              let data = try? Data(contentsOf: authURL), !data.isEmpty,
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let tokens = root["tokens"] as? [String: Any],
+              let rawAccountId = (tokens["account_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawAccountId.isEmpty else {
             return nil
         }
-        return saltedDigest(prefix: "codex-auth", bytes: [UInt8](data), store: store)
+        return saltedDigest(prefix: "codex-auth-acct", bytes: Array(rawAccountId.utf8), store: store)
     }
 
-    /// 找 codex 程序：测试覆盖 → 缓存 → PATH → Homebrew/usr-local 正式版 → 登录 shell → ChatGPT.app 内嵌兜底
-    static func findBinary() -> String? {
+    /// 找 codex 程序：测试覆盖 → 缓存 / 60 秒缺失负缓存 → PATH → Homebrew/usr-local 正式版 → 登录 shell → ChatGPT.app 内嵌兜底
+    static func findBinary(now: Date = Date(),
+                           env: [String: String] = ProcessInfo.processInfo.environment,
+                           shellLookup: (() -> String?)? = nil) -> String? {
         let fm = FileManager.default
-        let env = ProcessInfo.processInfo.environment
         if let o = env["QUOTUM_CODEX_BIN"] {
-            return fm.isExecutableFile(atPath: o) ? o : nil
+            let trimmed = o.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (!trimmed.isEmpty && fm.isExecutableFile(atPath: trimmed)) ? trimmed : nil
         }
-        if let c = cachedBinary, fm.isExecutableFile(atPath: c) { return c }
-        cachedBinary = nil
+        let cachedState: (path: String?, negCached: Bool) = {
+            binaryCacheLock.lock()
+            defer { binaryCacheLock.unlock() }
+            if let c = _cachedBinary, fm.isExecutableFile(atPath: c) { return (c, false) }
+            _cachedBinary = nil
+            return (nil, now < binaryMissingUntil)
+        }()
+        if let path = cachedState.path { return path }
+        if cachedState.negCached { return nil }
+
         let found = resolveBinary(
             env: env,
             homeDir: fm.homeDirectoryForCurrentUser.path,
             isExecutable: { fm.isExecutableFile(atPath: $0) },
-            shellLookup: { loginShellWhich("codex") }
+            shellLookup: shellLookup ?? { loginShellWhich("codex") }
         )
-        cachedBinary = found
+        binaryCacheLock.lock()
+        if let found {
+            _cachedBinary = found
+            binaryMissingUntil = .distantPast
+        } else {
+            _cachedBinary = nil
+            binaryMissingUntil = now.addingTimeInterval(negativeBinaryCacheTTL)
+        }
+        binaryCacheLock.unlock()
         return found
     }
 
@@ -407,6 +489,7 @@ enum CodexQuotaSource {
         }
         if let authDigest, !authDigest.isEmpty {
             payload["authDigest"] = authDigest
+            payload["authDigestVersion"] = 2
         }
         if let data = try? JSONSerialization.data(withJSONObject: payload) {
             store.set(data, forKey: cacheDefaultsKey)
@@ -423,7 +506,10 @@ enum CodexQuotaSource {
               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               strictPositiveInt(root["version"]) == 2 else { return ([:], [], nil, nil) }
         let cachedDigest = (root["accountDigest"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-        let cachedAuthDigest = (root["authDigest"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        // 兼容升级：仅识别带 `authDigestVersion == 2` 的稳定 account_id 指纹；旧版整文件指纹按未知（nil）处理，首次成功查询后平滑覆盖
+        let cachedAuthDigest: String? = (strictPositiveInt(root["authDigestVersion"]) == 2)
+            ? (root["authDigest"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            : nil
         let maxValidEpochSec = PowertoolsQuotaCache.maxValidEpochMs / 1000.0
         func decode(_ item: [String: Any]?) -> MenuQuotaReading? {
             guard let item,
@@ -490,25 +576,26 @@ enum CodexQuotaSource {
         loadCachedState(store: store, now: now).windows
     }
 
+    /// R1 修复：仅匹配明确的“需要登录”短语（杜绝单独 `auth`/`login`/`sign in` 在断网或刷新令牌失败时误清缓存）。
+    static func isExplicitAuthRequiredMessage(_ raw: String?) -> Bool {
+        guard let raw, !raw.isEmpty else { return false }
+        let low = raw.lowercased()
+        if low.contains("authentication required")
+            || low.contains("not logged in")
+            || low.contains("login required")
+            || low.contains("unauthorized")
+            || low.contains("unauthenticated") {
+            return true
+        }
+        return low.range(of: #"\b401\b"#, options: .regularExpression) != nil
+    }
+
     /// 仅在内存中将错误与子进程 stderr 归纳为固定白名单错误枚举，绝不透传或落盘任何原始文本。
+    /// R1 修复：分类顺序严格为 超时 → 断网 → 明确需要登录 → 其他，防止“刷新令牌时断网/超时”被误判为退登。
     static func classifyErrorCategory(error: String?,
                                       stderr: String = "",
                                       exitCode: Int32? = nil) -> SubprocessErrorCategory {
         let low = ((error ?? "") + " " + stderr).lowercased()
-        if low.contains("method not found") || low.contains("not supported") || low.contains("unsupported") {
-            return .codexMethodUnsupported
-        }
-        if low.contains("没找到 codex") {
-            return .codexBinaryMissing
-        }
-        if low.contains("enoent") || low.contains("no such file") || low.contains("command not found") {
-            return (exitCode != nil) ? .processLaunchFailed : .codexBinaryMissing
-        }
-        if low.contains("authentication") || low.contains("unauthenticated") || low.contains("unauthorized")
-            || low.contains("not logged in") || low.contains("login required") || low.contains("sign in")
-            || low.contains("signin") || low.contains("login") || low.contains("401") || low.contains("auth") {
-            return .codexAuthRequired
-        }
         if low.contains("超时") || low.contains("timeout") || low.contains("timed out")
             || low.contains("etimedout") || low.contains("deadline") {
             return .processTimeout
@@ -523,6 +610,18 @@ enum CodexQuotaSource {
             || low.contains("fetch failed") || low.contains("no internet")
             || low.contains("tls") || low.contains("ssl") {
             return .codexOffline
+        }
+        if isExplicitAuthRequiredMessage(low) {
+            return .codexAuthRequired
+        }
+        if low.contains("method not found") || low.contains("not supported") || low.contains("unsupported") {
+            return .codexMethodUnsupported
+        }
+        if low.contains("没找到 codex") {
+            return .codexBinaryMissing
+        }
+        if low.contains("enoent") || low.contains("no such file") || low.contains("command not found") {
+            return (exitCode != nil) ? .processLaunchFailed : .codexBinaryMissing
         }
         if low.contains("没给额度") || low.contains("empty_windows") {
             return .codexEmptyWindows
@@ -584,20 +683,41 @@ enum CodexQuotaSource {
         return resolved
     }
 
+    struct LiveQueryResult {
+        let rateLimits: [String: Any]?
+        let accountId: String?
+        let error: String?
+        let errorCategory: SubprocessErrorCategory?
+        /// 仅当 JSON-RPC 错误消息本身明确返回“需要登录”时为 `true`（仅 stderr 命中时为 `false`，用于保护缓存不被误清）
+        let rpcAuthRequired: Bool
+        let exitCode: Int32?
+        let durationMs: Int
+    }
+
     /// 问一次额度。done 在后台线程调用且只调一次：(rateLimits, error, 毫秒)
     static func queryLive(binary: String, timeout: TimeInterval = 15, done: @escaping ([String: Any]?, String?, Int) -> Void) {
-        queryLiveDetailed(binary: binary, timeout: timeout) { rl, _, err, _, _, ms in
-            done(rl, err, ms)
+        queryLiveResult(binary: binary, timeout: timeout) { res in
+            done(res.rateLimits, res.error, res.durationMs)
         }
     }
 
-    /// 带纯白名单错误分类与非敏感账号摘要的查询入口：
-    /// - B5 修复：仅在 `p.run()` 真正成功（`processLaunched == true`）后才访问 `p.isRunning` / `p.terminationStatus`；
-    /// - R4 修复：所有 stdin 写入与关闭均在 `lock` 内串行执行，杜绝与超时关闭发生 fd 竞态；
-    /// - R5 修复：stdout 缓冲区严格限制 `maxOutputBytes` 上限。
+    /// 兼容原有 6 参数回调签名
     static func queryLiveDetailed(binary: String,
                                   timeout: TimeInterval = 15,
                                   done: @escaping ([String: Any]?, String?, String?, SubprocessErrorCategory?, Int32?, Int) -> Void) {
+        queryLiveResult(binary: binary, timeout: timeout) { res in
+            done(res.rateLimits, res.accountId, res.error, res.errorCategory, res.exitCode, res.durationMs)
+        }
+    }
+
+    /// 带纯白名单错误分类、RPC 明确退登标志与非敏感账号摘要的完整查询入口：
+    /// - B5 修复：仅在 `p.run()` 真正成功（`processLaunched == true`）后才访问 `p.isRunning` / `p.terminationStatus`；
+    /// - R1 修复：区分 JSON-RPC 错误消息与仅 stderr 噪声，只有前者明确命中退登才置 `rpcAuthRequired = true`；
+    /// - R4 修复：所有 stdin 写入与关闭均在 `lock` 内串行执行，杜绝与超时关闭发生 fd 竞态；
+    /// - R5 修复：stdout 缓冲区严格限制 `maxOutputBytes` 上限。
+    static func queryLiveResult(binary: String,
+                                timeout: TimeInterval = 15,
+                                done: @escaping (LiveQueryResult) -> Void) {
         let started = Date()
         let p = Process()
         p.executableURL = URL(fileURLWithPath: binary)
@@ -620,7 +740,7 @@ enum CodexQuotaSource {
             try? inPipe.fileHandleForWriting.write(contentsOf: d + Data([0x0A]))
         }
 
-        func finish(_ rl: [String: Any]?, _ rawAccountId: String?, _ err: String?) {
+        func finish(_ rl: [String: Any]?, _ rawAccountId: String?, _ err: String?, fromRpcError: Bool = false) {
             lock.lock()
             guard !finished else { lock.unlock(); return }
             finished = true
@@ -644,8 +764,20 @@ enum CodexQuotaSource {
             let category: SubprocessErrorCategory? = (rl == nil)
                 ? classifyErrorCategory(error: err, stderr: rawErrText, exitCode: exitCode)
                 : nil
+            let rpcAuthRequired = (rl == nil)
+                && fromRpcError
+                && (category == .codexAuthRequired)
+                && isExplicitAuthRequiredMessage(err)
             let ms = Int(Date().timeIntervalSince(started) * 1000)
-            done(rl, rawAccountId, err, category, exitCode, ms)
+            done(LiveQueryResult(
+                rateLimits: rl,
+                accountId: rawAccountId,
+                error: err,
+                errorCategory: category,
+                rpcAuthRequired: rpcAuthRequired,
+                exitCode: exitCode,
+                durationMs: ms
+            ))
         }
         errPipe.fileHandleForReading.readabilityHandler = { h in
             let chunk = h.availableData
@@ -694,12 +826,15 @@ enum CodexQuotaSource {
             }
             lock.unlock()
             if let initErrorMsg {
-                finish(nil, nil, initErrorMsg)
+                finish(nil, nil, initErrorMsg, fromRpcError: true)
                 return
             }
             if let line = matchedLine,
                let msg = try? JSONSerialization.jsonObject(with: line) as? [String: Any] {
-                if let e = msg["error"] as? [String: Any] { finish(nil, nil, e["message"] as? String ?? "Codex 服务返回错误"); return }
+                if let e = msg["error"] as? [String: Any] {
+                    finish(nil, nil, e["message"] as? String ?? "Codex 服务返回错误", fromRpcError: true)
+                    return
+                }
                 let r = msg["result"] as? [String: Any]
                 let acctObj = r?["account"] as? [String: Any]
                 let acctId = (r?["accountId"] as? String)

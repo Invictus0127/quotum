@@ -20,6 +20,9 @@ final class App: NSObject, NSApplicationDelegate {
     var gptSyncState: GptSyncState = .idle
     var codexLiveAt = Date.distantPast
     var codexBusyAt: Date?
+    var codexNextRetryAt = Date.distantPast
+    var codexConsecutiveFailures = 0
+    var codexLastFailureCategory: SubprocessErrorCategory?
     var codexActiveInFlightGen: UInt64?
     var codexInFlight: Bool {
         get { codexActiveInFlightGen != nil }
