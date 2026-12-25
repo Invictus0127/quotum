@@ -205,7 +205,7 @@ struct StatusMenuTest {
         precondition(app.enabledQuotaWindows() == [.codexFiveHour, .codexWeekly])
         preferences(gemini: false, claude: false, codex: false)
         precondition(app.enabledQuotaWindows().isEmpty)
-        print("PASS all pure-native menu bar, GPT Sub2/Codex, preferences, parser validation, popover states, and bounded CLI lifecycle tests")
+        print("PASS all pure-native menu bar, local Codex, Antigravity, preferences, popover layout, and bounded CLI lifecycle tests")
     }
 
     @MainActor
@@ -604,32 +604,8 @@ struct StatusMenuTest {
         precondition(MenuQuotaWindow.geminiWeekly.isEnabled(in: store))
         precondition(!MenuQuotaWindow.claudeWeekly.isEnabled(in: store))
 
-        // 2. GPT 来源模式选择：auto / sub2 / codex 解析校验
-        precondition(App.resolveGptChannel(in: store) == .codex) // auto + 未填 host -> 本机 Codex
-
+        // 2. 极简原生偏好设置窗口单例复用与平台开关同步（已彻底移除 Sub2API 远端配置）
         let app = App()
-        // 非法配置必须被拒绝，返回人话错误
-        precondition(app.saveGptPreferences(mode: .auto, hostInput: "-oProxyCommand=id", portInput: "", userInput: "", store: store, triggerRefresh: false) != nil)
-        precondition(app.saveGptPreferences(mode: .auto, hostInput: "vps-alias", portInput: "99999", userInput: "", store: store, triggerRefresh: false) != nil)
-        precondition(app.saveGptPreferences(mode: .auto, hostInput: "vps-alias", portInput: "", userInput: "-root", store: store, triggerRefresh: false) != nil)
-
-        // 合法别名 + 留空端口/用户：auto 走 sub2 且 port/user 为 nil（尊重 ~/.ssh/config）
-        precondition(app.saveGptPreferences(mode: .auto, hostInput: "vps-alias", portInput: "", userInput: "", store: store, triggerRefresh: false) == nil)
-        precondition(App.resolveGptChannel(in: store) == .sub2(host: "vps-alias", port: nil, user: nil))
-
-        // 切到 codex 模式：即使保留了 sub2QuotaHost，也严格走本机 Codex
-        precondition(app.saveGptPreferences(mode: .codex, hostInput: "vps-alias", portInput: "2222", userInput: "ops", store: store, triggerRefresh: false) == nil)
-        precondition(App.resolveGptChannel(in: store) == .codex)
-
-        // 切到 sub2 模式且清空 host：返回 .sub2MissingHost，不静默回退
-        precondition(app.saveGptPreferences(mode: .sub2, hostInput: "", portInput: "", userInput: "", store: store, triggerRefresh: false) == nil)
-        precondition(App.resolveGptChannel(in: store) == .sub2MissingHost)
-
-        // 切回 sub2 + 显式端口与用户
-        precondition(app.saveGptPreferences(mode: .sub2, hostInput: "relay.example.test", portInput: "2222", userInput: "ops", store: store, triggerRefresh: false) == nil)
-        precondition(App.resolveGptChannel(in: store) == .sub2(host: "relay.example.test", port: 2222, user: "ops"))
-
-        // 3. 原生偏好设置窗口单例复用：连续打开不重复创建
         app.openPreferences()
         let firstController = app.preferencesController
         let firstWindow = firstController?.window
@@ -1383,34 +1359,25 @@ struct StatusMenuTest {
         SingleInstanceLock.unlockFD(thirdFD)
         Darwin.close(thirdFD)
 
-        // GPT 5 小时 + 本周双窗同步（Sub2 + 本地 Codex + 单窗过期清理）
-        let gptTestHost = "127.0.0.1"
+        // GPT 5 小时 + 本周双窗同步（仅本机 Codex + 单窗过期自动回满待确认）
         let tGpt = Date()
-        defaults.setVolatileDomain(["agyQuota": true, "gptQuota": true, "userHidden": true, "sub2QuotaHost": gptTestHost],
+        defaults.setVolatileDomain(["agyQuota": true, "gptQuota": true, "userHidden": true],
                                    forName: UserDefaults.argumentDomain)
-        defer {
-            defaults.removeObject(forKey: "sub2FiveHourVerified." + gptTestHost)
-            defaults.removeObject(forKey: "sub2WeeklyVerified." + gptTestHost)
-        }
         let gptApp = App()
-        let sub2Snap = Sub2QuotaSnapshot(
-            fiveHour: Sub2WeeklyQuota(row: "100|\(tGpt.timeIntervalSince1970 - 30)|\(tGpt.timeIntervalSince1970 + 3600)")!,
-            weekly: Sub2WeeklyQuota(row: "16|\(tGpt.timeIntervalSince1970 - 30)|\(tGpt.timeIntervalSince1970 + 500000)")!
-        )
-        gptApp.applySub2Quota(sub2Snap, host: gptTestHost, gen: gptApp.codexRequestGen, now: tGpt)
+        gptApp.applyCodex(rateLimits: [
+            "primary": ["windowDurationMins": 300, "usedPercent": 100, "resetsAt": tGpt.timeIntervalSince1970 + 3600],
+            "secondary": ["windowDurationMins": 10080, "usedPercent": 16, "resetsAt": tGpt.timeIntervalSince1970 + 500000]
+        ], error: nil, ms: 40, now: tGpt)
         precondition(MenuQuotaWindow.codexFiveHour.percent(for: gptApp.menuQuotaReadings[.codexFiveHour], now: tGpt) == 0)
         precondition(MenuQuotaWindow.codexWeekly.percent(for: gptApp.menuQuotaReadings[.codexWeekly], now: tGpt) == 84)
-        // 仅 5 小时过了重置时刻：5 小时回满为 100%，本周保留 84%
+        // 仅 5 小时过了重置时刻：5 小时回满为 100%（stale 待确认），本周保留 84%
         gptApp.purgeExpiredQuotaDisplay(now: tGpt.addingTimeInterval(3605))
         precondition(MenuQuotaWindow.codexFiveHour.percent(for: gptApp.menuQuotaReadings[.codexFiveHour], now: tGpt.addingTimeInterval(3605)) == 100)
         precondition(MenuQuotaWindow.codexWeekly.percent(for: gptApp.menuQuotaReadings[.codexWeekly], now: tGpt.addingTimeInterval(3605)) == 84)
-        // 本地 Codex 模式同步 5 小时（300m）与本周（10080m）
-        defaults.setVolatileDomain(["agyQuota": true, "gptQuota": true, "userHidden": true],
-                                   forName: UserDefaults.argumentDomain)
         gptApp.applyCodex(rateLimits: [
             "primary": ["windowDurationMins": 300, "usedPercent": 35, "resetsAt": tGpt.timeIntervalSince1970 + 7200],
             "secondary": ["windowDurationMins": 10080, "usedPercent": 20, "resetsAt": tGpt.timeIntervalSince1970 + 500000]
-        ], error: nil, ms: 120)
+        ], error: nil, ms: 120, now: tGpt)
         precondition(MenuQuotaWindow.codexFiveHour.percent(for: gptApp.menuQuotaReadings[.codexFiveHour], now: tGpt) == 65)
         precondition(MenuQuotaWindow.codexWeekly.percent(for: gptApp.menuQuotaReadings[.codexWeekly], now: tGpt) == 80)
 
@@ -1582,25 +1549,6 @@ struct StatusMenuTest {
                           now: dNow)
         precondition(logApp.gptSyncState == .failed("需先登录本机 Codex"))
 
-        // 同时触发 Sub2 失败结构化日志
-        defaults.setVolatileDomain(["agyQuota": false, "gptQuota": true, "gptQuotaSourceMode": "sub2", "sub2QuotaHost": "secret-host.internal"],
-                                   forName: UserDefaults.argumentDomain)
-        let sub2FailCat = Sub2WeeklyQuota.classifyErrorCategory(
-            error: nil,
-            exitCode: 255,
-            stderr: #"{"access_token":"tok_json_secret_999"} Authorization: Basic dXNlcjpwYXNzMTIz Cookie: sid=aaa_secret; csrf=bbb_secret Permission denied (publickey)"#,
-            stdoutEmpty: true
-        )
-        precondition(sub2FailCat == .sshAuthFailed)
-        logApp.applySub2QuotaResult(
-            Sub2FetchResult(snapshot: nil, errorKind: .authFailed, errorCategory: sub2FailCat, exitCode: 255, durationMs: 88),
-            host: "secret-host.internal",
-            port: nil,
-            user: nil,
-            gen: logApp.codexRequestGen,
-            now: dNow
-        )
-
         App.logQueue.sync {}
         let loggedContent = (try? String(contentsOf: logFile, encoding: .utf8)) ?? ""
         for forbidden in [
@@ -1614,8 +1562,6 @@ struct StatusMenuTest {
         }
         precondition(loggedContent.contains("[codex] status=failed category=codex_auth_required"),
                      "expected whitelist codex structured log, got:\n\(loggedContent)")
-        precondition(loggedContent.contains("[sub2] status=failed category=ssh_auth_failed exit=255 ms=88"),
-                     "expected whitelist sub2 structured log, got:\n\(loggedContent)")
 
         // 4. Blocker 1（二审收严）：本机 Codex 固定标签严格精确匹配 300 / 10080 分钟；其余一切时长（240/360/9900/10260/60/1440/20160）全部归入 others 按真实时长渲染
         precondition(MenuQuotaWindow.formatDurationLabel(minutes: 60) == "1 小时")
@@ -1807,78 +1753,9 @@ struct StatusMenuTest {
     static func checkFirstAuditBlockersAndRisks() {
         let now = Date()
 
-        // === Blocker 2：远端目标缓存键完整连接身份隔离 + 仅 user==nil && port==nil 允许兼容历史旧键 ===
-        precondition(App.sub2CacheScope(host: "MyVPS.Example", port: nil, user: nil) == "@myvps.example:ssh-config")
-        precondition(App.sub2CacheScope(host: "MyVPS.Example", port: 2222, user: nil) == "@myvps.example:2222")
-        precondition(App.sub2CacheScope(host: "MyVPS.Example", port: nil, user: "ops") == "ops@myvps.example:ssh-config")
-        precondition(App.sub2CacheScope(host: "MyVPS.Example", port: 2222, user: "ops") == "ops@myvps.example:2222")
-
-        let legacyHost = "legacy-box.test"
-        let isoSuite = "io.github.quotum.test.sub2scope.\(UUID().uuidString)"
-        guard let isoStore = UserDefaults(suiteName: isoSuite) else {
-            fatalError("failed to create isolated isoStore: \(isoSuite)")
-        }
-        defer { isoStore.removePersistentDomain(forName: isoSuite) }
-        isoStore.set(true, forKey: "gptQuota")
-        isoStore.set("sub2", forKey: "gptQuotaSourceMode")
-        isoStore.set(legacyHost, forKey: "sub2QuotaHost")
-        let legacySample = Sub2WeeklyQuota(row: "30|\(now.timeIntervalSince1970 - 60)|\(now.timeIntervalSince1970 + 7200)")!
-        isoStore.set(legacySample.cacheRow, forKey: "sub2FiveHourVerified." + legacyHost)
-        isoStore.set(legacySample.cacheRow, forKey: "sub2WeeklyVerified." + legacyHost)
-
-        // (host, nil, nil) 允许一次性回退兼容读取历史旧键
-        let appLegacy = App()
-        defaults.setVolatileDomain(["gptQuota": true], forName: UserDefaults.argumentDomain)
-        appLegacy.restoreCachedGptQuota(now: now, store: isoStore)
-        precondition(MenuQuotaWindow.codexWeekly.percent(for: appLegacy.menuQuotaReadings[.codexWeekly], now: now) == 70)
-
-        // 显式指定 port 时绝不回读仅含 <host> 的旧键
-        isoStore.set("2222", forKey: "sub2QuotaPort")
-        let appWithPort = App()
-        appWithPort.restoreCachedGptQuota(now: now, store: isoStore)
-        precondition(appWithPort.menuQuotaReadings[.codexFiveHour] == nil && appWithPort.menuQuotaReadings[.codexWeekly] == nil,
-                     "explicit port must NEVER read host-only legacy cache")
-
-        // 显式指定 user 时绝不回读仅含 <host> 的旧键
-        isoStore.removeObject(forKey: "sub2QuotaPort")
-        isoStore.set("alice", forKey: "sub2QuotaUser")
-        let appWithUser = App()
-        appWithUser.restoreCachedGptQuota(now: now, store: isoStore)
-        precondition(appWithUser.menuQuotaReadings[.codexFiveHour] == nil && appWithUser.menuQuotaReadings[.codexWeekly] == nil,
-                     "explicit user must NEVER read host-only legacy cache")
-
-        // 同主机不同 user 完全隔离，且 user 不匹配的回调被拒绝
-        let snapAlice = Sub2QuotaSnapshot(
-            fiveHour: Sub2WeeklyQuota(row: "20|\(now.timeIntervalSince1970 - 30)|\(now.timeIntervalSince1970 + 3600)")!,
-            weekly: Sub2WeeklyQuota(row: "10|\(now.timeIntervalSince1970 - 30)|\(now.timeIntervalSince1970 + 500000)")!
-        )
-        defaults.setVolatileDomain([
-            "gptQuota": true, "gptQuotaSourceMode": "sub2",
-            "sub2QuotaHost": "multi-user.test", "sub2QuotaPort": "2200", "sub2QuotaUser": "alice"
-        ], forName: UserDefaults.argumentDomain)
-        let appUserIso = App()
-        appUserIso.applySub2QuotaResult(
-            Sub2FetchResult(snapshot: snapAlice, errorKind: nil),
-            host: "multi-user.test", port: 2200, user: "alice", gen: appUserIso.codexRequestGen, now: now
-        )
-        precondition(MenuQuotaWindow.codexWeekly.percent(for: appUserIso.menuQuotaReadings[.codexWeekly], now: now) == 90)
-        // 切到 bob：绝不串读 alice 的缓存，且延迟到达的 alice 回调被拒收
-        defaults.setVolatileDomain([
-            "gptQuota": true, "gptQuotaSourceMode": "sub2",
-            "sub2QuotaHost": "multi-user.test", "sub2QuotaPort": "2200", "sub2QuotaUser": "bob"
-        ], forName: UserDefaults.argumentDomain)
-        let appBob = App()
-        appBob.restoreCachedGptQuota(now: now)
-        precondition(appBob.menuQuotaReadings[.codexWeekly] == nil, "bob must not read alice's cached quota")
-        appBob.applySub2QuotaResult(
-            Sub2FetchResult(snapshot: snapAlice, errorKind: nil),
-            host: "multi-user.test", port: 2200, user: "alice", gen: appBob.codexRequestGen, now: now
-        )
-        precondition(appBob.menuQuotaReadings[.codexWeekly] == nil, "callback for alice must be rejected when active user is bob")
-
         // === Risk 1：先验代次再释放 inFlight / 消费 pending；Gemini & Claude 单关不互吞；GPT 快关快开真实补查 ===
-        // 1a. 旧代次 Sub2/Codex 回调晚到，绝不得提前清空新一代请求的 codexInFlight
-        defaults.setVolatileDomain(["agyQuota": false, "gptQuota": true, "gptQuotaSourceMode": "codex"],
+        // 1a. 旧代次 Codex 回调晚到，绝不得提前清空新一代请求的 codexInFlight
+        defaults.setVolatileDomain(["agyQuota": false, "gptQuota": true],
                                    forName: UserDefaults.argumentDomain)
         let genApp = App()
         genApp.codexRequestGen = 10
@@ -1950,7 +1827,7 @@ struct StatusMenuTest {
                 CodexQuotaSource.cachedBinary = nil
             }
             CodexQuotaSource.cachedBinary = nil
-            defaults.setVolatileDomain(["agyQuota": false, "gptQuotaSourceMode": "codex"], forName: UserDefaults.argumentDomain)
+            defaults.setVolatileDomain(["agyQuota": false], forName: UserDefaults.argumentDomain)
             defaults.set(true, forKey: "gptQuota")
             let toggleGptApp = App()
             toggleGptApp.codexRequestGen = 50
@@ -1991,31 +1868,18 @@ struct StatusMenuTest {
         defaults.set(true, forKey: "geminiQuota")
         defaults.set(true, forKey: "claudeQuota")
         defaults.set(false, forKey: "gptQuota")
-        defaults.set("auto", forKey: "gptQuotaSourceMode")
-        defaults.removeObject(forKey: "sub2QuotaHost")
-        defaults.removeObject(forKey: "sub2QuotaPort")
-        defaults.removeObject(forKey: "sub2QuotaUser")
 
         let prefApp = App()
         let prefCtrl = PreferencesWindowController(app: prefApp)
         prefApp.preferencesController = prefCtrl
-        // 用户输入草稿但未点保存
-        prefCtrl.sourcePopup.selectItem(at: GptSourceMode.allCases.firstIndex(of: .sub2)!)
-        prefCtrl.hostField.stringValue = "draft-vps.example"
-        prefCtrl.portField.stringValue = "2222"
-        prefCtrl.userField.stringValue = "deploy"
-        // 切换平台开关不得清空未保存草稿或模式选择
+        precondition(prefCtrl.geminiCheckbox.state == .on)
+        precondition(prefCtrl.claudeCheckbox.state == .on)
+        precondition(prefCtrl.gptCheckbox.state == .off)
         prefApp.setGPTQuota(true)
+        precondition(prefCtrl.gptCheckbox.state == .on)
         prefApp.setGPTQuota(false)
         prefApp.setGeminiQuota(false)
-        precondition(prefCtrl.hostField.stringValue == "draft-vps.example", "toggling platform must NOT wipe host draft")
-        precondition(prefCtrl.portField.stringValue == "2222", "toggling platform must NOT wipe port draft")
-        precondition(prefCtrl.userField.stringValue == "deploy", "toggling platform must NOT wipe user draft")
-        precondition(prefCtrl.sourcePopup.indexOfSelectedItem == GptSourceMode.allCases.firstIndex(of: .sub2)!)
-        // GPT 关闭状态下保存：仅提示「已保存」，不显示「正在刷新…」
-        prefCtrl.saveAndRefreshTapped()
-        precondition(prefCtrl.statusLabel.stringValue == "已保存",
-                     "saving while GPT is OFF must show '已保存', got: \(prefCtrl.statusLabel.stringValue)")
+        precondition(prefCtrl.geminiCheckbox.state == .off && prefCtrl.gptCheckbox.state == .off)
 
         // === Risk 3：过期推算满额不篡改 sampledAt 且诚实提示 + Codex 空窗口判错 ===
         let tz = TimeZone(secondsFromGMT: 8 * 3600)!
@@ -2363,7 +2227,6 @@ struct StatusMenuTest {
         // restoreCachedGptQuota 集成验证：损坏小数时长 v2 缓存不进入状态栏周百分比
         fracStore.set(badFracV2Json, forKey: CodexQuotaSource.cacheDefaultsKey)
         fracStore.set(true, forKey: "gptQuota")
-        fracStore.set("codex", forKey: "gptQuotaSourceMode")
         let restoreFracApp = App()
         restoreFracApp.restoreCachedGptQuota(now: now, store: fracStore)
         precondition(restoreFracApp.menuQuotaReadings[.codexFiveHour] == nil)
@@ -2371,128 +2234,11 @@ struct StatusMenuTest {
         let restoreBarItems = MenuQuotaWindow.statusBarItems(readings: restoreFracApp.menuQuotaReadings, enabled: [.codexFiveHour, .codexWeekly], now: now)
         precondition(restoreBarItems.first(where: { $0.provider == .gpt })?.percent == nil)
 
-        // === 2. R3：Sub2 同连接换账号隔离双窗缓存（单窗切号清旧另一侧 + 同号单窗保留另一侧正反对照） ===
-        let sub2Host = "sub2-r3-isolation.example"
-        let sub2Scope = App.sub2CacheScope(host: sub2Host, port: nil, user: nil)
-        let fiveKey = "sub2FiveHourVerified." + sub2Scope
-        let weekKey = "sub2WeeklyVerified." + sub2Scope
-        let accountKey = "sub2AccountId." + sub2Scope
-        let legacyFiveKey = "sub2FiveHourVerified." + sub2Host
-        let legacyWeekKey = "sub2WeeklyVerified." + sub2Host
-        defer {
-            defaults.removeObject(forKey: fiveKey)
-            defaults.removeObject(forKey: weekKey)
-            defaults.removeObject(forKey: accountKey)
-            defaults.removeObject(forKey: legacyFiveKey)
-            defaults.removeObject(forKey: legacyWeekKey)
-            defaults.removeObject(forKey: "sub2QuotaHost")
-            defaults.removeObject(forKey: "sub2QuotaPort")
-            defaults.removeObject(forKey: "sub2QuotaUser")
-        }
-        defaults.removeObject(forKey: fiveKey)
-        defaults.removeObject(forKey: weekKey)
-        defaults.removeObject(forKey: accountKey)
-        defaults.removeObject(forKey: legacyFiveKey)
-        defaults.removeObject(forKey: legacyWeekKey)
-        defaults.setVolatileDomain(["agyQuota": false, "gptQuota": true, "gptQuotaSourceMode": "sub2"],
-                                   forName: UserDefaults.argumentDomain)
-        defaults.set(sub2Host, forKey: "sub2QuotaHost")
-        defaults.removeObject(forKey: "sub2QuotaPort")
-        defaults.removeObject(forKey: "sub2QuotaUser")
-
-        let t0 = now.addingTimeInterval(-120).timeIntervalSince1970
-        let t1 = now.addingTimeInterval(-60).timeIntervalSince1970
-        let t2 = now.addingTimeInterval(-30).timeIntervalSince1970
-        let r5 = now.addingTimeInterval(3600).timeIntervalSince1970
-        let r7 = now.addingTimeInterval(86400).timeIntervalSince1970
-
-        let sub2App = App()
-        // 2a. 账号 101 首次同步双窗（5h 用 20% 剩 80%，7d 用 40% 剩 60%）
-        let acct101Both = Sub2QuotaSnapshot(
-            fiveHour: Sub2WeeklyQuota(row: "20|\(t0)|\(r5)")!,
-            weekly: Sub2WeeklyQuota(row: "40|\(t0)|\(r7)")!,
-            accountId: "101"
-        )
-        sub2App.applySub2QuotaResult(
-            Sub2FetchResult(snapshot: acct101Both, errorKind: nil),
-            host: sub2Host, port: nil, user: nil, gen: sub2App.codexRequestGen, now: now
-        )
-        precondition(sub2App.sub2ActiveAccountId[sub2Scope] == "101")
-        precondition(defaults.string(forKey: accountKey) == "101")
-        precondition(MenuQuotaWindow.codexFiveHour.percent(for: sub2App.menuQuotaReadings[.codexFiveHour], now: now) == 80)
-        precondition(MenuQuotaWindow.codexWeekly.percent(for: sub2App.menuQuotaReadings[.codexWeekly], now: now) == 60)
-
-        // 2b. 反对照（同账号 101 单窗返回，仅返回 7d 用 45% 剩 55%，缺失 5h）：保留同账号 101 的 5h 旧缓存（标 stale），不清空！
-        let acct101WeekOnly = Sub2QuotaSnapshot(
-            fiveHour: nil,
-            weekly: Sub2WeeklyQuota(row: "45|\(t1)|\(r7)")!,
-            accountId: "101"
-        )
-        sub2App.applySub2QuotaResult(
-            Sub2FetchResult(snapshot: acct101WeekOnly, errorKind: nil),
-            host: sub2Host, port: nil, user: nil, gen: sub2App.codexRequestGen, now: now
-        )
-        precondition(sub2App.sub2ActiveAccountId[sub2Scope] == "101")
-        precondition(MenuQuotaWindow.codexFiveHour.percent(for: sub2App.menuQuotaReadings[.codexFiveHour], now: now) == 80,
-                     "same account single-window update must keep its own cached 5h window")
-        precondition(sub2App.menuQuotaReadings[.codexFiveHour]?.stale == true)
-        precondition(MenuQuotaWindow.codexWeekly.percent(for: sub2App.menuQuotaReadings[.codexWeekly], now: now) == 55)
-        precondition(sub2App.menuQuotaReadings[.codexWeekly]?.stale == false)
-
-        // 预先种一个旧版无账号 legacy 5h 键，验证切号与重启后绝不会把旧键复活混拼到新账号
-        defaults.set("20|\(t0)|\(r5)", forKey: legacyFiveKey)
-
-        // 2c. 正对照（同连接切换到账号 202，仅返回 7d 用 10% 剩 90%，缺失 5h）：必须清空账号 101 遗留的 5h 缓存与内存读数！
-        let acct202WeekOnly = Sub2QuotaSnapshot(
-            fiveHour: nil,
-            weekly: Sub2WeeklyQuota(row: "10|\(t2)|\(r7)")!,
-            accountId: "202"
-        )
-        sub2App.applySub2QuotaResult(
-            Sub2FetchResult(snapshot: acct202WeekOnly, errorKind: nil),
-            host: sub2Host, port: nil, user: nil, gen: sub2App.codexRequestGen, now: now
-        )
-        precondition(sub2App.sub2ActiveAccountId[sub2Scope] == "202")
-        precondition(defaults.string(forKey: accountKey) == "202")
-        precondition(defaults.string(forKey: fiveKey) == nil, "switching account must clear previous account's 5h cache")
-        precondition(sub2App.menuQuotaReadings[.codexFiveHour] == nil,
-                     "switching to account 202 (7d-only) must clear account 101's 5h in-memory reading")
-        precondition(MenuQuotaWindow.codexWeekly.percent(for: sub2App.menuQuotaReadings[.codexWeekly], now: now) == 90)
-        precondition(sub2App.menuQuotaReadings[.codexWeekly]?.stale == false)
-        precondition(sub2App.gptSyncState == .ok)
-
-        // 2d. 模拟重启恢复（restoreCachedGptQuota）：仅有账号 202 的 7d，绝不从 legacyFiveKey 复活账号 101 的 5h
-        let restartedSub2App = App()
-        restartedSub2App.restoreCachedGptQuota(now: now, store: defaults)
-        precondition(restartedSub2App.sub2ActiveAccountId[sub2Scope] == "202")
-        precondition(restartedSub2App.menuQuotaReadings[.codexFiveHour] == nil,
-                     "restarted app must NOT resurrect unattributed legacy 5h cache when accountId is recorded")
-        precondition(MenuQuotaWindow.codexWeekly.percent(for: restartedSub2App.menuQuotaReadings[.codexWeekly], now: now) == 90)
-
-        // 2e. 反向切号对照：从账号 202（有 7d）切到账号 303（仅返回 5h 用 30% 剩 70%，缺失 7d）-> 清空账号 202 的 7d！
-        let acct303FiveOnly = Sub2QuotaSnapshot(
-            fiveHour: Sub2WeeklyQuota(row: "30|\(t2)|\(r5)")!,
-            weekly: nil,
-            accountId: "303"
-        )
-        restartedSub2App.applySub2QuotaResult(
-            Sub2FetchResult(snapshot: acct303FiveOnly, errorKind: nil),
-            host: sub2Host, port: nil, user: nil, gen: restartedSub2App.codexRequestGen, now: now
-        )
-        precondition(restartedSub2App.sub2ActiveAccountId[sub2Scope] == "303")
-        precondition(defaults.string(forKey: weekKey) == nil, "switching to 5h-only account 303 must clear account 202's 7d cache")
-        precondition(restartedSub2App.menuQuotaReadings[.codexWeekly] == nil,
-                     "switching to 5h-only account 303 must clear account 202's 7d in-memory reading")
-        precondition(MenuQuotaWindow.codexFiveHour.percent(for: restartedSub2App.menuQuotaReadings[.codexFiveHour], now: now) == 70)
-
-        checkFourthAuditPrecisionAndAnonymousSub2()
+        checkFourthAuditAndCodexBarParity()
     }
 
-    /// 四审 2 项窄边界风险专项回归测试：
-    /// 1. strictPositiveInt 高精度十进制小数（10080.0000000000000001 / 300.0000000000000001）实时 + v2 缓存双路径防 Double 舍入进入固定槽位
-    /// 2. 已有 accountId（内存或持久化）时严格拒收匿名 4 列结果（单窗/双窗），绝不混拼污染原账号双窗缓存
     @MainActor
-    static func checkFourthAuditPrecisionAndAnonymousSub2() {
+    static func checkFourthAuditAndCodexBarParity() {
         let now = Date()
 
         // === 1. 高精度十进制小数防 IEEE-754 Double 精度丢失进入固定槽位 ===
@@ -2548,7 +2294,7 @@ struct StatusMenuTest {
         precondition(!hiPrecBrief.contains("5 小时") && !hiPrecBrief.contains("本周") && hiPrecBrief.contains("当前周期"),
                      "brief must not classify high-precision decimals as 5h/weekly, got: \(hiPrecBrief)")
 
-        defaults.setVolatileDomain(["agyQuota": false, "gptQuota": true, "gptQuotaSourceMode": "codex"],
+        defaults.setVolatileDomain(["agyQuota": false, "gptQuota": true],
                                    forName: UserDefaults.argumentDomain)
         let hiPrecApp = App()
         hiPrecApp.applyCodex(rateLimits: hiPrecRateLimits, error: nil, ms: 20, gen: hiPrecApp.codexRequestGen, now: now)
@@ -2584,7 +2330,6 @@ struct StatusMenuTest {
         precondition(hiPrecLoaded.extras.count == 1 && hiPrecLoaded.extras[0].durationMins == nil && hiPrecLoaded.extras[0].title == "GPT 当前周期")
 
         hiPrecStore.set(true, forKey: "gptQuota")
-        hiPrecStore.set("codex", forKey: "gptQuotaSourceMode")
         let hiPrecRestoreApp = App()
         hiPrecRestoreApp.restoreCachedGptQuota(now: now, store: hiPrecStore)
         precondition(hiPrecRestoreApp.menuQuotaReadings[.codexFiveHour] == nil)
@@ -2605,133 +2350,187 @@ struct StatusMenuTest {
         precondition(hiPrecVerLoaded.windows.isEmpty && hiPrecVerLoaded.extras.isEmpty,
                      "v2 cache with version 2.0000000000000000001 must be rejected")
 
-        // === 2. 已有 accountId="42" 时严格拒收匿名 4 列结果（单窗 & 双窗，覆盖内存态 + 重启恢复态 + 重启冷态仅持久化） ===
-        let anonHost = "sub2-anon-guard.example"
-        let anonScope = App.sub2CacheScope(host: anonHost, port: nil, user: nil)
-        let fiveKey = "sub2FiveHourVerified." + anonScope
-        let weekKey = "sub2WeeklyVerified." + anonScope
-        let accountKey = "sub2AccountId." + anonScope
-        defer {
-            defaults.removeObject(forKey: fiveKey)
-            defaults.removeObject(forKey: weekKey)
-            defaults.removeObject(forKey: accountKey)
-            defaults.removeObject(forKey: "sub2QuotaHost")
-            defaults.removeObject(forKey: "sub2QuotaPort")
-            defaults.removeObject(forKey: "sub2QuotaUser")
-        }
-        defaults.removeObject(forKey: fiveKey)
-        defaults.removeObject(forKey: weekKey)
-        defaults.removeObject(forKey: accountKey)
-        defaults.setVolatileDomain(["agyQuota": false, "gptQuota": true, "gptQuotaSourceMode": "sub2"],
+        // === 2. 现场 Bug 1 回归：家庭组扩容/同周期额度回升时，quota-samples 的 checkpoints 停在 0.0052 (1%)，必须读 curve.last (96%) 与 quota-snapshots.json ===
+        let reboundDir = FileManager.default.temporaryDirectory.appendingPathComponent("quotum-rebound-\(UUID().uuidString)", isDirectory: true)
+        try! FileManager.default.createDirectory(at: reboundDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: reboundDir) }
+
+        let nowMs = now.timeIntervalSince1970 * 1000.0
+        let reset5hMs = nowMs + 4 * 3600 * 1000.0
+        let resetWeekMs = nowMs + 3 * 86400 * 1000.0
+        let timelineData = try! JSONSerialization.data(withJSONObject: [
+            ["email": "active@example.com", "sinceMs": 1_000_000]
+        ])
+        try! timelineData.write(to: reboundDir.appendingPathComponent("account-timeline.json"))
+
+        // snapshots 先落盘 0.981（t - 40s），同时 3p-weekly = 0 且无 3p-5h（因 disabled:true 被过滤）
+        let snapObj: [String: Any] = [
+            "active@example.com": [
+                "email": "active@example.com",
+                "observedAt": nowMs - 40_000,
+                "buckets": [
+                    ["bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.981, "resetTimeMs": resetWeekMs],
+                    ["bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.923, "resetTimeMs": reset5hMs],
+                    ["bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 0.0, "resetTimeMs": resetWeekMs]
+                ]
+            ]
+        ]
+        try! JSONSerialization.data(withJSONObject: snapObj).write(to: reboundDir.appendingPathComponent("quota-snapshots.json"))
+
+        // samples 后落盘（t - 5s）：checkpoints 停留在历史低点 0.0052，但 curve 已回升并更新至 0.9578
+        let samplesObj: [[String: Any]] = [
+            [
+                "id": "active@example.com::gemini-weekly",
+                "active": true,
+                "resetTimeMs": resetWeekMs,
+                "lastAt": nowMs - 5_000,
+                "checkpoints": [["atMs": nowMs - 80_000, "fraction": 0.0052]],
+                "curve": [["atMs": nowMs - 80_000, "fraction": 0.0052], ["atMs": nowMs - 5_000, "fraction": 0.9578]]
+            ]
+        ]
+        try! JSONSerialization.data(withJSONObject: samplesObj).write(to: reboundDir.appendingPathComponent("quota-samples.json"))
+
+        let reboundSnap = PowertoolsQuotaCache.readSnapshot(now: now, source: .directory(reboundDir))!
+        precondition(MenuQuotaWindow.geminiWeekly.percent(for: reboundSnap.readings[.geminiWeekly], now: now) == 96,
+                     "Gemini weekly must read curve.last (96%), NEVER frozen checkpoints.last (1%)!")
+        precondition(MenuQuotaWindow.geminiFiveHour.percent(for: reboundSnap.readings[.geminiFiveHour], now: now) == 92)
+        precondition(MenuQuotaWindow.claudeWeekly.percent(for: reboundSnap.readings[.claudeWeekly], now: now) == 0)
+        // 3p-weekly == 0 且 3p-5h 被快照省略 -> 自动标记 Claude 5 小时为 blockedByWeeklyLimit (0%)，绝不残留 100%
+        precondition(reboundSnap.readings[.claudeFiveHour]?.blockedByWeeklyLimit == true)
+        precondition(MenuQuotaWindow.claudeFiveHour.percent(for: reboundSnap.readings[.claudeFiveHour], now: now) == 0)
+
+        // === 3. 现场 Bug 2 回归（对齐 CodexBar）：agy usage --json 返回 3p-weekly=0 且 3p-5h disabled:true, remaining_fraction:1 时绝不显示「100% 当前满额」 ===
+        let iso = ISO8601DateFormatter()
+        let future5hISO = iso.string(from: now.addingTimeInterval(14_400))
+        let futureWeekISO = iso.string(from: now.addingTimeInterval(172_800))
+        let cliDisabledPayload: [String: Any] = [
+            "status": "SUCCESS",
+            "command": [
+                "name": "usage",
+                "data": [
+                    "groups": [
+                        [
+                            "name": "Gemini Models",
+                            "buckets": [
+                                ["id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.955, "reset_time": futureWeekISO],
+                                ["id": "gemini-5h", "window": "5h", "remaining_fraction": 0.842, "reset_time": future5hISO]
+                            ]
+                        ],
+                        [
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                ["id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.0, "reset_time": futureWeekISO],
+                                ["id": "3p-5h", "window": "5h", "disabled": true, "remaining_fraction": 1.0]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+        let parsedDisabled = App.antigravityParse(cliDisabledPayload)!
+        defaults.setVolatileDomain(["geminiQuota": true, "claudeQuota": true, "agyQuota": true, "gptQuota": false],
                                    forName: UserDefaults.argumentDomain)
-        defaults.set(anonHost, forKey: "sub2QuotaHost")
-        defaults.removeObject(forKey: "sub2QuotaPort")
-        defaults.removeObject(forKey: "sub2QuotaUser")
+        setenv("QUOTUM_POWERTOOLS_QUOTA_DIR", "", 1)
+        defer { unsetenv("QUOTUM_POWERTOOLS_QUOTA_DIR") }
+        let blockedApp = App()
+        // 先故意种入一条旧的虚假 100% 读数，确保新 CLI 结果能将其彻底覆盖为 0% 受周限封顶
+        blockedApp.menuQuotaReadings[.claudeFiveHour] = MenuQuotaReading(remaining: 1.0, resetsAt: nil, sampledAt: now.addingTimeInterval(-300), stale: false)
+        blockedApp.applyAntigravityQuota(parsedDisabled, state: .ok, note: "", gen: blockedApp.agyRequestGen, cliStartedAt: now, now: now)
+        precondition(MenuQuotaWindow.geminiWeekly.percent(for: blockedApp.menuQuotaReadings[.geminiWeekly], now: now) == 96)
+        precondition(MenuQuotaWindow.geminiFiveHour.percent(for: blockedApp.menuQuotaReadings[.geminiFiveHour], now: now) == 84)
+        precondition(MenuQuotaWindow.claudeWeekly.percent(for: blockedApp.menuQuotaReadings[.claudeWeekly], now: now) == 0)
+        precondition(MenuQuotaWindow.claudeFiveHour.percent(for: blockedApp.menuQuotaReadings[.claudeFiveHour], now: now) == 0,
+                     "disabled 3p-5h when 3p-weekly==0 must be 0%, NEVER 100%!")
+        precondition(blockedApp.menuQuotaReadings[.claudeFiveHour]?.blockedByWeeklyLimit == true)
+        precondition(!blockedApp.antigravityNeedsRecovery(now: now))
 
-        let t0 = now.addingTimeInterval(-180).timeIntervalSince1970
-        let t1 = now.addingTimeInterval(-120).timeIntervalSince1970
-        let t2 = now.addingTimeInterval(-60).timeIntervalSince1970
-        let t3 = now.addingTimeInterval(-30).timeIntervalSince1970
-        let t4 = now.addingTimeInterval(-10).timeIntervalSince1970
-        let r5 = now.addingTimeInterval(3600).timeIntervalSince1970
-        let r7 = now.addingTimeInterval(86400).timeIntervalSince1970
+        // === 4. 现场 Bug 3 回归：macOS 26 NSPopover 布局几何零裁切验证（translatesAutoresizingMaskIntoConstraints == true + 右侧留白 >= 17pt） ===
+        let geomPop = QuotaPopoverView(onRefreshNow: {}, onOpenPreferences: {}, onQuit: {})
+        precondition(geomPop.translatesAutoresizingMaskIntoConstraints == true,
+                     "QuotaPopoverView MUST keep translatesAutoresizingMaskIntoConstraints == true for NSPopover frame hosting")
+        let geomReadings: [MenuQuotaWindow: MenuQuotaReading] = [
+            .geminiFiveHour: MenuQuotaReading(remaining: 0.92, resetsAt: now.addingTimeInterval(3600), sampledAt: now, stale: false),
+            .geminiWeekly: MenuQuotaReading(remaining: 0.96, resetsAt: now.addingTimeInterval(86400), sampledAt: now, stale: false),
+            .claudeFiveHour: blockedApp.menuQuotaReadings[.claudeFiveHour]!,
+            .claudeWeekly: blockedApp.menuQuotaReadings[.claudeWeekly]!,
+            .codexFiveHour: MenuQuotaReading(remaining: 1.0, resetsAt: now.addingTimeInterval(3600), sampledAt: now, stale: false, windowDurationMins: 300),
+            .codexWeekly: MenuQuotaReading(remaining: 0.15, resetsAt: now.addingTimeInterval(86400), sampledAt: now, stale: false, windowDurationMins: 10080)
+        ]
+        geomPop.update(
+            windows: MenuQuotaWindow.allCases,
+            readings: geomReadings,
+            agySyncState: .ok,
+            gptSyncState: .ok,
+            now: now
+        )
+        let h = geomPop.measuredHeight(forWidth: QuotaPopoverView.popoverWidth)
+        geomPop.frame = NSRect(x: 0, y: 0, width: QuotaPopoverView.popoverWidth, height: h)
+        geomPop.layoutSubtreeIfNeeded()
 
-        let app42 = App()
-        // 2a. 账号 42 建立双窗缓存（5h 用 25% 剩 75%，7d 用 35% 剩 65%）
-        let snap42 = Sub2QuotaSnapshot(
-            fiveHour: Sub2WeeklyQuota(row: "25|\(t0)|\(r5)")!,
-            weekly: Sub2WeeklyQuota(row: "35|\(t0)|\(r7)")!,
-            accountId: "42"
-        )
-        app42.applySub2QuotaResult(
-            Sub2FetchResult(snapshot: snap42, errorKind: nil),
-            host: anonHost, port: nil, user: nil, gen: app42.codexRequestGen, now: now
-        )
-        precondition(app42.sub2ActiveAccountId[anonScope] == "42")
-        precondition(defaults.string(forKey: accountKey) == "42")
-        let savedFive42 = defaults.string(forKey: fiveKey)!
-        let savedWeek42 = defaults.string(forKey: weekKey)!
-        precondition(MenuQuotaWindow.codexFiveHour.percent(for: app42.menuQuotaReadings[.codexFiveHour], now: now) == 75)
-        precondition(MenuQuotaWindow.codexWeekly.percent(for: app42.menuQuotaReadings[.codexWeekly], now: now) == 65)
+        func allTextFields(in v: NSView) -> [NSTextField] {
+            var out: [NSTextField] = []
+            if let tf = v as? NSTextField { out.append(tf) }
+            for sub in v.subviews { out.append(contentsOf: allTextFields(in: sub)) }
+            return out
+        }
+        let fields = allTextFields(in: geomPop)
+        let renderedTexts = fields.map(\.stringValue)
+        precondition(!renderedTexts.contains("当前满额"), "blocked 5h must NOT display '当前满额', got: \(renderedTexts)")
+        precondition(renderedTexts.contains(where: { $0.contains("本周额度已用尽") }), "expected weekly-exhausted subtitle, got: \(renderedTexts)")
+        precondition(geomPop.freshnessLabel.stringValue == "刚刚更新")
 
-        // 2b. 内存态收到匿名 4 列单窗（仅 5h 用 90%）-> 拒收，账号 42 双窗与缓存均不被污染
-        let anonFiveOnly = Sub2WeeklyQuota.parseWindows(output: "300|90|\(t1)|\(r5)\n")!
-        precondition(anonFiveOnly.accountId == nil && anonFiveOnly.fiveHour?.used == 90 && anonFiveOnly.weekly == nil)
-        app42.applySub2QuotaResult(
-            Sub2FetchResult(snapshot: anonFiveOnly, errorKind: nil),
-            host: anonHost, port: nil, user: nil, gen: app42.codexRequestGen, now: now
-        )
-        precondition(app42.sub2ActiveAccountId[anonScope] == "42")
-        precondition(defaults.string(forKey: accountKey) == "42")
-        precondition(defaults.string(forKey: fiveKey) == savedFive42, "anonymous 5h must NOT overwrite account 42's 5h cache")
-        precondition(defaults.string(forKey: weekKey) == savedWeek42)
-        precondition(MenuQuotaWindow.codexFiveHour.percent(for: app42.menuQuotaReadings[.codexFiveHour], now: now) == 75)
-        precondition(MenuQuotaWindow.codexWeekly.percent(for: app42.menuQuotaReadings[.codexWeekly], now: now) == 65)
-        if case .failed = app42.gptSyncState { } else { preconditionFailure("anonymous 4-col when accountId active must fail sync state") }
+        for tf in fields where !tf.isHidden && !tf.stringValue.isEmpty {
+            let rectInPop = tf.convert(tf.bounds, to: geomPop)
+            precondition(rectInPop.minX >= 10.0,
+                         "label '\(tf.stringValue)' overflows left padding: \(rectInPop)")
+            precondition(rectInPop.maxX <= geomPop.bounds.width - 10.0,
+                         "label '\(tf.stringValue)' clipped on right edge! rect=\(rectInPop), width=\(geomPop.bounds.width)")
+        }
+        let quitRect = geomPop.quitButton.convert(geomPop.quitButton.bounds, to: geomPop)
+        precondition(quitRect.maxX <= geomPop.bounds.width - 10.0,
+                     "quit button clipped on right edge! rect=\(quitRect)")
 
-        // 2c. 内存态收到匿名 4 列双窗（5h 用 88%，7d 用 92%）-> 同样整体拒收，账号 42 不被覆盖
-        let anonBoth = Sub2WeeklyQuota.parseWindows(output: "300|88|\(t2)|\(r5)\n10080|92|\(t2)|\(r7)\n")!
-        precondition(anonBoth.accountId == nil)
-        app42.applySub2QuotaResult(
-            Sub2FetchResult(snapshot: anonBoth, errorKind: nil),
-            host: anonHost, port: nil, user: nil, gen: app42.codexRequestGen, now: now
-        )
-        precondition(defaults.string(forKey: fiveKey) == savedFive42)
-        precondition(defaults.string(forKey: weekKey) == savedWeek42)
-        precondition(MenuQuotaWindow.codexFiveHour.percent(for: app42.menuQuotaReadings[.codexFiveHour], now: now) == 75)
-        precondition(MenuQuotaWindow.codexWeekly.percent(for: app42.menuQuotaReadings[.codexWeekly], now: now) == 65)
+        // === 5. AgyQuotaSource 优先调用 `agy usage --json` + 旧版 CLI 自动回退验证 ===
+        let agyCmdTmp = FileManager.default.temporaryDirectory.appendingPathComponent("quotum-agy-cmd-\(UUID().uuidString)", isDirectory: true)
+        try! FileManager.default.createDirectory(at: agyCmdTmp, withIntermediateDirectories: true)
+        defer {
+            AgyQuotaSource.resetCacheForTesting()
+            try? FileManager.default.removeItem(at: agyCmdTmp)
+        }
+        let argsLog = agyCmdTmp.appendingPathComponent("args.log")
+        let modernBin = agyCmdTmp.appendingPathComponent("fake-modern-agy.sh")
+        try! """
+        #!/bin/sh
+        echo "$*" >> "\(argsLog.path)"
+        if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then
+          echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.91,"reset_time":"2099-12-28T02:04:54Z"}]}]}}}'
+          exit 0
+        fi
+        exit 2
+        """.write(to: modernBin, atomically: true, encoding: .utf8)
+        chmod(modernBin.path, 0o755)
+        AgyQuotaSource.preflightProbe = { $0(true) }
+        var modernObj: Any?
+        let modernSem = DispatchSemaphore(value: 0)
+        AgyQuotaSource.queryLive(binary: modernBin.path, timeout: 8) { obj, _, _ in
+            modernObj = obj
+            modernSem.signal()
+        }
+        precondition(modernSem.wait(timeout: .now() + 5) == .success && modernObj != nil)
+        while AgyQuotaSource.isBusy { usleep(10_000) }
+        let loggedArgs = (try? String(contentsOf: argsLog, encoding: .utf8)) ?? ""
+        precondition(loggedArgs.trimmingCharacters(in: .whitespacesAndNewlines) == "usage --json",
+                     "expected direct 'usage --json', got: \(loggedArgs)")
+        AgyQuotaSource.preflightProbe = nil
 
-        // 2d. 重启后经 restoreCachedGptQuota 恢复持久化态 -> 收到匿名 4 列单窗（7d 用 95%）-> 同样拒收不混拼
-        let restartedApp = App()
-        restartedApp.restoreCachedGptQuota(now: now, store: defaults)
-        precondition(restartedApp.sub2ActiveAccountId[anonScope] == "42")
-        let anonWeekOnly = Sub2WeeklyQuota.parseWindows(output: "10080|95|\(t3)|\(r7)\n")!
-        precondition(anonWeekOnly.accountId == nil && anonWeekOnly.fiveHour == nil && anonWeekOnly.weekly?.used == 95)
-        restartedApp.applySub2QuotaResult(
-            Sub2FetchResult(snapshot: anonWeekOnly, errorKind: nil),
-            host: anonHost, port: nil, user: nil, gen: restartedApp.codexRequestGen, now: now
-        )
-        precondition(restartedApp.sub2ActiveAccountId[anonScope] == "42")
-        precondition(defaults.string(forKey: fiveKey) == savedFive42)
-        precondition(defaults.string(forKey: weekKey) == savedWeek42, "restarted app must reject anonymous 7d overwrite")
-        precondition(MenuQuotaWindow.codexFiveHour.percent(for: restartedApp.menuQuotaReadings[.codexFiveHour], now: now) == 75)
-        precondition(MenuQuotaWindow.codexWeekly.percent(for: restartedApp.menuQuotaReadings[.codexWeekly], now: now) == 65)
-
-        // 2e. 重启冷态（未调用 restoreCachedGptQuota，内存 sub2ActiveAccountId 为空，仅持久化 sub2AccountId.<scope> == "42"）-> 同样必须拒收匿名 4 列！
-        let coldApp = App()
-        precondition(coldApp.sub2ActiveAccountId[anonScope] == nil)
-        coldApp.applySub2QuotaResult(
-            Sub2FetchResult(snapshot: anonWeekOnly, errorKind: nil),
-            host: anonHost, port: nil, user: nil, gen: coldApp.codexRequestGen, now: now
-        )
-        precondition(coldApp.sub2ActiveAccountId[anonScope] == "42", "cold app must hydrate persisted accountId before evaluating anonymous incoming")
-        precondition(defaults.string(forKey: fiveKey) == savedFive42)
-        precondition(defaults.string(forKey: weekKey) == savedWeek42, "cold app with persisted accountId must reject anonymous 4-col mix")
-        precondition(MenuQuotaWindow.codexFiveHour.percent(for: coldApp.menuQuotaReadings[.codexFiveHour], now: now) == 75)
-        precondition(MenuQuotaWindow.codexWeekly.percent(for: coldApp.menuQuotaReadings[.codexWeekly], now: now) == 65)
-
-        // 2f. 正向对照：带同一 accountId="42" 的合法单窗更新（7d 用 38% 剩 62%）正常采纳且保留同号 5h
-        let valid42Update = Sub2QuotaSnapshot(
-            fiveHour: nil,
-            weekly: Sub2WeeklyQuota(row: "38|\(t4)|\(r7)")!,
-            accountId: "42"
-        )
-        coldApp.applySub2QuotaResult(
-            Sub2FetchResult(snapshot: valid42Update, errorKind: nil),
-            host: anonHost, port: nil, user: nil, gen: coldApp.codexRequestGen, now: now
-        )
-        precondition(coldApp.gptSyncState == .ok)
-        precondition(MenuQuotaWindow.codexFiveHour.percent(for: coldApp.menuQuotaReadings[.codexFiveHour], now: now) == 75)
-        precondition(MenuQuotaWindow.codexWeekly.percent(for: coldApp.menuQuotaReadings[.codexWeekly], now: now) == 62)
-
-        // === 3. Quotum 更名迁移：仅白名单迁移旧版平台开关与 GPT 数据源设置，过滤旧桌宠键，且不覆盖已有设置、仅迁移一次 ===
+        // === 6. Quotum 旧版偏好白名单迁移（忽略旧桌宠键与废弃 Sub2 键）+ 废弃 Sub2 键主动清理 ===
         defaults.setVolatileDomain([:], forName: UserDefaults.argumentDomain)
         let migSuite = "io.github.quotum.test.migration.\(UUID().uuidString)"
         guard let migStore = UserDefaults(suiteName: migSuite) else {
             fatalError("failed to create migration test store")
         }
         defer { migStore.removePersistentDomain(forName: migSuite) }
-        migStore.set("codex", forKey: "gptQuotaSourceMode") // 已有值不得被旧配置覆盖
+        migStore.set(false, forKey: "gptQuota") // 已有值不得被旧配置覆盖
 
         let legacySample: [String: Any] = [
             "agyQuota": true,
@@ -2750,16 +2549,23 @@ struct StatusMenuTest {
         precondition(migStore.bool(forKey: legacyMigrationMarkerKey) == true)
         precondition(migStore.bool(forKey: "geminiQuota") == true)
         precondition(migStore.bool(forKey: "claudeQuota") == false)
-        precondition(migStore.bool(forKey: "gptQuota") == true)
-        precondition(migStore.string(forKey: "gptQuotaSourceMode") == "codex", "existing target preference must not be overwritten")
-        precondition(migStore.string(forKey: "sub2QuotaHost") == "legacy-host.example")
-        precondition(migStore.string(forKey: "sub2QuotaPort") == "2222")
-        precondition(migStore.string(forKey: "sub2QuotaUser") == "ops")
+        precondition(migStore.bool(forKey: "gptQuota") == false, "existing target preference must not be overwritten")
+        precondition(migStore.object(forKey: "sub2QuotaHost") == nil, "retired sub2 keys must NOT be migrated")
+        precondition(migStore.object(forKey: "gptQuotaSourceMode") == nil)
         precondition(migStore.object(forKey: "character") == nil, "legacy desktop-pet keys must not be migrated")
-        precondition(migStore.object(forKey: "mainPet") == nil)
-        precondition(migStore.object(forKey: "skins") == nil)
-        // 第二次调用幂等跳过（即便传入不同值也不会再次写入）
-        precondition(migrateLegacyPreferencesIfNeeded(into: migStore, from: ["sub2QuotaHost": "other.example"]) == false)
-        precondition(migStore.string(forKey: "sub2QuotaHost") == "legacy-host.example")
+
+        // 验证已有历史残留 sub2 键被 purgeRetiredSub2Preferences 彻底清除
+        migStore.set("sub2", forKey: "gptQuotaSourceMode")
+        migStore.set("1.2.3.4", forKey: "sub2QuotaHost")
+        migStore.set("22", forKey: "sub2QuotaPort")
+        migStore.set("root", forKey: "sub2QuotaUser")
+        migStore.set("1", forKey: "sub2AccountId.@1.2.3.4:ssh-config")
+        migStore.set("10|1000|2000", forKey: "sub2WeeklyVerified.@1.2.3.4:ssh-config")
+        purgeRetiredSub2Preferences(in: migStore, domainName: migSuite)
+        precondition(migStore.object(forKey: "gptQuotaSourceMode") == nil)
+        precondition(migStore.object(forKey: "sub2QuotaHost") == nil)
+        precondition(migStore.object(forKey: "sub2AccountId.@1.2.3.4:ssh-config") == nil)
+        precondition(migStore.object(forKey: "sub2WeeklyVerified.@1.2.3.4:ssh-config") == nil)
+        precondition(migStore.bool(forKey: retiredSub2CleanupMarkerKey) == true)
     }
 }

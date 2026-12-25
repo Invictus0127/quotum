@@ -424,6 +424,12 @@ enum CodexQuotaSource {
         let inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
         p.standardInput = inPipe; p.standardOutput = outPipe; p.standardError = errPipe
         let lock = NSLock(); var finished = false; var buffer = Data(); var errBuffer = Data()
+        let send = { (o: [String: Any]) in
+            if let d = try? JSONSerialization.data(withJSONObject: o) {
+                try? inPipe.fileHandleForWriting.write(contentsOf: d + Data([0x0A]))
+            }
+        }
+        var sentRateLimitsRead = false
         func finish(_ rl: [String: Any]?, _ err: String?) {
             lock.lock()
             guard !finished else { lock.unlock(); return }
@@ -432,6 +438,7 @@ enum CodexQuotaSource {
             lock.unlock()
             outPipe.fileHandleForReading.readabilityHandler = nil
             errPipe.fileHandleForReading.readabilityHandler = nil
+            try? inPipe.fileHandleForWriting.close()
             let exitCode: Int32? = p.isRunning ? nil : p.terminationStatus
             if p.isRunning { terminateWithFallback(p) }
             let rawErrText = String(decoding: capturedErr, as: UTF8.self)
@@ -459,16 +466,36 @@ enum CodexQuotaSource {
             if chunk.isEmpty { finish(nil, "Codex 服务提前退出"); return }
             lock.lock()
             buffer.append(chunk)
+            var initErrorMsg: String?
+            var shouldSendRead = false
             var matchedLine: Data?
             while let nl = buffer.firstIndex(of: 0x0A) {
                 let line = buffer.subdata(in: buffer.startIndex..<nl)
                 buffer.removeSubrange(buffer.startIndex...nl)
-                if let msg = try? JSONSerialization.jsonObject(with: line) as? [String: Any], (msg["id"] as? Int) == 2 {
+                guard let msg = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                      let msgId = msg["id"] as? Int else { continue }
+                if msgId == 1 {
+                    if let e = msg["error"] as? [String: Any] {
+                        initErrorMsg = (e["message"] as? String) ?? "Codex 初始化失败"
+                        break
+                    } else if !sentRateLimitsRead {
+                        sentRateLimitsRead = true
+                        shouldSendRead = true
+                    }
+                } else if msgId == 2 {
                     matchedLine = line
                     break
                 }
             }
             lock.unlock()
+            if let initErrorMsg {
+                finish(nil, initErrorMsg)
+                return
+            }
+            if shouldSendRead {
+                send(["method": "initialized"])
+                send(["id": 2, "method": "account/rateLimits/read"])
+            }
             if let line = matchedLine,
                let msg = try? JSONSerialization.jsonObject(with: line) as? [String: Any] {
                 if let e = msg["error"] as? [String: Any] { finish(nil, e["message"] as? String ?? "Codex 服务返回错误"); return }
@@ -478,12 +505,7 @@ enum CodexQuotaSource {
             }
         }
         do { try p.run() } catch { finish(nil, "起不来 Codex"); return }
-        let send = { (o: [String: Any]) in
-            if let d = try? JSONSerialization.data(withJSONObject: o) { try? inPipe.fileHandleForWriting.write(contentsOf: d + Data([0x0A])) }
-        }
         send(["id": 1, "method": "initialize", "params": ["clientInfo": ["name": "quotum", "version": "2"]]])
-        send(["method": "initialized"])
-        send(["id": 2, "method": "account/rateLimits/read"])
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { finish(nil, "超时（\(Int(timeout)) 秒没回）") }
     }
 

@@ -1,124 +1,34 @@
 import Cocoa
 
 extension App {
-    // MARK: 平台开关与 GPT 通道解析
+    // MARK: 平台开关与本机 Codex 额度同步
 
     var geminiQuotaEnabled: Bool { MenuQuotaWindow.geminiWeekly.isEnabled() }
     var claudeQuotaEnabled: Bool { MenuQuotaWindow.claudeWeekly.isEnabled() }
     var gptQuotaEnabled: Bool { MenuQuotaWindow.codexWeekly.isEnabled() }
     var anyAntigravityQuotaEnabled: Bool { geminiQuotaEnabled || claudeQuotaEnabled }
 
-    enum ResolvedGptChannel: Equatable {
-        case sub2(host: String, port: Int?, user: String?)
-        case sub2MissingHost
-        case sub2InvalidConfig
-        case codex
-    }
-
-    static func resolveGptChannel(in store: UserDefaults = defaults) -> ResolvedGptChannel {
-        let mode = GptSourceMode.current(in: store)
-        let rawHost = store.string(forKey: "sub2QuotaHost")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let rawPort = store.string(forKey: "sub2QuotaPort")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let rawUser = store.string(forKey: "sub2QuotaUser")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-
-        func buildSub2() -> ResolvedGptChannel {
-            guard !rawHost.isEmpty else { return .sub2MissingHost }
-            guard let host = Sub2WeeklyQuota.validatedHost(rawHost),
-                  Sub2WeeklyQuota.isValidPortInput(rawPort),
-                  Sub2WeeklyQuota.isValidUserInput(rawUser) else {
-                return .sub2InvalidConfig
-            }
-            let port = rawPort.isEmpty ? nil : Sub2WeeklyQuota.validatedPort(rawPort)
-            let user = rawUser.isEmpty ? nil : Sub2WeeklyQuota.validatedUser(rawUser)
-            return .sub2(host: host, port: port, user: user)
-        }
-
-        switch mode {
-        case .codex:
-            return .codex
-        case .sub2:
-            return buildSub2()
-        case .auto:
-            return rawHost.isEmpty ? .codex : buildSub2()
-        }
-    }
-
-    static func sub2CacheScope(host: String, port: Int?, user: String? = nil) -> String {
-        let normalizedHost = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let normalizedUser = user.flatMap { Sub2WeeklyQuota.validatedUser($0) }
-        let portPart = port.map(String.init) ?? "ssh-config"
-        return "\(normalizedUser ?? "")@\(normalizedHost):\(portPart)"
-    }
-
-    /// 启动或切换数据源后，先恢复该通道上次已验证缓存（标 stale），避免冷启动期间状态栏显示 `--`。
-    /// 仅当 `user == nil && port == nil` 时允许一次性回退读取历史仅含 `<host>` 的旧缓存键；
-    /// 一旦显式指定了 `user` 或 `port`，严格按完整连接身份隔离，绝不回读旧键。
+    /// 启动或重新开启 GPT 开关后，先恢复本机 Codex 上次已验证缓存（标 stale），避免冷启动期间状态栏显示 `--`。
     func restoreCachedGptQuota(now: Date = Date(), store: UserDefaults = defaults) {
         guard MenuQuotaWindow.codexWeekly.isEnabled(in: store) else { return }
-        codexExtraReadings = []
-        switch Self.resolveGptChannel(in: store) {
-        case .sub2(let host, let port, let user):
-            let scope = Self.sub2CacheScope(host: host, port: port, user: user)
-            let accountKey = "sub2AccountId." + scope
-            let cachedAccountId = Sub2WeeklyQuota.validatedAccountId(store.string(forKey: accountKey))
-            sub2ActiveAccountId[scope] = cachedAccountId
-            let allowLegacyFallback = (user == nil && port == nil && cachedAccountId == nil)
-            let fiveKey = "sub2FiveHourVerified." + scope
-            let weekKey = "sub2WeeklyVerified." + scope
-
-            var five = store.string(forKey: fiveKey).flatMap(Sub2WeeklyQuota.init(row:))
-            if five == nil && allowLegacyFallback,
-               let legacyFive = store.string(forKey: "sub2FiveHourVerified." + host).flatMap(Sub2WeeklyQuota.init(row:)) {
-                five = legacyFive
-                store.set(legacyFive.cacheRow, forKey: fiveKey)
+        let cached = CodexQuotaSource.loadCachedState(store: store, now: now)
+        codexExtraReadings = cached.extras
+        var changed = !cached.extras.isEmpty
+        for window in [MenuQuotaWindow.codexFiveHour, MenuQuotaWindow.codexWeekly] {
+            if let reading = cached.windows[window] {
+                menuQuotaReadings[window] = reading.rolledOver(now: now)
+                changed = true
             }
-
-            var week = store.string(forKey: weekKey).flatMap(Sub2WeeklyQuota.init(row:))
-            if week == nil && allowLegacyFallback {
-                if let legacyWeek = store.string(forKey: "sub2WeeklyVerified." + host).flatMap(Sub2WeeklyQuota.init(row:)) {
-                    week = legacyWeek
-                    store.set(legacyWeek.cacheRow, forKey: weekKey)
-                } else if let legacyOld = store.string(forKey: "sub2WeeklyQuota." + host).flatMap(Sub2WeeklyQuota.init(row:)),
-                          legacyOld.used > 0 {
-                    week = legacyOld
-                    store.set(legacyOld.cacheRow, forKey: weekKey)
-                }
+        }
+        if changed {
+            updateStatusBarButton(now: now)
+            if quotaPopover?.isShown == true {
+                refreshQuotaPopover(now: now)
             }
-
-            var updates: [(MenuQuotaWindow, Double?, Date?, Date, Bool)] = []
-            if let f = five {
-                let pct = Sub2WeeklyQuota.displayPercent(for: f)
-                updates.append((.codexFiveHour, Double(pct) / 100.0, f.resetsAt, f.sampledAt, true))
-            }
-            if let w = week {
-                let pct = Sub2WeeklyQuota.displayPercent(for: w)
-                updates.append((.codexWeekly, Double(pct) / 100.0, w.resetsAt, w.sampledAt, true))
-            }
-            if !updates.isEmpty {
-                updateMenuQuotas(updates, now: now)
-            }
-        case .codex:
-            let cached = CodexQuotaSource.loadCachedState(store: store, now: now)
-            codexExtraReadings = cached.extras
-            var changed = !cached.extras.isEmpty
-            for window in [MenuQuotaWindow.codexFiveHour, MenuQuotaWindow.codexWeekly] {
-                if let reading = cached.windows[window] {
-                    menuQuotaReadings[window] = reading.rolledOver(now: now)
-                    changed = true
-                }
-            }
-            if changed {
-                updateStatusBarButton(now: now)
-                if quotaPopover?.isShown == true {
-                    refreshQuotaPopover(now: now)
-                }
-            }
-        case .sub2MissingHost, .sub2InvalidConfig:
-            break
         }
     }
 
-    /// 手动点击「立即刷新」或「保存并刷新」：无视休眠静默与节流，立即同步所有已开启平台。
+    /// 手动点击「立即刷新」：无视休眠静默与节流，立即同步所有已开启平台。
     @objc func refreshAllNow() {
         agyWakeQuietUntil = .distantPast
         agyNextRetryAt = .distantPast
@@ -137,9 +47,9 @@ extension App {
         }
     }
 
-    // MARK: GPT 额度（Sub2API 远端或本机 Codex）
+    // MARK: GPT 额度（仅本机 Codex 登录态）
 
-    enum CodexWhy { case now, turnEnd, tick }
+    enum CodexWhy { case now, menuOpen, turnEnd, tick }
 
     func refreshCodexQuota(_ why: CodexWhy) {
         guard gptQuotaEnabled else { return }
@@ -151,252 +61,38 @@ extension App {
         let since = Date().timeIntervalSince(codexLiveAt)
         let askLive: Bool
         switch why {
-        case .now: askLive = true
-        case .turnEnd: askLive = since >= 20
-        case .tick: askLive = Self.codexTickDue(since: since, busyAgo: codexBusyAt.map { Date().timeIntervalSince($0) })
+        case .now:
+            askLive = true
+        case .menuOpen:
+            let missingOrStale = [MenuQuotaWindow.codexFiveHour, MenuQuotaWindow.codexWeekly].contains { w in
+                guard let r = menuQuotaReadings[w], w.isFresh(r) else { return codexExtraReadings.isEmpty }
+                return r.stale
+            }
+            askLive = missingOrStale ? (since >= 10) : (since >= 25)
+        case .turnEnd:
+            askLive = since >= 20
+        case .tick:
+            askLive = Self.codexTickDue(since: since, busyAgo: codexBusyAt.map { Date().timeIntervalSince($0) })
         }
         if !askLive { return }
 
-        let channel = Self.resolveGptChannel()
-        switch channel {
-        case .sub2MissingHost:
-            gptSyncState = .failed("请先配置远端服务地址")
-            codexNote = "请先配置远端服务地址"
-            if quotaPopover?.isShown == true { refreshQuotaPopover() }
-            return
-        case .sub2InvalidConfig:
-            gptSyncState = .failed(Sub2ErrorKind.invalidConfig.userFacingMessage)
-            codexNote = Sub2ErrorKind.invalidConfig.userFacingMessage
-            if quotaPopover?.isShown == true { refreshQuotaPopover() }
-            return
-        case .sub2(let host, let port, let user):
-            codexLiveAt = Date()
-            codexRequestGen &+= 1
-            let gen = codexRequestGen
-            codexActiveInFlightGen = gen
-            gptSyncState = .syncing
-            if quotaPopover?.isShown == true { refreshQuotaPopover() }
-            DispatchQueue.global(qos: .utility).async { [weak self] in
-                let result = Sub2WeeklyQuota.readWindowsDetailed(host: host, port: port, user: user)
+        codexLiveAt = Date()
+        codexRequestGen &+= 1
+        let gen = codexRequestGen
+        codexActiveInFlightGen = gen
+        gptSyncState = .syncing
+        if quotaPopover?.isShown == true { refreshQuotaPopover() }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let finish = { (rl: [String: Any]?, err: String?, category: SubprocessErrorCategory?, exitCode: Int32?, ms: Int) in
                 DispatchQueue.main.async {
-                    self?.applySub2QuotaResult(result, host: host, port: port, user: user, gen: gen)
+                    self?.applyCodex(rateLimits: rl, error: err, errorCategory: category, exitCode: exitCode, ms: ms, gen: gen)
                 }
             }
-        case .codex:
-            codexLiveAt = Date()
-            codexRequestGen &+= 1
-            let gen = codexRequestGen
-            codexActiveInFlightGen = gen
-            gptSyncState = .syncing
-            if quotaPopover?.isShown == true { refreshQuotaPopover() }
-            DispatchQueue.global(qos: .utility).async { [weak self] in
-                let finish = { (rl: [String: Any]?, err: String?, category: SubprocessErrorCategory?, exitCode: Int32?, ms: Int) in
-                    DispatchQueue.main.async {
-                        self?.applyCodex(rateLimits: rl, error: err, errorCategory: category, exitCode: exitCode, ms: ms, gen: gen)
-                    }
-                }
-                guard let bin = CodexQuotaSource.findBinary() else {
-                    finish(nil, "没找到 codex 程序", .codexBinaryMissing, nil, 0)
-                    return
-                }
-                CodexQuotaSource.queryLiveDetailed(binary: bin, done: finish)
+            guard let bin = CodexQuotaSource.findBinary() else {
+                finish(nil, "没找到 codex 程序", .codexBinaryMissing, nil, 0)
+                return
             }
-        }
-    }
-
-    /// 兼容旧调用与测试入口
-    func applySub2Quota(_ incoming: Sub2QuotaSnapshot?, host: String, gen: UInt64, now: Date = Date()) {
-        let result = Sub2FetchResult(
-            snapshot: incoming,
-            errorKind: incoming == nil ? .remoteCommandFailed : nil,
-            errorCategory: incoming == nil ? .unknownError : nil,
-            exitCode: nil,
-            durationMs: 0
-        )
-        applySub2QuotaResult(result, host: host, port: nil, user: nil, gen: gen, now: now)
-    }
-
-    func applySub2QuotaResult(_ result: Sub2FetchResult,
-                              host: String,
-                              port: Int? = nil,
-                              user: String? = nil,
-                              gen: UInt64,
-                              now: Date = Date()) {
-        let matchesActiveInFlight = (codexActiveInFlightGen == gen)
-        if matchesActiveInFlight {
-            codexActiveInFlightGen = nil
-        }
-        defer {
-            if matchesActiveInFlight {
-                consumePendingCodexFollowUp()
-            }
-        }
-        guard codexRequestGen == gen, gptQuotaEnabled else { return }
-        if case .sub2(let currentHost, let currentPort, let currentUser) = Self.resolveGptChannel() {
-            guard currentHost.lowercased() == host.lowercased()
-                && currentPort == port
-                && currentUser == user else { return }
-        } else {
-            return
-        }
-
-        codexExtraReadings = []
-        let cacheScope = Self.sub2CacheScope(host: host, port: port, user: user)
-        let accountKey = "sub2AccountId." + cacheScope
-        let fiveKey = "sub2FiveHourVerified." + cacheScope
-        let weekKey = "sub2WeeklyVerified." + cacheScope
-        let incoming = result.snapshot
-        let fetchErrMsg = result.errorKind?.userFacingMessage
-
-        if incoming == nil {
-            appLogSubprocessFailure(
-                module: .sub2,
-                category: result.errorCategory ?? .unknownError,
-                exitCode: result.exitCode,
-                durationMs: result.durationMs
-            )
-        }
-
-        let incomingAccountId = Sub2WeeklyQuota.validatedAccountId(incoming?.accountId)
-        let persistedAccountId = Sub2WeeklyQuota.validatedAccountId(defaults.string(forKey: accountKey))
-        let previousAccountId = sub2ActiveAccountId[cacheScope] ?? persistedAccountId
-        if sub2ActiveAccountId[cacheScope] == nil, let persistedAccountId {
-            sub2ActiveAccountId[cacheScope] = persistedAccountId
-        }
-        // 已有账号来源标识（内存或持久化）时，严格拒收无 accountId 的匿名 4 列结果（以及非纯数字非法 accountId），绝不与原账号缓存混拼或覆盖
-        let hasInvalidAccountId = (incoming?.accountId != nil && incomingAccountId == nil)
-        let rejectedAnonymousIncoming = (incoming != nil && previousAccountId != nil && incomingAccountId == nil)
-        let rejectedIncoming = hasInvalidAccountId || rejectedAnonymousIncoming
-        let effectiveIncoming: Sub2QuotaSnapshot? = rejectedIncoming ? nil : incoming
-        let effectiveFetchErrMsg: String? = rejectedIncoming
-            ? Sub2ErrorKind.remoteCommandFailed.userFacingMessage
-            : fetchErrMsg
-        if rejectedIncoming {
-            appLogSubprocessFailure(
-                module: .sub2,
-                category: .invalidOutput,
-                exitCode: result.exitCode,
-                durationMs: result.durationMs
-            )
-        }
-        func isAcceptableSub2Sample(_ sample: Sub2WeeklyQuota?) -> Bool {
-            guard let sample else { return false }
-            return sample.sampledAt <= now.addingTimeInterval(60) && sample.resetsAt >= sample.sampledAt
-        }
-        let hasAcceptableIncoming = isAcceptableSub2Sample(effectiveIncoming?.fiveHour) || isAcceptableSub2Sample(effectiveIncoming?.weekly)
-        var accountSwitched = false
-        if let incomingAccountId, hasAcceptableIncoming {
-            if previousAccountId != incomingAccountId {
-                accountSwitched = true
-                defaults.removeObject(forKey: fiveKey)
-                defaults.removeObject(forKey: weekKey)
-                sub2Pending[cacheScope] = nil
-                sub2PendingFiveHour[cacheScope] = nil
-            }
-            sub2ActiveAccountId[cacheScope] = incomingAccountId
-            defaults.set(incomingAccountId, forKey: accountKey)
-        }
-        let effectiveAccountId = sub2ActiveAccountId[cacheScope] ?? previousAccountId
-        let allowLegacyFallback = (user == nil && port == nil && !accountSwitched && effectiveAccountId == nil)
-
-        func reconcileWindow(
-            sample: Sub2WeeklyQuota?,
-            cacheKey: String,
-            fallbackKey: String?,
-            legacyKey: String?,
-            pendingMap: inout [String: Sub2WeeklyQuota],
-            label: String
-        ) -> (latest: Sub2WeeklyQuota?, warning: String?, updated: Bool) {
-            var latest = defaults.string(forKey: cacheKey).flatMap(Sub2WeeklyQuota.init(row:))
-            if latest == nil, let fallbackKey {
-                if let fallback = defaults.string(forKey: fallbackKey).flatMap(Sub2WeeklyQuota.init(row:)) {
-                    latest = fallback
-                    defaults.set(fallback.cacheRow, forKey: cacheKey)
-                }
-            }
-            if latest == nil, let legacyKey,
-               let legacy = defaults.string(forKey: legacyKey).flatMap(Sub2WeeklyQuota.init(row:)),
-               legacy.used > 0 {
-                latest = legacy
-                defaults.set(legacy.cacheRow, forKey: cacheKey)
-            }
-            var warning: String? = effectiveFetchErrMsg ?? "暂未取得有效\(label)额度"
-            var updated = false
-            if let sample, sample.sampledAt >= (latest?.sampledAt ?? .distantPast),
-               sample.sampledAt <= now.addingTimeInterval(60), sample.resetsAt >= sample.sampledAt {
-                let pending = pendingMap[cacheScope]
-                if sample.needsConfirmation(after: latest, pending: pending) {
-                    if sample.sampledAt > (pending?.sampledAt ?? .distantPast) {
-                        appLog("sub2 \(label)额度待确认：已用 \(Int(sample.used.rounded()))%，采样 \(Self.hm(sample.sampledAt, now: now))")
-                        pendingMap[cacheScope] = sample
-                    }
-                    warning = "等待上游确认额度"
-                } else {
-                    pendingMap[cacheScope] = nil
-                    latest = sample
-                    defaults.set(sample.cacheRow, forKey: cacheKey)
-                    defaults.set(now, forKey: "sub2QuotaCheckedAt")
-                    warning = nil
-                    updated = true
-                }
-            }
-            return (latest, warning, updated)
-        }
-
-        let fiveRes = reconcileWindow(
-            sample: effectiveIncoming?.fiveHour,
-            cacheKey: fiveKey,
-            fallbackKey: allowLegacyFallback ? ("sub2FiveHourVerified." + host) : nil,
-            legacyKey: nil,
-            pendingMap: &sub2PendingFiveHour,
-            label: "5小时"
-        )
-        let weekRes = reconcileWindow(
-            sample: effectiveIncoming?.weekly,
-            cacheKey: weekKey,
-            fallbackKey: allowLegacyFallback ? ("sub2WeeklyVerified." + host) : nil,
-            legacyKey: allowLegacyFallback ? ("sub2WeeklyQuota." + host) : nil,
-            pendingMap: &sub2Pending,
-            label: "周"
-        )
-
-        if let effectiveFetchErrMsg, effectiveIncoming == nil {
-            gptSyncState = .failed(effectiveFetchErrMsg)
-        } else if fiveRes.updated || weekRes.updated {
-            gptSyncState = .ok
-        } else if let w = weekRes.warning ?? fiveRes.warning {
-            gptSyncState = .failed(w)
-        } else {
-            gptSyncState = .ok
-        }
-
-        func windowUpdate(_ window: MenuQuotaWindow, res: (latest: Sub2WeeklyQuota?, warning: String?, updated: Bool)) -> (MenuQuotaWindow, Double?, Date?, Date, Bool) {
-            guard let sample = res.latest else {
-                return (window, nil, nil, now, !accountSwitched)
-            }
-            let pct = Sub2WeeklyQuota.displayPercent(for: sample)
-            let stale = res.warning != nil || sample.resetsAt <= now || now.timeIntervalSince(sample.sampledAt) > 900
-            return (window, Double(pct) / 100.0, sample.resetsAt, sample.sampledAt, stale)
-        }
-
-        updateMenuQuotas([
-            windowUpdate(.codexFiveHour, res: fiveRes),
-            windowUpdate(.codexWeekly, res: weekRes)
-        ], now: now)
-
-        let badge = Sub2WeeklyQuota.badge(
-            fiveHour: fiveRes.latest,
-            weekly: weekRes.latest,
-            fiveWarning: fiveRes.warning,
-            weeklyWarning: weekRes.warning,
-            now: now
-        )
-        codexNote = effectiveFetchErrMsg ?? (badge["note"] as? String ?? "")
-        lastGptQuota = "\(Self.clock(from: now)) sub2 · \(badge["text"] as? String ?? "")"
-        if fiveRes.updated || weekRes.updated {
-            let fText = MenuQuotaWindow.codexFiveHour.title(for: menuQuotaReadings[.codexFiveHour], now: now)
-            let wText = MenuQuotaWindow.codexWeekly.title(for: menuQuotaReadings[.codexWeekly], now: now)
-            appLog("GPT 额度（远端）：\(fText)，\(wText)")
+            CodexQuotaSource.queryLiveDetailed(binary: bin, done: finish)
         }
     }
 
@@ -422,7 +118,7 @@ extension App {
             }
         }
         if let gen, gen != codexRequestGen { return }
-        guard gptQuotaEnabled, case .codex = Self.resolveGptChannel() else { return }
+        guard gptQuotaEnabled else { return }
 
         let liveExtracted = rateLimits.map { CodexQuotaSource.extractWindows(from: $0) }
         let liveSucceeded = (liveExtracted?.hasAnyWindow == true)
@@ -568,7 +264,7 @@ extension App {
 
     private func persistAgyVerifiedCache(identity: PowertoolsQuotaCache.AccountIdentity, now: Date) {
         guard case .verified(let email, let sinceMs) = identity,
-              let key = agyVerifiedCacheDefaultsKey() else { return }
+               let key = agyVerifiedCacheDefaultsKey() else { return }
         let digest = agyEmailDigest(email)
         var winPayload: [String: [String: Any]] = [:]
         for (window, wireKey) in Self.agyCacheKeyMap {
@@ -582,6 +278,9 @@ extension App {
             ]
             if let reset = r.resetsAt {
                 item["resetsAt"] = reset.timeIntervalSince1970
+            }
+            if r.blockedByWeeklyLimit {
+                item["blockedByWeeklyLimit"] = true
             }
             winPayload[wireKey] = item
         }
@@ -634,7 +333,14 @@ extension App {
                 guard resetEpoch.isFinite, resetEpoch >= 0, resetEpoch <= maxValidEpochSec else { continue }
                 resetsAt = Date(timeIntervalSince1970: resetEpoch)
             }
-            let reading = MenuQuotaReading(remaining: remaining, resetsAt: resetsAt, sampledAt: sampledAt, stale: true)
+            let blocked = (item["blockedByWeeklyLimit"] as? Bool) == true
+            let reading = MenuQuotaReading(
+                remaining: remaining,
+                resetsAt: resetsAt,
+                sampledAt: sampledAt,
+                stale: true,
+                blockedByWeeklyLimit: blocked
+            )
             if window.isFresh(reading, now: now) {
                 restored[window] = reading
             }
@@ -692,13 +398,13 @@ extension App {
             if agySyncState == .accountUnknown { agySyncState = .idle }
 
             let restored = loadAgyVerifiedCache(for: identity, now: now)
-            let atomicUpdates: [(MenuQuotaWindow, Double?, Date?, Date, Bool)] = Self.agyAllWindows.map { w in
+            let atomicUpdates: [QuotaWindowUpdate] = Self.agyAllWindows.map { w in
                 if let r = restored[w] {
-                    return (w, r.remaining, r.resetsAt, r.sampledAt, true)
+                    return QuotaWindowUpdate(window: w, remaining: r.remaining, resetsAt: r.resetsAt, sampledAt: r.sampledAt, stale: true, blockedByWeeklyLimit: r.blockedByWeeklyLimit)
                 }
-                return (w, nil, nil, now, false)
+                return QuotaWindowUpdate(window: w, remaining: nil, resetsAt: nil, sampledAt: now, stale: false)
             }
-            updateMenuQuotas(atomicUpdates, now: now)
+            applyQuotaWindowUpdates(atomicUpdates, now: now)
             if wasDifferentVerified {
                 appLog("Antigravity 检测到账号切换（\(identity.anonymizedTag)），已原子切换状态")
             } else if !restored.isEmpty {
@@ -732,9 +438,10 @@ extension App {
         let targets = activeAntigravityWindows()
         guard !targets.isEmpty else { return false }
         return targets.contains { w in
+            if agyNotReportedWindows.contains(w) { return false }
             guard let r = menuQuotaReadings[w], w.isFresh(r, now: now) else { return true }
             if r.stale { return true }
-            if r.resetsAt == nil && r.remaining >= 1.0 && now.timeIntervalSince(r.sampledAt) >= MenuQuotaReading.noResetProactiveRefreshAge {
+            if r.resetsAt == nil && !r.blockedByWeeklyLimit && r.remaining >= 1.0 && now.timeIntervalSince(r.sampledAt) >= MenuQuotaReading.noResetProactiveRefreshAge {
                 return true
             }
             return false
@@ -804,23 +511,36 @@ extension App {
 
         powertoolsQuotaFingerprint = fp
 
-        var updates: [(window: MenuQuotaWindow, remaining: Double?, resetsAt: Date?, sampledAt: Date, stale: Bool)] = []
+        var updates: [QuotaWindowUpdate] = []
         for window in Self.agyAllWindows {
             if let incoming = snap.readings[window] {
                 if sameConfirmedScope && !canReplaceExisting(window, with: incoming.sampledAt, now: now) {
                     continue
                 }
                 agyNotReportedWindows.remove(window)
-                updates.append((window, incoming.remaining, incoming.resetsAt, incoming.sampledAt, false))
+                updates.append(QuotaWindowUpdate(
+                    window: window,
+                    remaining: incoming.remaining,
+                    resetsAt: incoming.resetsAt,
+                    sampledAt: incoming.sampledAt,
+                    stale: false,
+                    blockedByWeeklyLimit: incoming.blockedByWeeklyLimit
+                ))
             } else if !sameConfirmedScope {
-                updates.append((window, nil, nil, now, false))
+                updates.append(QuotaWindowUpdate(window: window, remaining: nil, resetsAt: nil, sampledAt: now, stale: false))
             }
         }
 
         var projected = menuQuotaReadings
         for u in updates {
             if let rem = u.remaining {
-                projected[u.window] = MenuQuotaReading(remaining: rem, resetsAt: u.resetsAt, sampledAt: u.sampledAt, stale: u.stale)
+                projected[u.window] = MenuQuotaReading(
+                    remaining: rem,
+                    resetsAt: u.resetsAt,
+                    sampledAt: u.sampledAt,
+                    stale: u.stale,
+                    blockedByWeeklyLimit: u.blockedByWeeklyLimit
+                )
             } else if !u.stale {
                 projected[u.window] = nil
             }
@@ -832,6 +552,7 @@ extension App {
                   let r = projected[w],
                   !r.stale,
                   r.resetsAt == nil,
+                  !r.blockedByWeeklyLimit,
                   r.remaining >= 1.0,
                   w.isFresh(r, now: now),
                   now.timeIntervalSince(r.sampledAt) < MenuQuotaReading.noResetProactiveRefreshAge else { return false }
@@ -846,11 +567,11 @@ extension App {
         }
 
         if !updates.isEmpty {
-            updateMenuQuotas(updates, now: now)
+            applyQuotaWindowUpdates(updates, now: now)
             if case .verified = snap.identity {
                 persistAgyVerifiedCache(identity: snap.identity, now: now)
             }
-            let logWindows: [MenuQuotaWindow] = [.geminiFiveHour, .geminiWeekly, .claudeWeekly].filter { $0.isEnabled() }
+            let logWindows: [MenuQuotaWindow] = [.geminiFiveHour, .geminiWeekly, .claudeFiveHour, .claudeWeekly].filter { $0.isEnabled() }
             let result = logWindows.map { $0.title(for: menuQuotaReadings[$0], now: now) }.joined(separator: "，")
             if result != agyLastResult {
                 agyLastResult = result
@@ -869,8 +590,6 @@ extension App {
         agyPendingFollowUpWhy = why
     }
 
-    /// 电脑刚唤醒时 Wi-Fi 与代理隧道通常需要数秒重建：先零开销同步本地缓存并刷新到期展示，
-    /// 延迟 `delay` 秒再尝试 `agy` 补齐，避免断网瞬间刷新令牌超时触发浏览器交互登录。
     func scheduleAntigravityPostWakeRefresh(delay: TimeInterval = App.agyWakeQuietInterval, now: Date = Date()) {
         let target = now.addingTimeInterval(max(0, delay))
         if target > agyWakeQuietUntil { agyWakeQuietUntil = target }
@@ -899,7 +618,21 @@ extension App {
             if why == .turnEnd || why == .now { enqueueAgyFollowUp(why) }
             return
         }
-        if syncAntigravityFromPowertoolsCache(now: now) { return }
+        let cacheFullyCovered = syncAntigravityFromPowertoolsCache(now: now)
+        if cacheFullyCovered {
+            // 用户主动点开弹窗时，若本地缓存样本已超过 90 秒未刷新（如 Antigravity 空闲未落盘），后台补跑一次 CLI 确保数字新鲜
+            if why == .menuOpen {
+                let newestAgyAge: TimeInterval = activeAntigravityWindows()
+                    .compactMap { menuQuotaReadings[$0]?.sampledAt }
+                    .max()
+                    .map { now.timeIntervalSince($0) } ?? .infinity
+                if newestAgyAge < 90 {
+                    return
+                }
+            } else {
+                return
+            }
+        }
         let (alignedIdentity, _) = reconcileAntigravityIdentity(now: now)
         if alignedIdentity == .invalid { return }
 
@@ -915,7 +648,7 @@ extension App {
         case .now:
             shouldAsk = true
         case .menuOpen:
-            shouldAsk = needsRecovery ? (retryReady && since >= 15) : (since >= 45)
+            shouldAsk = needsRecovery ? (retryReady && since >= 15) : (since >= 30)
         case .turnEnd:
             shouldAsk = needsRecovery ? (retryReady && since >= 30) : (since >= 180)
         case .tick:
@@ -1078,7 +811,7 @@ extension App {
         ]
 
         let cliObservedAt = min(cliStartedAt, now)
-        var updates: [(window: MenuQuotaWindow, remaining: Double?, resetsAt: Date?, sampledAt: Date, stale: Bool)] = []
+        var updates: [QuotaWindowUpdate] = []
         var newNotReported: Set<MenuQuotaWindow> = []
         if let quota {
             agyConsecutiveFailures = 0
@@ -1093,33 +826,40 @@ extension App {
                     return d
                 }()
                 if let bar = bars.first(where: { $0["group"] as? String == entry.group && $0["label"] as? String == entry.label }) {
+                    if bar["disabled"] as? Bool == true && bar["blockedByWeekly"] as? Bool != true {
+                        // 上游显式标记该桶未启用（且非周限额耗尽封顶）：清空旧虚假读数，不冒充 100%
+                        newNotReported.insert(entry.window)
+                        updates.append(QuotaWindowUpdate(window: entry.window, remaining: nil, resetsAt: nil, sampledAt: now, stale: false))
+                        continue
+                    }
+                    let isBlocked = (bar["blockedByWeekly"] as? Bool) == true
                     let reset = (bar["reset"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) }
                     if let reset, reset <= now {
                         if let d = usableDisk {
-                            updates.append((entry.window, d.remaining, d.resetsAt, d.sampledAt, false))
+                            updates.append(QuotaWindowUpdate(window: entry.window, remaining: d.remaining, resetsAt: d.resetsAt, sampledAt: d.sampledAt, stale: false, blockedByWeeklyLimit: d.blockedByWeeklyLimit))
                         } else if canReplaceExisting(entry.window, with: cliObservedAt, now: now) {
-                            updates.append((entry.window, 1.0, reset, cliObservedAt, true))
+                            updates.append(QuotaWindowUpdate(window: entry.window, remaining: 1.0, resetsAt: reset, sampledAt: cliObservedAt, stale: true))
                         }
                     } else if let left = bar["left"] as? Double {
                         if let d = usableDisk, d.sampledAt > cliObservedAt {
-                            updates.append((entry.window, d.remaining, d.resetsAt, d.sampledAt, false))
+                            updates.append(QuotaWindowUpdate(window: entry.window, remaining: d.remaining, resetsAt: d.resetsAt, sampledAt: d.sampledAt, stale: false, blockedByWeeklyLimit: d.blockedByWeeklyLimit))
                             continue
                         }
                         if !canReplaceExisting(entry.window, with: cliObservedAt, now: now) {
                             continue
                         }
-                        updates.append((entry.window, left, reset, cliObservedAt, false))
+                        updates.append(QuotaWindowUpdate(window: entry.window, remaining: left, resetsAt: reset, sampledAt: cliObservedAt, stale: false, blockedByWeeklyLimit: isBlocked))
                     } else if let d = usableDisk {
-                        updates.append((entry.window, d.remaining, d.resetsAt, d.sampledAt, false))
+                        updates.append(QuotaWindowUpdate(window: entry.window, remaining: d.remaining, resetsAt: d.resetsAt, sampledAt: d.sampledAt, stale: false, blockedByWeeklyLimit: d.blockedByWeeklyLimit))
                     } else {
                         newNotReported.insert(entry.window)
-                        updates.append((entry.window, nil, nil, now, true))
+                        updates.append(QuotaWindowUpdate(window: entry.window, remaining: nil, resetsAt: nil, sampledAt: now, stale: true))
                     }
                 } else if let d = usableDisk {
-                    updates.append((entry.window, d.remaining, d.resetsAt, d.sampledAt, false))
+                    updates.append(QuotaWindowUpdate(window: entry.window, remaining: d.remaining, resetsAt: d.resetsAt, sampledAt: d.sampledAt, stale: false, blockedByWeeklyLimit: d.blockedByWeeklyLimit))
                 } else {
                     newNotReported.insert(entry.window)
-                    updates.append((entry.window, nil, nil, now, true))
+                    updates.append(QuotaWindowUpdate(window: entry.window, remaining: nil, resetsAt: nil, sampledAt: now, stale: true))
                 }
             }
             agyNotReportedWindows = newNotReported
@@ -1132,17 +872,17 @@ extension App {
                    let fresh = liveSnap?.readings[entry.window],
                    entry.window.isFresh(fresh, now: now),
                    canReplaceExisting(entry.window, with: fresh.sampledAt, now: now) {
-                    updates.append((entry.window, fresh.remaining, fresh.resetsAt, fresh.sampledAt, false))
+                    updates.append(QuotaWindowUpdate(window: entry.window, remaining: fresh.remaining, resetsAt: fresh.resetsAt, sampledAt: fresh.sampledAt, stale: false, blockedByWeeklyLimit: fresh.blockedByWeeklyLimit))
                 } else {
-                    updates.append((entry.window, nil, nil, now, true))
+                    updates.append(QuotaWindowUpdate(window: entry.window, remaining: nil, resetsAt: nil, sampledAt: now, stale: true))
                 }
             }
         }
 
-        updateMenuQuotas(updates, now: now)
+        applyQuotaWindowUpdates(updates, now: now)
 
         if quota != nil {
-            if !newNotReported.isEmpty || antigravityNeedsRecovery(now: now) {
+            if antigravityNeedsRecovery(now: now) {
                 let busy = agyBusyAt.map { now.timeIntervalSince($0) < 600 } ?? false
                 agyNextRetryAt = now.addingTimeInterval(busy ? 300 : 900)
             } else {
@@ -1225,7 +965,6 @@ extension App {
         return Int((clamped * 100).rounded())
     }
 
-    /// 额度汇总或用户状态，哪种都认（汇总优先）
     static func antigravityParse(_ obj: Any) -> [String: Any]? { antigravitySummary(obj) ?? antigravityQuota(obj) }
 
     static func antigravityResetTime(_ stamp: String) -> Date? {
@@ -1269,16 +1008,26 @@ extension App {
             let isGemini = title.lowercased() == "gemini models" || title == "Gemini 模型"
             let isGPT = !isGemini && (title.contains("Claude") || title.contains("GPT"))
             let name = isGemini ? "Gemini" : isGPT ? "Claude/GPT" : title
+            let pool = isGemini ? "Gemini" : isGPT ? "Claude/GPT" : title.replacingOccurrences(of: "^Gemini\\s+(\\d+\\s+)?", with: "", options: .regularExpression)
             let buckets = g["buckets"] as? [[String: Any]] ?? []
-            var cands: [(win: String, window: String, left: Double, reset: Date?)] = []
+            var activeCands: [(win: String, window: String, left: Double, reset: Date?)] = []
+            var disabledBuckets: [(win: String, window: String, reset: Date?)] = []
+
             for b in buckets {
                 let win = (b["window"] as? String ?? "").lowercased()
                 let fallbackLabel = ((b["displayName"] as? String) ?? (b["name"] as? String)).flatMap { $0.isEmpty ? nil : $0 } ?? win
                 let window = ["weekly": "本周", "daily": "今日", "5h": "5小时"][win] ?? fallbackLabel
                 let resetStamp = (b["resetTime"] as? String) ?? (b["reset_time"] as? String)
                 let rawResetDate = resetStamp.flatMap(antigravityResetTime)
-                let hasIdentity = !win.isEmpty || !window.isEmpty || (b["id"] as? String)?.isEmpty == false || rawResetDate != nil
+                let isDisabled = (b["disabled"] as? Bool) == true
 
+                if isDisabled {
+                    // 参考 CodexBar：disabled 为 true 的桶（如周额度耗尽后 5h 返回 disabled:true, remaining_fraction:1）绝不可当作有效 100% 满额
+                    disabledBuckets.append((win, window, rawResetDate))
+                    continue
+                }
+
+                let hasIdentity = !win.isEmpty || !window.isEmpty || (b["id"] as? String)?.isEmpty == false || rawResetDate != nil
                 let left: Double
                 switch parseFraction(b, keys: ["remainingFraction", "remaining_fraction"]) {
                 case .value(let v):
@@ -1290,19 +1039,22 @@ extension App {
                     continue
                 }
                 let resetDate = normalizedAntigravityReset(rawResetDate, remaining: left)
-                cands.append((win, window, left, resetDate))
+                activeCands.append((win, window, left, resetDate))
             }
-            let tightest = cands.reduce(nil as (win: String, window: String, left: Double, reset: Date?)?) { best, c in
+
+            let exhaustedWeekly = activeCands.first { $0.win == "weekly" && $0.left <= 0 }
+            let tightest = activeCands.reduce(nil as (win: String, window: String, left: Double, reset: Date?)?) { best, c in
                 guard let b = best else { return c }
                 return c.left < b.left || (c.left == b.left && (c.reset ?? .distantPast) > (b.reset ?? .distantPast)) ? c : b
             }
             guard let t = tightest else { continue }
-            let five = cands.first { $0.win == "5h" }
+            let five = activeCands.first { $0.win == "5h" }
             let pick = t.left > 0.1 && five != nil && five!.left < 1 ? five! : t
-            rows.append((cands.count > 1 ? "\(name) \(pick.window)" : name, pick.left, pick.reset))
-            let pool = isGemini ? "Gemini" : isGPT ? "Claude/GPT" : title.replacingOccurrences(of: "^Gemini\\s+(\\d+\\s+)?", with: "", options: .regularExpression)
-            let order = ["5h": 0, "daily": 1, "weekly": 2]
-            for c in cands.sorted(by: { (order[$0.win] ?? 3) < (order[$1.win] ?? 3) }) {
+            let totalKnownSlots = activeCands.count + (exhaustedWeekly != nil && disabledBuckets.contains(where: { $0.win == "5h" }) ? 1 : 0)
+            rows.append((totalKnownSlots > 1 ? "\(name) \(pick.window)" : name, pick.left, pick.reset))
+
+            var groupBars: [(win: String, dict: [String: Any])] = []
+            for c in activeCands {
                 var bar: [String: Any] = ["label": "\(pool) \(c.window)", "left": c.left, "group": pool]
                 if let d = c.reset {
                     let sec = d.timeIntervalSince1970
@@ -1310,7 +1062,35 @@ extension App {
                         bar["reset"] = Int(sec)
                     }
                 }
-                bars.append(bar)
+                groupBars.append((c.win, bar))
+            }
+            for db in disabledBuckets {
+                if db.win == "5h", let wk = exhaustedWeekly {
+                    var bar: [String: Any] = [
+                        "label": "\(pool) \(db.window)",
+                        "left": 0.0,
+                        "group": pool,
+                        "disabled": true,
+                        "blockedByWeekly": true
+                    ]
+                    if let d = db.reset ?? wk.reset {
+                        let sec = d.timeIntervalSince1970
+                        if sec.isFinite && sec >= 0 && sec <= PowertoolsQuotaCache.maxValidEpochMs / 1000.0 {
+                            bar["reset"] = Int(sec)
+                        }
+                    }
+                    groupBars.append((db.win, bar))
+                } else {
+                    groupBars.append((db.win, [
+                        "label": "\(pool) \(db.window)",
+                        "group": pool,
+                        "disabled": true
+                    ]))
+                }
+            }
+            let order = ["5h": 0, "daily": 1, "weekly": 2]
+            for item in groupBars.sorted(by: { (order[$0.win] ?? 3) < (order[$1.win] ?? 3) }) {
+                bars.append(item.dict)
             }
         }
         guard !rows.isEmpty else { return nil }

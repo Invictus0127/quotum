@@ -2,20 +2,12 @@ import Foundation
 
 /// 纯白名单子进程日志模块名（严禁动态拼接外部输入）
 enum SubprocessLogModule: String, Equatable {
-    case sub2 = "sub2"
     case codex = "codex"
     case agy = "agy"
 }
 
 /// 纯白名单子进程错误分类（stderr 仅在内存中匹配映射至此固定枚举，严禁向日志写入任何原始或脱敏后的子进程输出字符）
 enum SubprocessErrorCategory: String, Equatable {
-    case invalidConfig = "invalid_config"
-    case sshTimeout = "ssh_timeout"
-    case sshAuthFailed = "ssh_auth_failed"
-    case sshConnectionRefused = "ssh_connection_refused"
-    case sshHostUnresolved = "ssh_host_unresolved"
-    case sshNetworkUnreachable = "ssh_network_unreachable"
-    case psqlQueryFailed = "psql_query_failed"
     case codexAuthRequired = "codex_auth_required"
     case codexOffline = "codex_offline"
     case codexBinaryMissing = "codex_binary_missing"

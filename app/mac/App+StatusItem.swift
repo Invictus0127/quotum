@@ -4,6 +4,15 @@ import ServiceManagement
 extension App: NSMenuDelegate, NSPopoverDelegate {
     // MARK: 纯原生菜单栏实时额度与快捷控制
 
+    struct QuotaWindowUpdate {
+        let window: MenuQuotaWindow
+        let remaining: Double?
+        let resetsAt: Date?
+        let sampledAt: Date
+        let stale: Bool
+        var blockedByWeeklyLimit: Bool = false
+    }
+
     func setupStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.autosaveName = "QuotumStatusItem"
@@ -44,11 +53,12 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
             return
         }
         refreshAntigravityQuota(.menuOpen)
-        refreshCodexQuota(.tick)
+        refreshCodexQuota(.menuOpen)
 
         let popover = ensureQuotaPopover()
         refreshQuotaPopover(force: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        refreshQuotaPopover(force: true)
         popover.contentViewController?.view.window?.makeKey()
     }
 
@@ -124,13 +134,25 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
     }
 
     func updateMenuQuotas(_ updates: [(window: MenuQuotaWindow, remaining: Double?, resetsAt: Date?, sampledAt: Date, stale: Bool)], now: Date = Date()) {
+        applyQuotaWindowUpdates(updates.map {
+            QuotaWindowUpdate(window: $0.window, remaining: $0.remaining, resetsAt: $0.resetsAt, sampledAt: $0.sampledAt, stale: $0.stale)
+        }, now: now)
+    }
+
+    func applyQuotaWindowUpdates(_ updates: [QuotaWindowUpdate], now: Date = Date()) {
         for item in updates {
             let window = item.window
             if !window.isEnabled() {
                 menuQuotaReadings[window] = nil
             } else if let remaining = item.remaining, remaining.isFinite {
                 let clamped = max(0.0, min(1.0, remaining))
-                let candidate = MenuQuotaReading(remaining: clamped, resetsAt: item.resetsAt, sampledAt: item.sampledAt, stale: item.stale)
+                let candidate = MenuQuotaReading(
+                    remaining: clamped,
+                    resetsAt: item.resetsAt,
+                    sampledAt: item.sampledAt,
+                    stale: item.stale,
+                    blockedByWeeklyLimit: item.blockedByWeeklyLimit
+                )
                 menuQuotaReadings[window] = candidate.rolledOver(now: now)
             } else if item.stale {
                 if var existing = menuQuotaReadings[window]?.rolledOver(now: now) {
@@ -183,9 +205,9 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
                     gptSyncState: gptSyncState,
                     agyNotReported: agyNotReportedWindows,
                     now: now)
-        let fitting = view.fittingSize
-        if fitting.width > 0, fitting.height > 0 {
-            quotaPopover?.contentSize = NSSize(width: 300, height: fitting.height)
+        let targetHeight = view.measuredHeight(forWidth: QuotaPopoverView.popoverWidth)
+        if targetHeight > 0 {
+            quotaPopover?.contentSize = NSSize(width: QuotaPopoverView.popoverWidth, height: targetHeight)
         }
     }
 
@@ -236,11 +258,9 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
             for w in enabledWindowsChanged { agyNotReportedWindows.remove(w) }
             if agyInFlight {
                 if agyActiveInFlightGen != agyRequestGen {
-                    // 在途请求属于全关前已作废的旧代次：排队补查，待旧请求结束后立即拉起新代次刷新
                     agySyncState = .syncing
                     enqueueAgyFollowUp(.now)
                 }
-                // 另一平台已触发同一有效代次的共用刷新且仍在途：不推进代次，等在途回调落地同时更新两家
                 updateStatusBarButton()
                 if quotaPopover?.isShown == true { refreshQuotaPopover() }
             } else {
@@ -253,7 +273,6 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
             for w in enabledWindowsChanged { agyNotReportedWindows.remove(w) }
             updateMenuQuotas(enabledWindowsChanged.map { ($0, nil, nil, Date(), false) })
             if !anyAntigravityQuotaEnabled {
-                // 仅当 Gemini 与 Claude 全部关闭时才作废在途代次并重置共享同步态
                 agyRequestGen &+= 1
                 agyConsecutiveFailures = 0
                 agyNextRetryAt = .distantPast
@@ -305,9 +324,15 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
     }
 }
 
-// MARK: 纯原生实时额度卡片（苹果原生克制质感、深浅色自适应）
+// MARK: 纯原生实时额度卡片（兼容 macOS 13..26 Liquid Glass 容器边距、左右对称零裁切）
 
 final class QuotaPopoverView: NSView {
+    static let popoverWidth: CGFloat = 324
+    static let horizontalPadding: CGFloat = 18
+    static let topPadding: CGFloat = 14
+    static let bottomPadding: CGFloat = 11
+
+    private let root = NSStackView()
     private let headerTitle = NSTextField(labelWithString: "剩余额度")
     private let liveDot = NSView()
     private var liveDotColor: NSColor = .tertiaryLabelColor
@@ -325,18 +350,21 @@ final class QuotaPopoverView: NSView {
         self.refreshButton = HoverActionButton(title: "立即刷新", action: onRefreshNow)
         self.preferencesButton = HoverActionButton(title: "偏好设置…", action: onOpenPreferences)
         self.quitButton = HoverActionButton(title: "退出", action: onQuit)
-        super.init(frame: NSRect(x: 0, y: 0, width: 300, height: 220))
+        super.init(frame: NSRect(x: 0, y: 0, width: Self.popoverWidth, height: 220))
         setupLayout()
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
     private func setupLayout() {
-        translatesAutoresizingMaskIntoConstraints = false
-        widthAnchor.constraint(equalToConstant: 300).isActive = true
+        // 关键：作为 NSPopover.contentViewController.view，必须保持 translatesAutoresizingMaskIntoConstraints = true，
+        // 让 _NSPopoverWindow（尤其 macOS 26 Liquid Glass 容器）完全接管自身 frame 与圆角安全区，杜绝固定 widthAnchor 导致内容右移贴边被裁切！
+        translatesAutoresizingMaskIntoConstraints = true
+        autoresizingMask = [.width, .height]
 
         headerTitle.font = .systemFont(ofSize: 12, weight: .semibold)
         headerTitle.textColor = .secondaryLabelColor
+        headerTitle.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
 
         liveDot.translatesAutoresizingMaskIntoConstraints = false
         liveDot.wantsLayer = true
@@ -348,20 +376,28 @@ final class QuotaPopoverView: NSView {
 
         freshnessLabel.font = .systemFont(ofSize: 11, weight: .regular)
         freshnessLabel.textColor = .tertiaryLabelColor
+        freshnessLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        freshnessLabel.setContentHuggingPriority(.required, for: .horizontal)
 
         let statusGroup = NSStackView(views: [liveDot, freshnessLabel])
         statusGroup.orientation = .horizontal
         statusGroup.alignment = .centerY
         statusGroup.spacing = 5
+        statusGroup.setContentCompressionResistancePriority(.required, for: .horizontal)
+        statusGroup.setContentHuggingPriority(.required, for: .horizontal)
 
-        let header = NSStackView(views: [headerTitle, NSView(), statusGroup])
+        let headerSpacer = NSView()
+        headerSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        headerSpacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let header = NSStackView(views: [headerTitle, headerSpacer, statusGroup])
         header.orientation = .horizontal
         header.alignment = .centerY
         header.translatesAutoresizingMaskIntoConstraints = false
 
         rowsStack.orientation = .vertical
         rowsStack.alignment = .leading
-        rowsStack.spacing = 10
+        rowsStack.spacing = 11
         rowsStack.translatesAutoresizingMaskIntoConstraints = false
 
         emptyLabel.font = .systemFont(ofSize: 12.5, weight: .regular)
@@ -375,13 +411,18 @@ final class QuotaPopoverView: NSView {
         rightFooterGroup.orientation = .horizontal
         rightFooterGroup.alignment = .centerY
         rightFooterGroup.spacing = 4
+        rightFooterGroup.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        let footer = NSStackView(views: [refreshButton, NSView(), rightFooterGroup])
+        let footerSpacer = NSView()
+        footerSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        footerSpacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let footer = NSStackView(views: [refreshButton, footerSpacer, rightFooterGroup])
         footer.orientation = .horizontal
         footer.alignment = .centerY
         footer.translatesAutoresizingMaskIntoConstraints = false
 
-        let root = NSStackView(views: [header, rowsStack, divider, footer])
+        root.setViews([header, rowsStack, divider, footer], in: .leading)
         root.orientation = .vertical
         root.alignment = .leading
         root.spacing = 11
@@ -391,17 +432,38 @@ final class QuotaPopoverView: NSView {
         root.translatesAutoresizingMaskIntoConstraints = false
         addSubview(root)
 
+        let guide = safeAreaLayoutGuide
         NSLayoutConstraint.activate([
-            root.topAnchor.constraint(equalTo: topAnchor, constant: 13),
-            root.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -9),
-            root.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-            root.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+            root.topAnchor.constraint(equalTo: guide.topAnchor, constant: Self.topPadding),
+            root.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: Self.horizontalPadding),
+            root.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -Self.horizontalPadding),
             header.widthAnchor.constraint(equalTo: root.widthAnchor),
             rowsStack.widthAnchor.constraint(equalTo: root.widthAnchor),
             divider.widthAnchor.constraint(equalTo: root.widthAnchor),
             footer.widthAnchor.constraint(equalTo: root.widthAnchor)
         ])
+        let bottomPin = root.bottomAnchor.constraint(lessThanOrEqualTo: guide.bottomAnchor, constant: -Self.bottomPadding)
+        bottomPin.priority = .defaultHigh
+        bottomPin.isActive = true
+
         refreshAppearanceColors()
+    }
+
+    /// 在真实容器宽度下测量内容所需总高度（避免把 root.bottom 强绑在旧高度 frame 上导致 fittingSize 锁死）。
+    func measuredHeight(forWidth fallbackWidth: CGFloat = popoverWidth) -> CGFloat {
+        if window == nil && abs(frame.width - fallbackWidth) > 0.5 {
+            frame = NSRect(x: 0, y: 0, width: fallbackWidth, height: max(frame.height, 220))
+        }
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+        let contentHeight = root.fittingSize.height
+        let safeVertical = safeAreaInsets.top + safeAreaInsets.bottom
+        return ceil(max(110, contentHeight + Self.topPadding + Self.bottomPadding + safeVertical))
+    }
+
+    override var fittingSize: NSSize {
+        let w = bounds.width > 0 ? bounds.width : Self.popoverWidth
+        return NSSize(width: w, height: measuredHeight(forWidth: w))
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -447,7 +509,6 @@ final class QuotaPopoverView: NSView {
             }
             for window in windows {
                 if !window.isAntigravity {
-                    // 当本机 Codex 返回了非常规周期（如 1h / 24h / 14d）时，不强行展示空的固定「5 小时 / 本周」槽位误导用户
                     if !activeExtras.isEmpty && readings[window] == nil {
                         continue
                     }
@@ -456,7 +517,11 @@ final class QuotaPopoverView: NSView {
                     addedAgyGroup = true
                 }
                 let reading = readings[window]
-                renderedReadings.append(reading?.rolledOver(now: now))
+                // 上游显式标记为当前套餐不适用的窗口（notReported 且无读数、整体同步已 ok），不计入缺失同步计数
+                let isExplicitlyNotApplicable = window.isAntigravity && reading == nil && agyNotReported.contains(window) && agySyncState == .ok
+                if !isExplicitlyNotApplicable {
+                    renderedReadings.append(reading?.rolledOver(now: now))
+                }
                 let row = QuotaRowView(
                     title: window.displayTitle(for: reading),
                     provider: window.provider,
@@ -516,8 +581,8 @@ final class QuotaPopoverView: NSView {
             freshnessLabel.stringValue = "未开启监控"
         } else if missingCount == 0 && staleReadings.isEmpty && !anySyncing && gptErrorMsg == nil && !agyError {
             liveDotColor = .systemGreen
-            let oldestSample = freshReadings.map(\.sampledAt).min() ?? now
-            let secs = max(0, Int(now.timeIntervalSince(oldestSample)))
+            let latestSample = freshReadings.map(\.sampledAt).max() ?? now
+            let secs = max(0, Int(now.timeIntervalSince(latestSample)))
             if secs < 45 { freshnessLabel.stringValue = "刚刚更新" }
             else if secs < 3600 { freshnessLabel.stringValue = "\(max(1, secs / 60)) 分钟前" }
             else { freshnessLabel.stringValue = "\(secs / 3600) 小时前" }
@@ -592,6 +657,7 @@ private final class QuotaRowView: NSView {
         let reading = reading?.rolledOver(now: now)
         let percent = MenuQuotaWindow.percentValue(for: reading, now: now)
         let isStale = reading?.stale == true
+        let isBlockedByWeekly = reading?.blockedByWeeklyLimit == true
 
         let iconView = NSImageView(image: QuotaBrandIcons.iconImage(for: provider, size: 14))
         iconView.translatesAutoresizingMaskIntoConstraints = false
@@ -603,19 +669,30 @@ private final class QuotaRowView: NSView {
         let titleLabel = NSTextField(labelWithString: title)
         titleLabel.font = .systemFont(ofSize: 13, weight: .medium)
         titleLabel.textColor = .labelColor
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let leftGroup = NSStackView(views: [iconView, titleLabel])
         leftGroup.orientation = .horizontal
         leftGroup.alignment = .centerY
         leftGroup.spacing = 6
+        leftGroup.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let valueLabel = NSTextField(labelWithString: percent.map { "\($0)%" } ?? "--")
         valueLabel.font = .monospacedDigitSystemFont(ofSize: 13.5, weight: .semibold)
+        valueLabel.alignment = .right
         valueLabel.textColor = percent != nil ? .labelColor : .tertiaryLabelColor
+        valueLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        valueLabel.setContentHuggingPriority(.required, for: .horizontal)
 
-        let topRow = NSStackView(views: [leftGroup, NSView(), valueLabel])
+        let rowSpacer = NSView()
+        rowSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        rowSpacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let topRow = NSStackView(views: [leftGroup, rowSpacer, valueLabel])
         topRow.orientation = .horizontal
         topRow.alignment = .centerY
+        topRow.spacing = 8
 
         let fillColor: NSColor = percent != nil ? QuotaBrandIcons.brandColor(for: provider) : .clear
         progressBar.configure(fraction: percent.map { Double($0) / 100.0 } ?? 0, fillColor: fillColor)
@@ -623,7 +700,15 @@ private final class QuotaRowView: NSView {
         let subtitleText: String
         if let pct = percent {
             let resetDesc = MenuQuotaWindow.formatResetDescription(for: reading, now: now)
-            if isStale, let reading {
+            if isBlockedByWeekly {
+                if isStale, let reading {
+                    let confirmedAt = MenuQuotaWindow.formatConfirmedTime(reading.sampledAt, now: now)
+                    subtitleText = resetDesc.map { "本周额度已用尽 · \($0)（上次确认 \(confirmedAt)）" }
+                        ?? "本周额度已用尽 · 上次确认 \(confirmedAt)"
+                } else {
+                    subtitleText = resetDesc.map { "本周额度已用尽 · \($0)" } ?? "本周额度已用尽 · 随周额度恢复"
+                }
+            } else if isStale, let reading {
                 let confirmedAt = MenuQuotaWindow.formatConfirmedTime(reading.sampledAt, now: now)
                 if reading.rolledOverFromReset {
                     if !isAntigravity, case .failed(let msg) = gptSyncState {
@@ -652,7 +737,7 @@ private final class QuotaRowView: NSView {
             case .binaryMissing: subtitleText = "未找到 Antigravity 命令行"
             case .accountUnknown: subtitleText = "正在确认当前账号…"
             case .failed(let msg): subtitleText = "\(msg)，稍后重试"
-            case .ok: subtitleText = notReported ? "本次未返回该窗口" : "等待同步"
+            case .ok: subtitleText = notReported ? "当前套餐不适用该限额" : "等待同步"
             case .syncing: subtitleText = "正在同步…"
             case .idle: subtitleText = "等待同步"
             }

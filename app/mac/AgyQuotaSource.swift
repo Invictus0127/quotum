@@ -530,34 +530,66 @@ enum AgyQuotaSource {
         }
 
         let cliTimeoutSecs = max(1, Int(timeout.rounded(.down)) - 3)
-        let launchCLI = {
+        let releaseAndNotifyIdle = {
+            activeQuery = false
+            if let onIdle {
+                DispatchQueue.global(qos: .utility).async { onIdle() }
+            }
+        }
+        let finishResponse: (RunResult) -> Void = { res in
+            let ms = Int(Date().timeIntervalSince(started) * 1000)
+            if let err = res.error {
+                done(nil, err, ms)
+                return
+            }
+            guard res.exitCode == 0 else {
+                done(nil, "额度同步失败", ms)
+                return
+            }
+            guard let obj = extractJSON(from: res.data) else {
+                done(nil, "未返回有效额度数据", ms)
+                return
+            }
+            done(obj, nil, ms)
+        }
+        let launchLegacyCLI = {
             runBounded(
                 executable: binary,
                 arguments: ["--print", "/usage", "--output-format", "json", "--print-timeout", "\(cliTimeoutSecs)s"],
+                timeout: max(4, timeout - Date().timeIntervalSince(started)),
+                maxBytes: maxBytes,
+                environment: nonInteractiveEnvironment(),
+                onCleanup: releaseAndNotifyIdle,
+                done: finishResponse
+            )
+        }
+        // 参考 CodexBar：优先使用专用轻量命令 `agy usage --json`（无需启动交互式会话与 MCP 服务）；若旧版 CLI 不支持该子命令则自动回退
+        let launchCLI = {
+            var needsLegacyFallback = false
+            runBounded(
+                executable: binary,
+                arguments: ["usage", "--json"],
                 timeout: timeout,
                 maxBytes: maxBytes,
                 environment: nonInteractiveEnvironment(),
                 onCleanup: {
-                    activeQuery = false
-                    if let onIdle {
-                        DispatchQueue.global(qos: .utility).async { onIdle() }
+                    if needsLegacyFallback {
+                        launchLegacyCLI()
+                    } else {
+                        releaseAndNotifyIdle()
                     }
                 }
             ) { res in
-                let ms = Int(Date().timeIntervalSince(started) * 1000)
-                if let err = res.error {
-                    done(nil, err, ms)
-                    return
+                if res.error == nil, res.exitCode != 0, extractJSON(from: res.data) == nil {
+                    let errLow = res.stderrText.lowercased()
+                    if errLow.contains("unknown") || errLow.contains("unrecognized") || errLow.contains("flag") {
+                        needsLegacyFallback = true
+                        return
+                    }
                 }
-                guard res.exitCode == 0 else {
-                    done(nil, "额度同步失败", ms)
-                    return
+                if !needsLegacyFallback {
+                    finishResponse(res)
                 }
-                guard let obj = extractJSON(from: res.data) else {
-                    done(nil, "未返回有效额度数据", ms)
-                    return
-                }
-                done(obj, nil, ms)
             }
         }
 

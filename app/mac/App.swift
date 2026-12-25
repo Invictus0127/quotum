@@ -13,7 +13,7 @@ final class App: NSObject, NSApplicationDelegate {
     var quotaPopoverView: QuotaPopoverView?
     var preferencesController: PreferencesWindowController?
 
-    // GPT 额度状态（Sub2API 远端或本机 Codex）
+    // GPT 额度状态（仅本机 Codex 登录态）
     enum GptSyncState: Equatable {
         case idle, syncing, ok, failed(String)
     }
@@ -27,9 +27,6 @@ final class App: NSObject, NSApplicationDelegate {
     }
     var codexPendingFollowUp = false
     var codexRequestGen: UInt64 = 0
-    var sub2Pending: [String: Sub2WeeklyQuota] = [:]
-    var sub2PendingFiveHour: [String: Sub2WeeklyQuota] = [:]
-    var sub2ActiveAccountId: [String: String] = [:]
     var codexLast: (rateLimits: [String: Any], at: Date)?
     var codexNote = ""
     var lastGptQuota = "还没读过"
@@ -81,7 +78,7 @@ final class App: NSObject, NSApplicationDelegate {
         return false
     }
 
-    /// 为 `LSUIElement`（accessory）模式安装隐藏标准主菜单，让偏好设置输入框正常支持 Cmd+C/V/X/A/Z/Shift+Cmd+Z 等编辑快捷键。
+    /// 为 `LSUIElement`（accessory）模式安装隐藏标准主菜单，支持 Cmd+W / Cmd+Q 及标准编辑快捷键。
     static func installMainMenuIfNeeded() {
         if let existing = NSApp.mainMenu,
            existing.items.contains(where: { item in
@@ -119,7 +116,7 @@ final class App: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ note: Notification) {
         Self.installMainMenuIfNeeded()
         if migrateLegacyPreferencesFromStandardIfNeeded() {
-            appLog("已从旧版偏好平滑迁移平台开关与 GPT 来源设置")
+            appLog("已从旧版偏好平滑迁移平台显示开关")
         }
         appLog("启动 \(Self.currentVersion)，macOS \(ProcessInfo.processInfo.operatingSystemVersionString)（纯原生菜单栏模式）")
 
@@ -161,7 +158,6 @@ final class App: NSObject, NSApplicationDelegate {
         }
         ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
-            // 系统唤醒晚于亮屏通知到达时顺延静默窗口，确保 Wi-Fi 与代理隧道完全恢复后再尝试 agy
             self.scheduleAntigravityPostWakeRefresh()
             self.refreshCodexQuota(.now)
         }

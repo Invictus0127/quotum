@@ -5,16 +5,28 @@ import Foundation
 let testDefaultsSuitePrefix = "io.github.quotum.test."
 let legacyPreferencesDomain = "io.github.crosspet"
 let legacyMigrationMarkerKey = "quotumMigratedFromCrossPet.v1"
+let retiredSub2CleanupMarkerKey = "quotumCleanedRetiredSub2Keys.v1"
 
 private let legacyMigratablePreferenceKeys: [String] = [
     "geminiQuota",
     "claudeQuota",
     "agyQuota",
-    "gptQuota",
+    "gptQuota"
+]
+
+private let retiredSub2ExactKeys: [String] = [
     "gptQuotaSourceMode",
     "sub2QuotaHost",
     "sub2QuotaPort",
-    "sub2QuotaUser"
+    "sub2QuotaUser",
+    "sub2QuotaCheckedAt"
+]
+
+private let retiredSub2KeyPrefixes: [String] = [
+    "sub2AccountId.",
+    "sub2FiveHourVerified.",
+    "sub2WeeklyVerified.",
+    "sub2WeeklyQuota."
 ]
 
 func resolveAppDefaults(env: [String: String] = ProcessInfo.processInfo.environment) -> UserDefaults {
@@ -28,7 +40,24 @@ func resolveAppDefaults(env: [String: String] = ProcessInfo.processInfo.environm
     return UserDefaults.standard
 }
 
-/// 一次性白名单迁移旧版配置字典（仅迁移菜单栏开关与 GPT 数据源配置，绝不迁移旧桌宠冗余键或历史缓存；不覆盖目标已有配置）。
+/// 清理已废弃的远端 Sub2API 偏好键与缓存键（GPT 现仅读取本机 Codex）。
+func purgeRetiredSub2Preferences(in target: UserDefaults, domainName: String? = nil) {
+    for key in retiredSub2ExactKeys {
+        target.removeObject(forKey: key)
+    }
+    let keysToInspect: [String]
+    if let domainName, let dict = target.persistentDomain(forName: domainName) {
+        keysToInspect = Array(dict.keys)
+    } else {
+        keysToInspect = Array(target.dictionaryRepresentation().keys)
+    }
+    for key in keysToInspect where retiredSub2KeyPrefixes.contains(where: { key.hasPrefix($0) }) {
+        target.removeObject(forKey: key)
+    }
+    target.set(true, forKey: retiredSub2CleanupMarkerKey)
+}
+
+/// 一次性白名单迁移旧版配置字典（仅迁移平台显示开关，绝不迁移旧桌宠键、历史缓存或已废弃的 Sub2API 配置；不覆盖目标已有配置）。
 @discardableResult
 func migrateLegacyPreferencesIfNeeded(into target: UserDefaults, from legacy: [String: Any]?) -> Bool {
     guard !target.bool(forKey: legacyMigrationMarkerKey) else { return false }
@@ -44,7 +73,7 @@ func migrateLegacyPreferencesIfNeeded(into target: UserDefaults, from legacy: [S
     return migratedAny
 }
 
-/// 生产启动时仅在标准偏好域（非测试隔离套件）执行一次从旧 `io.github.crosspet` 域到 `io.github.quotum` 的平滑迁移。
+/// 生产启动时仅在标准偏好域（非测试隔离套件）执行一次旧开关迁移与废弃 Sub2API 键清理。
 @discardableResult
 func migrateLegacyPreferencesFromStandardIfNeeded(env: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
     if let suite = env["QUOTUM_TEST_DEFAULTS_SUITE"]?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -52,9 +81,14 @@ func migrateLegacyPreferencesFromStandardIfNeeded(env: [String: String] = Proces
         return false
     }
     guard defaults === UserDefaults.standard else { return false }
-    guard !defaults.bool(forKey: legacyMigrationMarkerKey) else { return false }
-    let legacy = UserDefaults.standard.persistentDomain(forName: legacyPreferencesDomain)
-    return migrateLegacyPreferencesIfNeeded(into: defaults, from: legacy)
+    let migrated = migrateLegacyPreferencesIfNeeded(
+        into: defaults,
+        from: UserDefaults.standard.persistentDomain(forName: legacyPreferencesDomain)
+    )
+    if !defaults.bool(forKey: retiredSub2CleanupMarkerKey) {
+        purgeRetiredSub2Preferences(in: defaults, domainName: Bundle.main.bundleIdentifier)
+    }
+    return migrated
 }
 
 let defaults: UserDefaults = resolveAppDefaults()

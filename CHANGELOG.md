@@ -1,16 +1,16 @@
 # 更新记录
 
+## 2.1.0 · 对齐 CodexBar 修复额度失真与弹窗裁切，并彻底移除 Sub2API（2026-12-25）
+
+- **彻底移除 Sub2API 远端通道**：GPT 额度全面精简为仅读取本机 `codex app-server` 登录态，移除全部 SSH/PostgreSQL 查询代码与远端配置表单，启动时自动清理历史残留的 `sub2*` 配置键，「偏好设置」窗口精简为纯粹的平台开关与开机自启。
+- **修复 Gemini 周额度回升后卡在 `1%` 的问题**：`PowertoolsQuotaCache` 新增 `quota-snapshots.json` 快照读取，并在解析 `quota-samples.json` 时对齐官方 `lastRecordedFraction` 逻辑优先读取 `curve.last` 实时曲线（而非只降不升的 `checkpoints`），解决加入家庭组扩容或周期内额度回升后仍显示历史最低点的问题。
+- **修复周额度耗尽（`0%`）时 5 小时窗口误显 `100% 当前满额` 的问题**：参考 GitHub 开源项目 [`steipete/CodexBar`](https://github.com/steipete/CodexBar)（`AntigravityStatusProbe`），严格识别上游 `disabled: true` 标记与周限额封顶语义（`blockedByWeeklyLimit`），当本周额度耗尽时 5 小时窗口诚实显示 `0% · 本周额度已用尽`，并切换至更轻量的官方直连命令 `agy usage --json`（自动兼容旧版回退）。
+- **修复 macOS 26 弹窗右侧文字贴边裁切与打开刷新滞后**：`QuotaPopoverView` 改为标准 `NSPopover` 容器 `autoresizingMask` + `safeAreaLayoutGuide` 对称边距布局并锁定右侧百分比抗压缩优先级，消除 `%` 与状态文字右侧被切问题；点开菜单栏卡片时对超过节流阈值的本地 Codex 与 Antigravity 立即触发静默刷新。
+
 ## 2.0.0 · 正式更名为 Quotum，独立演进为纯原生 macOS 菜单栏 AI 额度工具（2026-12-23）
 
-- **品牌与标识焕新**：项目正式由原桌宠改造版更名为 **Quotum**（`Quotum.app`，Bundle ID `io.github.quotum`），配套全新绘制的极简苹果风三色 Q 形仪表盘原生图标；首次启动自动一次性白名单迁移旧版 `io.github.crosspet` 平台开关与 GPT 数据源设置。
-- **彻底去桌宠与清理遗产**：全面移除桌宠立绘、WebKit / Carbon 依赖、Windows 外壳、小本子与旧版桌宠文档/素材，仅链接 `Cocoa` 与 `ServiceManagement`，打包为轻量 Universal（Apple Silicon + Intel）原生菜单栏应用。
-- **纯原生 AppKit 偏好设置与卡片体验**：新增单例复用的原生偏好设置窗口，支持 Gemini / Claude / GPT 独立显示开关、GPT 数据源切换（自动 / 远端 Sub2API / 本机 Codex）、远端主机/端口/用户配置与开机自启；补齐 `LSUIElement` 隐藏主菜单标准编辑快捷键。
-- **多轮安全与边界加固**：
-  - 运行日志（`~/Library/Logs/Quotum.log`）全面改为纯白名单枚举结构化记录，杜绝任何子进程原始或脱敏输出落盘；
-  - 远端 Sub2API 接入严格 SSH 参数防注入校验、`(user, host, port)` + 纯数字账号 ID 缓存隔离、5 小时与 7 天双窗口独立解析及字段级回退；
-  - 本机 Codex 严格按真实窗口时长展示周期标签，修复 Foundation `Bool` 桥接与高精度小数校验边界；
-  - Antigravity 通道保留断网 OAuth 预检、休眠唤醒静默窗与 `agy-powertools` 账号时间线隔离；
-  - 安装 / 更新 / 卸载脚本全面支持原子替换、回滚校验、`pgrep` 异常保护及双层沙箱回归测试。
+- **品牌与标识焕新**：项目正式更名为 **Quotum**（`Quotum.app`，Bundle ID `io.github.quotum`），配套全新极简苹果风三色 Q 形仪表盘原生图标，支持旧版开关平滑迁移。
+- **纯原生菜单栏架构**：移除桌宠立绘、WebKit / Carbon 依赖、Windows 外壳与旧文档素材，仅链接 `Cocoa` 与 `ServiceManagement`，打包为轻量 Universal 二进制。
 
 ---
 

@@ -1,8 +1,12 @@
 import Foundation
 
-/// 直接读取本机 `agy-powertools` 插件落盘的实时配额缓存（`quota-samples.json` 与 `account-timeline.json`），
-/// 在 Antigravity 运行期间做到零子进程、毫秒级逐窗口同步 Gemini 与 Claude 额度；
-/// 账号身份解析独立于样本新鲜度，避免同账号原子重写 timeline 时误清有效读数。
+/// 直接读取本机 `agy-powertools` 插件落盘的实时配额缓存（`quota-snapshots.json`、`quota-samples.json` 与 `account-timeline.json`），
+/// 在 Antigravity 运行期间做到零子进程、毫秒级逐窗口同步 Gemini 与 Claude 额度：
+/// 1. 优先结合 `quota-snapshots.json`（含满额无 `resetTimeMs` 的 100% 窗口及同周期额度回升快照）与 `quota-samples.json`；
+/// 2. 解析 `quota-samples.json` 时严格对齐 `agy-powertools` 官方 `lastRecordedFraction` 语义：优先读取 `curve.last` 实时曲线点，
+///    仅在 `curve` 缺失时回退 `checkpoints.last`（防止家庭组扩容/额度回升后 `checkpoints` 停留在旧低点导致周额度误显 1%）；
+/// 3. 对齐 `CodexBar`：当同家族周额度已耗尽（0%）且 5 小时桶被上游设为 `disabled: true` 而未出现在快照中时，
+///    自动标记该 5 小时窗口为 `blockedByWeeklyLimit`（0%，随周额度恢复），杜绝残留虚假的 `100% 当前满额`。
 enum PowertoolsQuotaCache {
     static let defaultMaxAge: TimeInterval = 300
 
@@ -12,10 +16,6 @@ enum PowertoolsQuotaCache {
         case disabled
     }
 
-    /// 当前活跃账号身份（与 quota-samples 是否新鲜/可读严格解耦）：
-    /// - `verified`: `account-timeline.json` 明确给出当前活跃邮箱与本次激活时间 `sinceMs`（A→B→A 会产生新 `sinceMs`，同账号重写不变）。
-    /// - `missing`: 未安装或无时间线文件（仅在单账号样本无歧义时退回临时作用域，不做跨重启持久化）。
-    /// - `invalid`: 时间线文件损坏或无合法条目，禁止沿用或混拼任何账号数据。
     enum AccountIdentity: Equatable {
         case verified(email: String, sinceMs: Double)
         case missing
@@ -46,7 +46,6 @@ enum PowertoolsQuotaCache {
         }
     }
 
-    /// 合法毫秒时间戳上限（±8.64e15 为 JS Date 安全上界，严格落在 Int64 范围内防运行时溢出陷阱）
     static let maxValidEpochMs: Double = 8_640_000_000_000_000
 
     struct FileStat: Equatable {
@@ -56,18 +55,15 @@ enum PowertoolsQuotaCache {
     }
 
     struct FileFingerprint: Equatable {
+        let snapshots: FileStat?
         let samples: FileStat?
         let timeline: FileStat?
     }
 
     struct Snapshot {
-        /// 本次读取时的账号身份结论
         let identity: AccountIdentity
-        /// 当前快照归属的唯一账号标识（nil 仅表示旧版纯无账号前缀缓存）
         let scope: String?
-        /// 逐窗口解析出的新鲜有效读数（保留真实 `lastAt` 观测时间，不伪造为读取时刻）
         let readings: [MenuQuotaWindow: MenuQuotaReading]
-        /// 对应的结构化汇总载荷（供兼容调用与单测校验）
         let summary: [String: Any]
     }
 
@@ -94,14 +90,12 @@ enum PowertoolsQuotaCache {
         }
     }
 
-    /// 用于把各环境的持久化缓存严格隔离开（测试目录与真实用户目录互不污染）
     static func cacheNamespace(source: Source? = nil,
                                env: [String: String] = ProcessInfo.processInfo.environment) -> String? {
         guard let dir = cacheDirectory(source: source, env: env) else { return nil }
         return dir.standardizedFileURL.path
     }
 
-    /// 独立读取当前活跃账号身份（不依赖 `quota-samples.json` 是否存在、是否新鲜或是否正在写入）
     static func currentIdentity(source: Source? = nil,
                                 env: [String: String] = ProcessInfo.processInfo.environment) -> AccountIdentity {
         guard let dir = cacheDirectory(source: source, env: env) else { return .missing }
@@ -112,12 +106,12 @@ enum PowertoolsQuotaCache {
                             env: [String: String] = ProcessInfo.processInfo.environment) -> FileFingerprint? {
         guard let dir = cacheDirectory(source: source, env: env) else { return nil }
         return FileFingerprint(
+            snapshots: fileStat(dir.appendingPathComponent("quota-snapshots.json")),
             samples: fileStat(dir.appendingPathComponent("quota-samples.json")),
             timeline: fileStat(dir.appendingPathComponent("account-timeline.json"))
         )
     }
 
-    /// 兼容调用：当且仅当 Gemini 5h 与本周双窗口齐全时返回格式化后的汇总字典。
     static func read(now: Date = Date(),
                      maxAge: TimeInterval = defaultMaxAge,
                      source: Source? = nil,
@@ -128,6 +122,26 @@ enum PowertoolsQuotaCache {
         return snap.summary
     }
 
+    /// 对齐 `agy-powertools` 的 `lastRecordedFraction(entry)`：
+    /// `curve` 记录真实实时剩余比例（包含家庭组扩容或周期内额度回升），`checkpoints` 仅记录单调下降的烧率估算点；
+    /// 因此必须优先读取 `curve.last`，仅当 `curve` 无有效点时才回退 `checkpoints.last`。
+    static func extractSampleFraction(_ item: [String: Any]) -> Double? {
+        if let curve = item["curve"] as? [[String: Any]], !curve.isEmpty {
+            for pt in curve.reversed() {
+                if let frac = finiteDouble(pt["fraction"]), (0.0...1.0).contains(frac) {
+                    return frac
+                }
+            }
+        }
+        if let checkpoints = item["checkpoints"] as? [[String: Any]],
+           let latestCp = checkpoints.last,
+           let frac = finiteDouble(latestCp["fraction"]),
+           (0.0...1.0).contains(frac) {
+            return frac
+        }
+        return nil
+    }
+
     static func readSnapshot(now: Date = Date(),
                              maxAge: TimeInterval = defaultMaxAge,
                              source: Source? = nil,
@@ -136,18 +150,14 @@ enum PowertoolsQuotaCache {
         let identity = loadTimelineIdentity(in: dir)
         if case .invalid = identity { return nil }
 
-        let samplesFile = dir.appendingPathComponent("quota-samples.json")
-        guard let data = try? Data(contentsOf: samplesFile),
-              let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
-              !list.isEmpty else { return nil }
-
         struct ParsedSample {
             let scope: String?   // nil 表示旧版无账号前缀记录
             let bucket: String
             let left: Double
-            let reset: Date
+            let reset: Date?
             let resetMs: Double
             let lastAt: Double
+            let fromSnapshot: Bool
         }
 
         let nowMs = now.timeIntervalSince1970 * 1000.0
@@ -157,54 +167,118 @@ enum PowertoolsQuotaCache {
         var allScopedAccounts = Set<String>()
         var freshSamples: [ParsedSample] = []
 
-        for item in list {
-            guard let rawId = item["id"] as? String else { continue }
-            let trimmedId = rawId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard !trimmedId.isEmpty else { continue }
+        // 1. 读取 quota-snapshots.json（agy-powertools 每次任意桶额度变化或每 5 分钟落盘一次的完整账号快照）
+        let snapshotsFile = dir.appendingPathComponent("quota-snapshots.json")
+        if let snapData = try? Data(contentsOf: snapshotsFile),
+           let snapRoot = try? JSONSerialization.jsonObject(with: snapData) as? [String: Any] {
+            for (rawKey, rawVal) in snapRoot {
+                guard let entry = rawVal as? [String: Any] else { continue }
+                let emailSource = (entry["email"] as? String) ?? rawKey
+                let email = emailSource.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !email.isEmpty else { continue }
+                guard let observedAt = finiteDouble(entry["observedAt"]),
+                      observedAt > 0,
+                      observedAt <= maxValidEpochMs,
+                      (nowMs - observedAt) >= -60_000,
+                      (nowMs - observedAt) <= maxAgeMs else { continue }
 
-            let scope: String?
-            let bucket: String
-            if let sep = trimmedId.range(of: "::") {
-                let email = String(trimmedId[..<sep.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-                let tail = String(trimmedId[sep.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !email.isEmpty, !tail.isEmpty else { continue }
-                scope = email
-                bucket = tail
+                var rawBuckets: [[String: Any]] = []
+                if let flat = entry["buckets"] as? [[String: Any]], !flat.isEmpty {
+                    rawBuckets = flat
+                } else if let groups = entry["groups"] as? [[String: Any]] {
+                    for g in groups {
+                        if let gb = g["buckets"] as? [[String: Any]] {
+                            rawBuckets.append(contentsOf: gb)
+                        }
+                    }
+                }
+                guard !rawBuckets.isEmpty else { continue }
                 allScopedAccounts.insert(email)
-            } else {
-                scope = nil
-                bucket = trimmedId
+
+                for b in rawBuckets {
+                    if b["disabled"] as? Bool == true { continue }
+                    guard let rawBucketId = (b["bucketId"] as? String) ?? (b["id"] as? String) else { continue }
+                    let bucket = rawBucketId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    guard supportedBuckets.contains(bucket) else { continue }
+                    guard let fraction = finiteDouble(b["remainingFraction"]),
+                          (0.0...1.0).contains(fraction) else { continue }
+
+                    var resetDate: Date? = nil
+                    var effectiveResetMs: Double = 0
+                    if let rMs = finiteDouble(b["resetTimeMs"]) ?? finiteDouble(b["resetAt"]), rMs > 0 {
+                        guard rMs > nowMs, rMs <= maxValidEpochMs else { continue }
+                        resetDate = Date(timeIntervalSince1970: rMs / 1000.0)
+                        effectiveResetMs = rMs
+                    } else {
+                        // 满额且尚未触发计时的窗口（如未使用的 5h 桶）允许无 resetTimeMs
+                        guard fraction >= 0.999 else { continue }
+                    }
+
+                    freshSamples.append(ParsedSample(
+                        scope: email,
+                        bucket: bucket,
+                        left: fraction,
+                        reset: resetDate,
+                        resetMs: effectiveResetMs,
+                        lastAt: observedAt,
+                        fromSnapshot: true
+                    ))
+                }
             }
+        }
 
-            guard supportedBuckets.contains(bucket) else { continue }
-            guard item["active"] as? Bool == true,
-                  let resetMs = finiteDouble(item["resetTimeMs"]),
-                  resetMs >= 0,
-                  resetMs > nowMs,
-                  resetMs <= maxValidEpochMs,
-                  let lastAt = finiteDouble(item["lastAt"]),
-                  lastAt >= 0,
-                  lastAt <= maxValidEpochMs,
-                  (nowMs - lastAt) >= -60_000,
-                  (nowMs - lastAt) <= maxAgeMs,
-                  let checkpoints = item["checkpoints"] as? [[String: Any]],
-                  let latestCp = checkpoints.last,
-                  let fraction = finiteDouble(latestCp["fraction"]),
-                  (0.0...1.0).contains(fraction) else { continue }
+        // 2. 读取 quota-samples.json（提取实时 curve.last，补充两次快照落盘之间的毫秒级采样）
+        let samplesFile = dir.appendingPathComponent("quota-samples.json")
+        if let data = try? Data(contentsOf: samplesFile),
+           let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+           !list.isEmpty {
+            for item in list {
+                guard let rawId = item["id"] as? String else { continue }
+                let trimmedId = rawId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !trimmedId.isEmpty else { continue }
 
-            freshSamples.append(ParsedSample(
-                scope: scope,
-                bucket: bucket,
-                left: fraction,
-                reset: Date(timeIntervalSince1970: resetMs / 1000.0),
-                resetMs: resetMs,
-                lastAt: lastAt
-            ))
+                let scope: String?
+                let bucket: String
+                if let sep = trimmedId.range(of: "::") {
+                    let email = String(trimmedId[..<sep.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let tail = String(trimmedId[sep.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !email.isEmpty, !tail.isEmpty else { continue }
+                    scope = email
+                    bucket = tail
+                    allScopedAccounts.insert(email)
+                } else {
+                    scope = nil
+                    bucket = trimmedId
+                }
+
+                guard supportedBuckets.contains(bucket) else { continue }
+                guard item["active"] as? Bool == true,
+                      let resetMs = finiteDouble(item["resetTimeMs"]),
+                      resetMs >= 0,
+                      resetMs > nowMs,
+                      resetMs <= maxValidEpochMs,
+                      let lastAt = finiteDouble(item["lastAt"]),
+                      lastAt >= 0,
+                      lastAt <= maxValidEpochMs,
+                      (nowMs - lastAt) >= -60_000,
+                      (nowMs - lastAt) <= maxAgeMs,
+                      let fraction = extractSampleFraction(item) else { continue }
+
+                freshSamples.append(ParsedSample(
+                    scope: scope,
+                    bucket: bucket,
+                    left: fraction,
+                    reset: Date(timeIntervalSince1970: resetMs / 1000.0),
+                    resetMs: resetMs,
+                    lastAt: lastAt,
+                    fromSnapshot: false
+                ))
+            }
         }
 
         guard !freshSamples.isEmpty else { return nil }
 
-        // 先确定唯一账号归属，绝不允许跨账号混拼窗口，也绝不允许无前缀记录或切换前旧激活周期的样本冒充当前账号
+        // 3. 严格确定唯一账号归属，绝不跨账号混拼
         let selectedScope: String?
         let minSampleLastAtMs: Double?
         switch identity {
@@ -230,7 +304,10 @@ enum PowertoolsQuotaCache {
             for sample in freshSamples where sample.bucket == target && sample.scope == selectedScope {
                 if let floorMs = minSampleLastAtMs, sample.lastAt < floorMs { continue }
                 if let cur = best {
-                    if sample.lastAt > cur.lastAt || (sample.lastAt == cur.lastAt && sample.resetMs > cur.resetMs) {
+                    // 优先采纳观测时间更新的样本；同一毫秒内优先采纳完整快照（精度到 0.0001 且经过 sanitizeSnapshotGroups 校验）
+                    if sample.lastAt > cur.lastAt
+                        || (sample.lastAt == cur.lastAt && sample.fromSnapshot && !cur.fromSnapshot)
+                        || (sample.lastAt == cur.lastAt && sample.fromSnapshot == cur.fromSnapshot && sample.resetMs > cur.resetMs) {
                         best = sample
                     }
                 } else {
@@ -252,26 +329,59 @@ enum PowertoolsQuotaCache {
         var groups: [[String: Any]] = []
 
         var geminiBuckets: [[String: Any]] = []
+        let gw = bestBucket("gemini-weekly")
         if let g5 = bestBucket("gemini-5h") {
             readings[.geminiFiveHour] = MenuQuotaReading(remaining: g5.left, resetsAt: g5.reset, sampledAt: observedDate(for: g5), stale: false)
-            geminiBuckets.append(["window": "5h", "remainingFraction": g5.left, "resetTime": iso.string(from: g5.reset)])
+            var dict: [String: Any] = ["id": "gemini-5h", "window": "5h", "remainingFraction": g5.left]
+            if let r = g5.reset { dict["resetTime"] = iso.string(from: r) }
+            geminiBuckets.append(dict)
+        } else if let gw, gw.left <= 0 {
+            // 同家族周额度已归零，上游将 5h 桶置为 disabled 而从快照省略 -> 诚实标记为受周限额封顶
+            readings[.geminiFiveHour] = MenuQuotaReading(
+                remaining: 0.0,
+                resetsAt: gw.reset,
+                sampledAt: observedDate(for: gw),
+                stale: false,
+                blockedByWeeklyLimit: true
+            )
+            var dict: [String: Any] = ["id": "gemini-5h", "window": "5h", "disabled": true, "remainingFraction": 1.0]
+            if let r = gw.reset { dict["resetTime"] = iso.string(from: r) }
+            geminiBuckets.append(dict)
         }
-        if let gw = bestBucket("gemini-weekly") {
+        if let gw {
             readings[.geminiWeekly] = MenuQuotaReading(remaining: gw.left, resetsAt: gw.reset, sampledAt: observedDate(for: gw), stale: false)
-            geminiBuckets.append(["window": "weekly", "remainingFraction": gw.left, "resetTime": iso.string(from: gw.reset)])
+            var dict: [String: Any] = ["id": "gemini-weekly", "window": "weekly", "remainingFraction": gw.left]
+            if let r = gw.reset { dict["resetTime"] = iso.string(from: r) }
+            geminiBuckets.append(dict)
         }
         if !geminiBuckets.isEmpty {
             groups.append(["displayName": "Gemini Models", "buckets": geminiBuckets])
         }
 
         var claudeBuckets: [[String: Any]] = []
+        let cw = bestBucket("3p-weekly")
         if let c5 = bestBucket("3p-5h") {
             readings[.claudeFiveHour] = MenuQuotaReading(remaining: c5.left, resetsAt: c5.reset, sampledAt: observedDate(for: c5), stale: false)
-            claudeBuckets.append(["window": "5h", "remainingFraction": c5.left, "resetTime": iso.string(from: c5.reset)])
+            var dict: [String: Any] = ["id": "3p-5h", "window": "5h", "remainingFraction": c5.left]
+            if let r = c5.reset { dict["resetTime"] = iso.string(from: r) }
+            claudeBuckets.append(dict)
+        } else if let cw, cw.left <= 0 {
+            readings[.claudeFiveHour] = MenuQuotaReading(
+                remaining: 0.0,
+                resetsAt: cw.reset,
+                sampledAt: observedDate(for: cw),
+                stale: false,
+                blockedByWeeklyLimit: true
+            )
+            var dict: [String: Any] = ["id": "3p-5h", "window": "5h", "disabled": true, "remainingFraction": 1.0]
+            if let r = cw.reset { dict["resetTime"] = iso.string(from: r) }
+            claudeBuckets.append(dict)
         }
-        if let cw = bestBucket("3p-weekly") {
+        if let cw {
             readings[.claudeWeekly] = MenuQuotaReading(remaining: cw.left, resetsAt: cw.reset, sampledAt: observedDate(for: cw), stale: false)
-            claudeBuckets.append(["window": "weekly", "remainingFraction": cw.left, "resetTime": iso.string(from: cw.reset)])
+            var dict: [String: Any] = ["id": "3p-weekly", "window": "weekly", "remainingFraction": cw.left]
+            if let r = cw.reset { dict["resetTime"] = iso.string(from: r) }
+            claudeBuckets.append(dict)
         }
         if !claudeBuckets.isEmpty {
             groups.append(["displayName": "Claude and GPT models", "buckets": claudeBuckets])
@@ -291,7 +401,6 @@ enum PowertoolsQuotaCache {
         }
         var best: (email: String, sinceMs: Double)?
         for entry in entries {
-            // 与 agy-powertools 自身解析一致：跳过个别坏条目，而不是整份判废
             guard let raw = entry["email"] as? String,
                   let since = finiteDouble(entry["sinceMs"]),
                   since >= 0, since <= maxValidEpochMs else { continue }

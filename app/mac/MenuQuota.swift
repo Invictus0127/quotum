@@ -6,29 +6,6 @@ enum MenuQuotaProvider: Equatable {
     case gpt
 }
 
-/// GPT 额度数据来源模式
-enum GptSourceMode: String, CaseIterable, Equatable {
-    case auto = "auto"
-    case sub2 = "sub2"
-    case codex = "codex"
-
-    var displayName: String {
-        switch self {
-        case .auto: return "自动（优先远端服务，未配置则用本机 Codex）"
-        case .sub2: return "远端 Sub2API 服务"
-        case .codex: return "本机 Codex 登录态"
-        }
-    }
-
-    static func current(in store: UserDefaults = defaults) -> GptSourceMode {
-        guard let raw = store.string(forKey: "gptQuotaSourceMode"),
-              let mode = GptSourceMode(rawValue: raw) else {
-            return .auto
-        }
-        return mode
-    }
-}
-
 struct MenuQuotaBarItem: Equatable {
     let provider: MenuQuotaProvider
     /// `nil` 表示该品牌开关已开启但暂缺有效读数（顶部菜单栏固定保留品牌位并显示 `--`，绝不无声消失）
@@ -84,7 +61,6 @@ enum MenuQuotaWindow: String, CaseIterable {
         return "\(minutes) 分钟"
     }
 
-    /// 兼容旧键查询；新架构支持 Gemini / Claude / GPT 各自独立开关。
     var preference: String {
         switch self {
         case .geminiFiveHour, .geminiWeekly: return "geminiQuota"
@@ -196,13 +172,19 @@ enum MenuQuotaWindow: String, CaseIterable {
             return "\(label)　待同步"
         }
         let value = "\(label)　\(reading.stale ? "上次 " : "")\(percent)%"
+        if reading.blockedByWeeklyLimit {
+            if let resetText = resetDescription(for: reading, now: now) {
+                return "\(value) · 本周已用尽（\(resetText)）"
+            }
+            return "\(value) · 本周已用尽"
+        }
         guard let resetText = resetDescription(for: reading, now: now) else {
             return value
         }
         return "\(value) · \(resetText)"
     }
 
-    /// 顶部菜单栏周额度结构化条目：按 Gemini → Claude（反重力）→ GPT（Sub2/Codex）顺序输出。
+    /// 顶部菜单栏周额度结构化条目：按 Gemini → Claude（反重力）→ GPT（本机 Codex）顺序输出。
     /// 只要对应开关开启，始终保留该品牌图标位置；仅采纳真正的周窗口读数，暂缺/过期/非周周期时以 `nil` 渲染 `--`。
     static func statusBarItems(readings: [MenuQuotaWindow: MenuQuotaReading],
                                enabled: [MenuQuotaWindow],
@@ -257,6 +239,8 @@ struct MenuQuotaReading: Equatable {
     var windowDurationMins: Int? = nil
     /// `true` 表示当前 100% 满额是由本地跨过 `resetsAt` 自动推算得出，而非上游再次确认
     var rolledOverFromReset: Bool = false
+    /// `true` 表示同家族本周额度已耗尽（0%），上游因此将该 5 小时窗口置为 `disabled: true`（受周限额封顶，随周额度重置恢复）
+    var blockedByWeeklyLimit: Bool = false
 
     /// 已过重置时刻的读数：本地推算回满（100%、无倒计时、待刷新确认），
     /// 严禁把 `sampledAt` 篡改为 `resetsAt` 伪装成“上次确认”。
@@ -268,7 +252,8 @@ struct MenuQuotaReading: Equatable {
             sampledAt: sampledAt,
             stale: true,
             windowDurationMins: windowDurationMins,
-            rolledOverFromReset: true
+            rolledOverFromReset: true,
+            blockedByWeeklyLimit: false
         )
     }
 }

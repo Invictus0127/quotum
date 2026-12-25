@@ -10,16 +10,14 @@
 ## 核心能力
 
 - **三家独立开关与顶部周额度总览**：Gemini、Claude、GPT 均可单独开关；已开启的品牌始终在菜单栏保留固定位置（暂缺周额度读数时显示 `--`）。
-- **Antigravity 实时缓存 + CLI 补齐（Gemini / Claude）**：
-  - 优先零子进程读取本机 `agy-powertools` 实时配额缓存，按账号身份严格隔离持久化缓存；
-  - 需要补齐时调用本机 `agy --print /usage --output-format json`（不建会话、0 token 消耗、不读登录凭据），并具备断网 OAuth 预检与休眠唤醒静默窗保护。
-- **GPT 双通道支持（远端 Sub2API / 本机 Codex）**：
-  - 支持在「偏好设置…」中选择来源模式：**自动**、**远端 Sub2API 服务**、**本机 Codex 登录态**；
-  - 远端 Sub2API 仅通过只读 SQL 查询，完整校验 SSH 主机/可选端口/可选登录用户并遵循 `~/.ssh/config`，缓存严格按 `(user, host, port)` 与账号 ID 隔离；
-  - 本机 Codex 通过 `codex app-server` 查询实时额度（不对话、不耗额度），周期文案严格匹配真实时长（5 小时 / 本周 / 1 小时 / 24 小时 / 14 天等）。
-- **单实例防重与克制隐私设计**：
-  - 用户级 `flock` 单实例锁，前台双击已运行 App 唤出额度卡片，后台静默拉起不抢焦点；
-  - 运行日志（`~/Library/Logs/Quotum.log`）采用纯白名单结构化记录，绝不将子进程原始或脱敏后的输出文本写入日志。
+- **Antigravity 实时快照 + `agy usage --json` 直连补齐（Gemini / Claude）**：
+  - 优先零子进程读取本机 `agy-powertools` 实时快照与实时曲线（`quota-snapshots.json` + `quota-samples.json` `curve`），准确追踪家庭组扩容或周期内额度回升，按账号身份严格隔离缓存；
+  - 参考 [`steipete/CodexBar`](https://github.com/steipete/CodexBar)，直连调用轻量官方命令 `agy usage --json`（不建交互会话、0 token 消耗、不读登录凭据），准确识别周额度耗尽后 5 小时窗口的封顶状态（`disabled: true`），并具备断网 OAuth 预检与休眠唤醒静默窗保护。
+- **本机 Codex 实时额度（GPT）**：
+  - 直接通过本机 `codex app-server` 登录态毫秒级读取实时额度（不对话、不耗额度、无需额外远端服务配置），周期文案严格匹配真实时长（5 小时 / 本周 / 1 小时 / 24 小时 / 14 天等）。
+- **适配 macOS 13–26 原生弹窗与克制隐私设计**：
+  - 遵循 `NSPopover` 容器规范与安全区布局，兼容 macOS 26 Liquid Glass 圆角边距，左右留白对称零裁切；
+  - 用户级 `flock` 单实例锁，运行日志（`~/Library/Logs/Quotum.log`）采用纯白名单结构化记录，绝不将子进程输出写入日志。
 
 ## 安装与使用
 
@@ -34,7 +32,7 @@
 ./install.sh
 ```
 
-脚本会编译通用版 `build/Quotum.app`、安装到 `~/Applications/Quotum.app` 并自动启动（首次启动会自动平滑继承旧版菜单栏偏好开关与 GPT 数据源配置）。
+脚本会编译通用版 `build/Quotum.app`、安装到 `~/Applications/Quotum.app` 并自动启动。
 
 ### 方式二：仅编译
 
@@ -51,11 +49,11 @@
 
 ## 操作说明
 
-- **左键点击菜单栏图标**：展开实时额度卡片，查看各窗口剩余百分比、进度条、重置时间或上次确认时间，底部提供「立即刷新」「偏好设置…」「退出」。
+- **左键点击菜单栏图标**：展开实时额度卡片并触发按需静默刷新，查看各窗口剩余百分比、进度条与重置时间，底部提供「立即刷新」「偏好设置…」「退出」。
 - **右键点击菜单栏图标**：快速执行「立即刷新」、切换 Gemini / Claude / GPT 显示开关、切换「开机自动启动」、打开「偏好设置…」或「退出」。
-- **偏好设置…**：集中管理三家显示开关、GPT 数据源模式、远端主机/可选端口/可选登录用户配置及开机自启。
+- **偏好设置…**：极简集中管理三家平台显示开关与开机自启。
 
 ## 授权
 
-- 代码采用 [MIT License](LICENSE) 开源（前身源自 CrossPet 项目的 MIT 源码，现已完全独立演进为纯原生菜单栏额度工具 Quotum）。
+- 代码采用 [MIT License](LICENSE) 开源（前身源自 CrossPet 项目的 MIT 源码，现已独立演进为纯原生菜单栏额度工具 Quotum）。
 - 「Gemini」「Claude」「GPT」「Codex」「Antigravity」为各自公司的商标，本项目仅用于指代对应服务。
