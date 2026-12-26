@@ -232,6 +232,8 @@ enum MenuQuotaWindow: String, CaseIterable {
 struct MenuQuotaReading: Equatable {
     /// 满额无倒计时读数的后台静默续期阈值（只触发后台补查，不影响显示）
     static let noResetProactiveRefreshAge: TimeInterval = 24 * 60
+    /// R2 修复：含倒计时读数的最大新鲜采样年龄（略大于 Powertools 300s 缓存上限），超时后主动触发后台恢复而非空等 15 分钟
+    static let staleSampleRefreshAge: TimeInterval = 360
     let remaining: Double
     let resetsAt: Date?
     var sampledAt: Date = Date()

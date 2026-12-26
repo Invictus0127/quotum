@@ -52,16 +52,39 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
     }
 
     func popoverWillClose(_ notification: Notification) {
-        lastPopoverClosedUptime = ProcessInfo.processInfo.systemUptime
+        popoverIsClosing = true
+        if let ev = NSApp.currentEvent, ev.type == .leftMouseDown || ev.type == .rightMouseDown {
+            lastPopoverClosedEventNumber = ev.eventNumber
+        } else {
+            lastPopoverClosedEventNumber = nil
+        }
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        popoverIsClosing = false
+        if let btn = pendingReopenAnchorButton {
+            pendingReopenAnchorButton = nil
+            toggleQuotaPopover(relativeTo: btn)
+        }
     }
 
     private func toggleQuotaPopover(relativeTo button: NSStatusBarButton) {
         if let popover = quotaPopover, popover.isShown {
+            pendingReopenAnchorButton = nil
             popover.performClose(nil)
             return
         }
-        // `.transient` 在按下顶部图标瞬间可能刚触发关闭，同一点击事件（< 80ms）内不立即重开
-        if ProcessInfo.processInfo.systemUptime - lastPopoverClosedUptime < 0.08 {
+        // R6 修复：按 NSEvent.eventNumber 精确去重同一次点击（`.transient` 在按下图标瞬间触发关闭），
+        // 绝不用固定时间窗口误吞外部点击后快速再点图标或 reopen 通知。
+        if let ev = NSApp.currentEvent,
+           (ev.type == .leftMouseDown || ev.type == .rightMouseDown),
+           let closedNum = lastPopoverClosedEventNumber,
+           ev.eventNumber == closedNum {
+            lastPopoverClosedEventNumber = nil
+            return
+        }
+        if popoverIsClosing {
+            pendingReopenAnchorButton = button
             return
         }
 
@@ -76,11 +99,12 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
         }
         popover.contentViewController?.view.window?.makeKey()
 
-        // 弹窗立即可见后再异步做按需刷新，避免点击瞬间在主线程读盘阻塞弹出
+        // R7 修复：弹窗立即可见后，Powertools 缓存读盘与 JSON 解析放到后台串行队列执行，主线程零阻塞
+        syncAntigravityFromPowertoolsCacheAsync(onlyIfFileChanged: false) { [weak self] covered in
+            self?.refreshAntigravityQuota(.menuOpen, precomputedCacheCovered: covered)
+        }
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.refreshAntigravityQuota(.menuOpen)
-            self.refreshCodexQuota(.menuOpen)
+            self?.refreshCodexQuota(.menuOpen)
         }
     }
 
@@ -371,7 +395,8 @@ final class QuotaPopoverView: NSView {
     private let emptyLabel = NSTextField(labelWithString: "尚未开启任何平台额度显示")
     private let divider = NSView()
     private let onOpenGeminiCredits: (() -> Void)?
-    private(set) var geminiCreditsRow: PopoverLinkRow?
+    private let geminiCreditsSeparator: PopoverGroupSeparator?
+    let geminiCreditsRow: PopoverLinkRow?
     let preferencesButton: HoverActionButton
     let quitButton: HoverActionButton
 
@@ -379,6 +404,22 @@ final class QuotaPopoverView: NSView {
          onOpenPreferences: @escaping () -> Void,
          onQuit: @escaping () -> Void) {
         self.onOpenGeminiCredits = onOpenGeminiCredits
+        if let openCredits = onOpenGeminiCredits {
+            let sep = PopoverGroupSeparator()
+            sep.isHidden = true
+            let linkRow = PopoverLinkRow(
+                title: "Gemini API 赠金",
+                trailingText: "去查看 ↗",
+                provider: .gemini,
+                action: openCredits
+            )
+            linkRow.isHidden = true
+            self.geminiCreditsSeparator = sep
+            self.geminiCreditsRow = linkRow
+        } else {
+            self.geminiCreditsSeparator = nil
+            self.geminiCreditsRow = nil
+        }
         self.preferencesButton = HoverActionButton(title: "偏好设置…", action: onOpenPreferences)
         self.quitButton = HoverActionButton(title: "退出", action: onQuit)
         super.init(frame: NSRect(x: 0, y: 0, width: Self.popoverWidth, height: 220))
@@ -447,18 +488,31 @@ final class QuotaPopoverView: NSView {
         footer.alignment = .centerY
         footer.translatesAutoresizingMaskIntoConstraints = false
 
-        root.setViews([header, rowsStack, divider, footer], in: .leading)
+        var rootViews: [NSView] = [header, rowsStack]
+        if let sep = geminiCreditsSeparator, let linkRow = geminiCreditsRow {
+            rootViews.append(sep)
+            rootViews.append(linkRow)
+        }
+        rootViews.append(divider)
+        rootViews.append(footer)
+
+        root.setViews(rootViews, in: .leading)
         root.orientation = .vertical
         root.alignment = .leading
         root.spacing = 11
         root.setCustomSpacing(13, after: header)
-        root.setCustomSpacing(12, after: rowsStack)
+        if let linkRow = geminiCreditsRow {
+            root.setCustomSpacing(10, after: rowsStack)
+            root.setCustomSpacing(10, after: linkRow)
+        } else {
+            root.setCustomSpacing(12, after: rowsStack)
+        }
         root.setCustomSpacing(7, after: divider)
         root.translatesAutoresizingMaskIntoConstraints = false
         addSubview(root)
 
         let guide = safeAreaLayoutGuide
-        NSLayoutConstraint.activate([
+        var constraints: [NSLayoutConstraint] = [
             root.topAnchor.constraint(equalTo: guide.topAnchor, constant: Self.topPadding),
             root.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: Self.horizontalPadding),
             root.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -Self.horizontalPadding),
@@ -466,7 +520,12 @@ final class QuotaPopoverView: NSView {
             rowsStack.widthAnchor.constraint(equalTo: root.widthAnchor),
             divider.widthAnchor.constraint(equalTo: root.widthAnchor),
             footer.widthAnchor.constraint(equalTo: root.widthAnchor)
-        ])
+        ]
+        if let sep = geminiCreditsSeparator, let linkRow = geminiCreditsRow {
+            constraints.append(sep.widthAnchor.constraint(equalTo: root.widthAnchor))
+            constraints.append(linkRow.widthAnchor.constraint(equalTo: root.widthAnchor))
+        }
+        NSLayoutConstraint.activate(constraints)
         let bottomPin = root.bottomAnchor.constraint(lessThanOrEqualTo: guide.bottomAnchor, constant: -Self.bottomPadding)
         bottomPin.priority = .defaultHigh
         bottomPin.isActive = true
@@ -514,7 +573,6 @@ final class QuotaPopoverView: NSView {
             rowsStack.removeArrangedSubview(v)
             v.removeFromSuperview()
         }
-        geminiCreditsRow = nil
 
         let hasGptWindow = windows.contains(where: { !$0.isAntigravity })
         let activeExtras = hasGptWindow ? codexExtraReadings : []
@@ -578,20 +636,14 @@ final class QuotaPopoverView: NSView {
                 rowsStack.addArrangedSubview(row)
                 row.widthAnchor.constraint(equalTo: rowsStack.widthAnchor).isActive = true
             }
-            if windows.contains(where: { $0.provider == .gemini }), let openCredits = onOpenGeminiCredits {
-                let sep = PopoverGroupSeparator()
-                rowsStack.addArrangedSubview(sep)
-                sep.widthAnchor.constraint(equalTo: rowsStack.widthAnchor).isActive = true
-                let linkRow = PopoverLinkRow(
-                    title: "Gemini API 赠金",
-                    trailingText: "去查看 ↗",
-                    provider: .gemini,
-                    action: openCredits
-                )
-                rowsStack.addArrangedSubview(linkRow)
-                linkRow.widthAnchor.constraint(equalTo: rowsStack.widthAnchor).isActive = true
-                geminiCreditsRow = linkRow
-            }
+            // R7 修复：复用持久化的 Gemini 赠金链接行，仅切换显示状态，绝不在异步额度刷新时销毁重建打断悬停态与键盘焦点
+            let showGeminiCredits = windows.contains(where: { $0.provider == .gemini })
+            geminiCreditsSeparator?.isHidden = !showGeminiCredits
+            geminiCreditsRow?.isHidden = !showGeminiCredits
+        }
+        if windows.isEmpty {
+            geminiCreditsSeparator?.isHidden = true
+            geminiCreditsRow?.isHidden = true
         }
 
         let validReadings = renderedReadings.compactMap { $0 }
@@ -621,8 +673,9 @@ final class QuotaPopoverView: NSView {
             freshnessLabel.stringValue = "未开启监控"
         } else if missingCount == 0 && staleReadings.isEmpty && !anySyncing && gptErrorMsg == nil && !agyError {
             liveDotColor = .systemGreen
-            let latestSample = freshReadings.map(\.sampledAt).max() ?? now
-            let secs = max(0, Int(now.timeIntervalSince(latestSample)))
+            // R2 修复：取最旧启用窗口的采样时间而非最新，避免某平台已长时间未更新却被另一平台刚刷新掩盖成「刚刚更新」
+            let oldestSample = freshReadings.map(\.sampledAt).min() ?? now
+            let secs = max(0, Int(now.timeIntervalSince(oldestSample)))
             if secs < 45 { freshnessLabel.stringValue = "刚刚更新" }
             else if secs < 3600 { freshnessLabel.stringValue = "\(max(1, secs / 60)) 分钟前" }
             else { freshnessLabel.stringValue = "\(secs / 3600) 小时前" }

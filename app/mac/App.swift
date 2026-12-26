@@ -11,7 +11,9 @@ final class App: NSObject, NSApplicationDelegate {
     var quotaPopover: NSPopover?
     var quotaPopoverController: NSViewController?
     var quotaPopoverView: QuotaPopoverView?
-    var lastPopoverClosedUptime: TimeInterval = 0
+    var lastPopoverClosedEventNumber: Int?
+    var popoverIsClosing = false
+    var pendingReopenAnchorButton: NSStatusBarButton?
     var preferencesController: PreferencesWindowController?
 
     // GPT 额度状态（仅本机 Codex 登录态）
@@ -50,6 +52,7 @@ final class App: NSObject, NSApplicationDelegate {
     static let agyWakeQuietInterval: TimeInterval = 20
     var agyWakeQuietUntil = Date.distantPast
     var agyWakeWorkItem: DispatchWorkItem?
+    var codexWakeWorkItem: DispatchWorkItem?
     var agyConsecutiveFailures = 0
     var agyRequestGen: UInt64 = 0
     var agyBusyAt: Date?
@@ -156,9 +159,11 @@ final class App: NSObject, NSApplicationDelegate {
                 if asleep {
                     self.agyWakeWorkItem?.cancel()
                     self.agyWakeWorkItem = nil
+                    self.codexWakeWorkItem?.cancel()
+                    self.codexWakeWorkItem = nil
                 } else if wasAsleep {
                     self.scheduleAntigravityPostWakeRefresh()
-                    self.refreshCodexQuota(.now)
+                    self.scheduleCodexPostWakeRefresh()
                 }
             }
         }
@@ -167,17 +172,19 @@ final class App: NSObject, NSApplicationDelegate {
             self.screensAsleep = true
             self.agyWakeWorkItem?.cancel()
             self.agyWakeWorkItem = nil
+            self.codexWakeWorkItem?.cancel()
+            self.codexWakeWorkItem = nil
         }
         ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             self.scheduleAntigravityPostWakeRefresh()
-            self.refreshCodexQuota(.now)
+            self.scheduleCodexPostWakeRefresh()
         }
 
-        // 2 秒轻量监听 agy-powertools 本地缓存文件指纹变化（零子进程）
+        // 2 秒轻量监听 agy-powertools 本地缓存文件指纹变化（R7：文件读取与 JSON 解析全在后台串行队列完成，零子进程且不阻塞主线程）
         powertoolsPollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             guard let self, !self.screensAsleep else { return }
-            _ = self.syncAntigravityFromPowertoolsCache(onlyIfFileChanged: true)
+            self.syncAntigravityFromPowertoolsCacheAsync(onlyIfFileChanged: true)
         }
 
         // 30 秒主额度定时器

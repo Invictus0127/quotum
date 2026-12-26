@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// 直接读取本机 `agy-powertools` 插件落盘的实时配额缓存（`quota-snapshots.json`、`quota-samples.json` 与 `account-timeline.json`），
@@ -171,7 +172,7 @@ enum PowertoolsQuotaCache {
 
         // 1. 读取 quota-snapshots.json（agy-powertools 每次任意桶额度变化或每 5 分钟落盘一次的完整账号快照）
         let snapshotsFile = dir.appendingPathComponent("quota-snapshots.json")
-        if let snapData = try? Data(contentsOf: snapshotsFile),
+        if let snapData = readBoundedRegularFile(snapshotsFile),
            let snapRoot = try? JSONSerialization.jsonObject(with: snapData) as? [String: Any] {
             for (rawKey, rawVal) in snapRoot {
                 guard let entry = rawVal as? [String: Any] else { continue }
@@ -245,7 +246,7 @@ enum PowertoolsQuotaCache {
 
         // 2. 读取 quota-samples.json（提取实时 curve.last，补充两次快照落盘之间的毫秒级采样）
         let samplesFile = dir.appendingPathComponent("quota-samples.json")
-        if let data = try? Data(contentsOf: samplesFile),
+        if let data = readBoundedRegularFile(samplesFile),
            let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
            !list.isEmpty {
             for item in list {
@@ -438,7 +439,7 @@ enum PowertoolsQuotaCache {
     private static func loadTimelineIdentity(in dir: URL) -> AccountIdentity {
         let timelineURL = dir.appendingPathComponent("account-timeline.json")
         guard FileManager.default.fileExists(atPath: timelineURL.path) else { return .missing }
-        guard let data = try? Data(contentsOf: timelineURL),
+        guard let data = readBoundedRegularFile(timelineURL),
               let entries = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
             return .invalid
         }
@@ -457,6 +458,35 @@ enum PowertoolsQuotaCache {
         }
         guard let found = best else { return .invalid }
         return .verified(email: found.email, sinceMs: found.sinceMs)
+    }
+
+    /// R7 修复：仅以非阻塞方式读取常规文件且限制最大字节数（默认 8 MiB），防止 FIFO / 异常巨型文件拖垮主线程或耗尽内存
+    static let maxCacheFileBytes = 8 * 1024 * 1024
+
+    static func readBoundedRegularFile(_ url: URL, maxBytes: Int = maxCacheFileBytes) -> Data? {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { _ = Darwin.close(fd) }
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0 else { return nil }
+        guard (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+        guard st.st_size >= 0 && st.st_size <= Int64(maxBytes) else { return nil }
+        var data = Data()
+        data.reserveCapacity(min(Int(st.st_size), maxBytes))
+        var buf = [UInt8](repeating: 0, count: 32 * 1024)
+        while true {
+            let n = Darwin.read(fd, &buf, buf.count)
+            if n > 0 {
+                if data.count + n > maxBytes { return nil }
+                data.append(contentsOf: buf[0..<n])
+            } else if n == 0 {
+                return data
+            } else if errno == EINTR {
+                continue
+            } else {
+                return nil
+            }
+        }
     }
 
     private static func fileStat(_ url: URL) -> FileStat? {

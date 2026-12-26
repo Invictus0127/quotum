@@ -3320,8 +3320,8 @@ struct StatusMenuTest {
         usleep(30_000)
         precondition(!agyTriggeredNodeShell && agyEnvElapsedMs < 50.0,
                      "R3: AgyQuotaSource.nonInteractiveEnvironment must NEVER invoke node login-shell lookup and must finish < 50ms (got \(agyEnvElapsedMs)ms)")
-        precondition(agyEnv["AGY_CLI_DISABLE_AUTO_UPDATE"] == "1" && agyEnv["NO_UPDATE_NOTIFIER"] == "1",
-                     "v2.1.6: agy subprocess MUST disable auto-update to avoid macOS TCC App Management alerts")
+        precondition(agyEnv["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true" && agyEnv["NO_UPDATE_NOTIFIER"] == "1",
+                     "v2.1.7/B1: agy subprocess MUST set AGY_CLI_DISABLE_AUTO_UPDATE=true for pre-1.6.2 & >=1.6.2 compatibility")
         let codexEnv = CodexQuotaSource.subprocessEnvironment(forBinary: "/opt/homebrew/bin/codex", base: ["PATH": "/usr/bin:/bin"])
         precondition(codexEnv["NO_UPDATE_NOTIFIER"] == "1",
                      "v2.1.6: codex subprocess should disable update notifier")
@@ -3384,5 +3384,193 @@ struct StatusMenuTest {
         precondition(guiSem.wait(timeout: .now() + 5) == .success)
         precondition(guiRL != nil && guiErr == nil,
                      "GUI stripped PATH must still resolve sibling interpreter for #!/usr/bin/env node codex wrapper! err=\(String(describing: guiErr)) exit=\(String(describing: guiCode))")
+
+        // === v2.1.7 专项回归：B1 / B2 / B3 / R1 / R2 / R5 / R7 / R8 ===
+        // B1：实测新版 `usage --json` 与旧版 `--print /usage` 回退命令均真实收到 AGY_CLI_DISABLE_AUTO_UPDATE=true
+        let b1EnvLog = b1Dir.appendingPathComponent("agy-env.log")
+        let b1LegacyBin = b1Dir.appendingPathComponent("fake-legacy-agy.sh")
+        try! """
+        #!/bin/sh
+        echo "$1|AUTO=$AGY_CLI_DISABLE_AUTO_UPDATE|NOUPD=$NO_UPDATE_NOTIFIER" >> "\(b1EnvLog.path)"
+        if [ "$1" = "usage" ]; then
+          echo "unknown command: usage" >&2
+          exit 2
+        fi
+        echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":0.88,"reset_time":"2099-12-28T00:00:00Z"}]}]}}}'
+        """.write(to: b1LegacyBin, atomically: true, encoding: .utf8)
+        chmod(b1LegacyBin.path, 0o755)
+        AgyQuotaSource.resetCacheForTesting()
+        AgyQuotaSource.preflightProbe = { $0(true) }
+        let b1EnvSem = DispatchSemaphore(value: 0)
+        var b1EnvObj: Any?
+        AgyQuotaSource.queryLive(binary: b1LegacyBin.path, timeout: 8) { obj, _, _ in
+            b1EnvObj = obj
+            b1EnvSem.signal()
+        }
+        precondition(b1EnvSem.wait(timeout: .now() + 6) == .success && b1EnvObj != nil)
+        while AgyQuotaSource.isBusy { usleep(10_000) }
+        AgyQuotaSource.preflightProbe = nil
+        let b1EnvLines = ((try? String(contentsOf: b1EnvLog, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+        precondition(b1EnvLines.count == 2, "B1: expected modern + legacy fallback calls, got \(b1EnvLines)")
+        precondition(b1EnvLines[0] == "usage|AUTO=true|NOUPD=1" && b1EnvLines[1] == "--print|AUTO=true|NOUPD=1",
+                     "B1: both modern and legacy CLI paths MUST receive AGY_CLI_DISABLE_AUTO_UPDATE=true, got \(b1EnvLines)")
+
+        // B2：新版 CLI `command.data.groups` 省略 remaining_fraction 表示「未知」，绝不可判为 0% 或误封顶 5h 窗口
+        let v217B2Payload: [String: Any] = [
+            "status": "SUCCESS",
+            "command": ["name": "usage", "data": ["groups": [
+                ["name": "Gemini Models", "buckets": [
+                    ["window": "weekly"],
+                    ["window": "5h", "remaining_fraction": 0.85, "reset_time": "2099-12-28T06:00:00Z"]
+                ]]
+            ]]]
+        ]
+        let v217B2Parsed = App.antigravityParse(v217B2Payload)
+        precondition(v217B2Parsed != nil, "B2: payload with known 5h + unknown weekly must still parse")
+        defaults.setVolatileDomain(["geminiQuota": true, "claudeQuota": false, "agyQuota": true, "gptQuota": false], forName: UserDefaults.argumentDomain)
+        setenv("QUOTUM_POWERTOOLS_QUOTA_DIR", "", 1)
+        let v217B2App = App()
+        v217B2App.menuQuotaReadings[.geminiWeekly] = MenuQuotaReading(remaining: 0.72, resetsAt: now.addingTimeInterval(86400), sampledAt: now.addingTimeInterval(-60), stale: false)
+        v217B2App.applyAntigravityQuota(v217B2Parsed, state: .ok, note: "", gen: v217B2App.agyRequestGen, cliStartedAt: now, now: now)
+        precondition(MenuQuotaWindow.geminiFiveHour.percent(for: v217B2App.menuQuotaReadings[.geminiFiveHour], now: now) == 85,
+                     "B2: 5h MUST remain 85%, NOT capped to 0% by unknown weekly!")
+        precondition(v217B2App.menuQuotaReadings[.geminiFiveHour]?.blockedByWeeklyLimit == false)
+        precondition(MenuQuotaWindow.geminiWeekly.percent(for: v217B2App.menuQuotaReadings[.geminiWeekly], now: now) == 72,
+                     "B2: unknown weekly MUST retain previous 72% reading as stale instead of 0%!")
+        precondition(v217B2App.menuQuotaReadings[.geminiWeekly]?.stale == true)
+        precondition(!v217B2App.agyNotReportedWindows.contains(.geminiWeekly))
+
+        // B3：Codex 请求途中换号（发起前为 A，回包时 auth.json 已切换为 B），必须丢弃 A 的回包且绝不以 B 身份持久化
+        let midAuthFile = b1Dir.appendingPathComponent("midflight-codex-auth.json")
+        func writeMidAuth(_ acct: String) {
+            let d = try! JSONSerialization.data(withJSONObject: ["tokens": ["account_id": acct, "access_token": "tok"]])
+            try! d.write(to: midAuthFile)
+        }
+        writeMidAuth("mid_acct_A")
+        setenv("QUOTUM_CODEX_AUTH_FILE", midAuthFile.path, 1)
+        defaults.setVolatileDomain(["agyQuota": false, "gptQuota": true], forName: UserDefaults.argumentDomain)
+        let v217B3App = App()
+        let startedDigestA = CodexQuotaSource.authFileDigest()
+        precondition(startedDigestA != nil)
+        // 发起请求时已记录 A；请求在途时外部切号到 B
+        writeMidAuth("mid_acct_B")
+        v217B3App.codexRequestGen = 77
+        v217B3App.codexActiveInFlightGen = 77
+        let midRateLimits: [String: Any] = [
+            "primary": ["windowDurationMins": 300, "usedPercent": 15, "resetsAt": now.timeIntervalSince1970 + 3600],
+            "secondary": ["windowDurationMins": 10080, "usedPercent": 20, "resetsAt": now.timeIntervalSince1970 + 500000]
+        ]
+        v217B3App.applyCodex(
+            rateLimits: midRateLimits,
+            accountId: nil,
+            error: nil,
+            ms: 20,
+            gen: 77,
+            checkMidFlightAuthSwitch: true,
+            startedAuthDigest: startedDigestA,
+            now: now
+        )
+        precondition(v217B3App.menuQuotaReadings[.codexWeekly] == nil && v217B3App.menuQuotaReadings[.codexFiveHour] == nil,
+                     "B3: mid-flight auth switch A->B MUST discard Account A's response!")
+        precondition(CodexQuotaSource.loadCachedState(now: now).windows.isEmpty,
+                     "B3: Account A's quota MUST NOT be persisted under Account B's auth digest!")
+        unsetenv("QUOTUM_CODEX_AUTH_FILE")
+
+        // R1：周额度从 0% 恢复到 80%，磁盘 5h 样本更旧被时间戳拒绝 -> 必须解除 5h 合成周封顶且 fullyCovered == false
+        let r1Dir = b1Dir.appendingPathComponent("r1-recover", isDirectory: true)
+        try! FileManager.default.createDirectory(at: r1Dir, withIntermediateDirectories: true)
+        let r1NowMs = now.timeIntervalSince1970 * 1000.0
+        try! JSONSerialization.data(withJSONObject: [["email": "r1@example.com", "sinceMs": 1_000_000]])
+            .write(to: r1Dir.appendingPathComponent("account-timeline.json"))
+        // 快照中 weekly 已在 now-5s 恢复到 80%，而 samples 中的 5h 样本停留在更早的 now-120s
+        let r1Snap: [String: Any] = [
+            "r1@example.com": [
+                "email": "r1@example.com",
+                "observedAt": r1NowMs - 5_000,
+                "buckets": [
+                    ["bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.80, "resetTimeMs": r1NowMs + 86_400_000]
+                ]
+            ]
+        ]
+        try! JSONSerialization.data(withJSONObject: r1Snap).write(to: r1Dir.appendingPathComponent("quota-snapshots.json"))
+        let r1Old5hSamples: [[String: Any]] = [[
+            "id": "r1@example.com::gemini-5h",
+            "active": true,
+            "resetTimeMs": r1NowMs + 7_200_000,
+            "lastAt": r1NowMs - 120_000,
+            "checkpoints": [["atMs": r1NowMs - 120_000, "fraction": 0.50]]
+        ]]
+        try! JSONSerialization.data(withJSONObject: r1Old5hSamples).write(to: r1Dir.appendingPathComponent("quota-samples.json"))
+        setenv("QUOTUM_POWERTOOLS_QUOTA_DIR", r1Dir.path, 1)
+        defaults.setVolatileDomain(["geminiQuota": true, "claudeQuota": false, "agyQuota": true, "gptQuota": false], forName: UserDefaults.argumentDomain)
+        let r1App = App()
+        r1App.agyVerifiedIdentity = .verified(email: "r1@example.com", sinceMs: 1_000_000)
+        // 先放入 now-60s 的周归零合成封顶读数（比磁盘 5h 样本 now-120s 更新，导致旧 5h 样本被拒）
+        r1App.menuQuotaReadings[.geminiWeekly] = MenuQuotaReading(remaining: 0.0, resetsAt: now.addingTimeInterval(86400), sampledAt: now.addingTimeInterval(-60), stale: false)
+        r1App.menuQuotaReadings[.geminiFiveHour] = MenuQuotaReading(remaining: 0.0, resetsAt: now.addingTimeInterval(86400), sampledAt: now.addingTimeInterval(-60), stale: false, blockedByWeeklyLimit: true)
+        let r1Covered = r1App.syncAntigravityFromPowertoolsCache(now: now)
+        precondition(MenuQuotaWindow.geminiWeekly.percent(for: r1App.menuQuotaReadings[.geminiWeekly], now: now) == 80)
+        precondition(r1App.menuQuotaReadings[.geminiFiveHour] == nil,
+                     "R1: weekly recovery to 80% MUST clear stale synthetic blockedByWeeklyLimit 5h reading!")
+        precondition(!r1Covered, "R1: fullyCovered MUST be false when rejected 5h sample leaves 5h unconfirmed!")
+        unsetenv("QUOTUM_POWERTOOLS_QUOTA_DIR")
+
+        // R2：含重置时间的读数超过 staleSampleRefreshAge (360s) 应进入恢复；弹窗顶栏取最旧采样时间而非最新
+        let r2FreshApp = App()
+        r2FreshApp.menuQuotaReadings[.geminiFiveHour] = MenuQuotaReading(remaining: 0.90, resetsAt: now.addingTimeInterval(3600), sampledAt: now.addingTimeInterval(-400), stale: false)
+        r2FreshApp.menuQuotaReadings[.geminiWeekly] = MenuQuotaReading(remaining: 0.95, resetsAt: now.addingTimeInterval(86400), sampledAt: now.addingTimeInterval(-10), stale: false)
+        precondition(r2FreshApp.antigravityNeedsRecovery(now: now), "R2: reading older than 360s MUST trigger background recovery")
+        let r2Pop = QuotaPopoverView(onOpenGeminiCredits: {}, onOpenPreferences: {}, onQuit: {})
+        r2Pop.update(
+            windows: [.geminiFiveHour, .codexWeekly],
+            readings: [
+                .geminiFiveHour: MenuQuotaReading(remaining: 0.90, resetsAt: now.addingTimeInterval(3600), sampledAt: now.addingTimeInterval(-480), stale: false),
+                .codexWeekly: MenuQuotaReading(remaining: 0.80, resetsAt: now.addingTimeInterval(86400), sampledAt: now.addingTimeInterval(-5), stale: false)
+            ],
+            agySyncState: .ok,
+            gptSyncState: .ok,
+            now: now
+        )
+        precondition(r2Pop.freshnessLabel.stringValue == "8 分钟前",
+                     "R2: header freshness MUST reflect oldest enabled reading (8 分钟前), got '\(r2Pop.freshnessLabel.stringValue)'")
+
+        // R7：PopoverLinkRow 在多次 update 刷新间保持同一实例（不破坏悬停与键盘焦点）+ readBoundedRegularFile 限制超大文件
+        let linkBefore = r2Pop.geminiCreditsRow
+        precondition(linkBefore != nil && linkBefore?.isHidden == false)
+        r2Pop.update(
+            windows: [.geminiFiveHour],
+            readings: [.geminiFiveHour: MenuQuotaReading(remaining: 0.88, resetsAt: now.addingTimeInterval(3600), sampledAt: now, stale: false)],
+            agySyncState: .ok,
+            now: now
+        )
+        precondition(r2Pop.geminiCreditsRow === linkBefore, "R7: PopoverLinkRow instance MUST be reused across refreshes")
+        r2Pop.update(windows: [.codexWeekly], readings: [:], agySyncState: .idle, gptSyncState: .ok, now: now)
+        precondition(r2Pop.geminiCreditsRow?.isHidden == true, "R7: PopoverLinkRow must hide when Gemini disabled")
+        let overFile = b1Dir.appendingPathComponent("oversized.json")
+        try! Data(repeating: 0x20, count: 128).write(to: overFile)
+        precondition(PowertoolsQuotaCache.readBoundedRegularFile(overFile, maxBytes: 64) == nil,
+                     "R7: readBoundedRegularFile must reject files exceeding maxBytes")
+
+        // R8：GPT 仅含「1 小时 + 本周」且本周归零 -> 不凭空合成假 5 小时窗口，封顶真实 1 小时窗口，并跨重启持久化 blockedByWeeklyLimit
+        defaults.setVolatileDomain(["agyQuota": false, "gptQuota": true], forName: UserDefaults.argumentDomain)
+        let r8App = App()
+        r8App.applyCodex(
+            rateLimits: [
+                "primary": ["windowDurationMins": 60, "usedPercent": 20, "resetsAt": now.timeIntervalSince1970 + 1800],
+                "secondary": ["windowDurationMins": 10080, "usedPercent": 100, "resetsAt": now.timeIntervalSince1970 + 86400]
+            ],
+            accountId: "r8-acct",
+            error: nil,
+            ms: 15,
+            now: now
+        )
+        precondition(r8App.menuQuotaReadings[.codexFiveHour] == nil,
+                     "R8: MUST NOT synthesize fake GPT 5h window for 1h+weekly plan!")
+        precondition(r8App.codexExtraReadings.count == 1 && r8App.codexExtraReadings[0].durationMins == 60)
+        precondition(r8App.codexExtraReadings[0].reading.remaining == 0.0 && r8App.codexExtraReadings[0].reading.blockedByWeeklyLimit == true,
+                     "R8: real 1h extra window must be weekly-capped when weekly==0%")
+        let r8Restored = CodexQuotaSource.loadCachedState(now: now)
+        precondition(r8Restored.extras.count == 1 && r8Restored.extras[0].reading.blockedByWeeklyLimit == true,
+                     "R8: blockedByWeeklyLimit MUST survive Codex cache serialization/restoration!")
     }
 }

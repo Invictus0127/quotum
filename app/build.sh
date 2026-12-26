@@ -11,7 +11,22 @@ STAGE_ROOT=$(mktemp -d "$ROOT/build/.stage.XXXXXXXXXX")
 STAGE="$STAGE_ROOT/Quotum.app"
 ICONSET="$STAGE_ROOT/AppIcon.iconset"
 OLD_APP=""
+COMMITTED_NEW_APP=0
 cleanup_stage() {
+  # R10 修复：若旧 build/Quotum.app 已移至备份但新包尚未提交就位，退出清理前优先恢复旧包，绝不随临时目录一并删除
+  if [ "$COMMITTED_NEW_APP" -eq 0 ] && [ -n "$OLD_APP" ] && [ -e "$OLD_APP" ]; then
+    if [ ! -e "$APP" ] && [ ! -L "$APP" ]; then
+      if mv "$OLD_APP" "$APP" 2>/dev/null; then
+        OLD_APP=""
+      else
+        echo "警告：构建替换失败，原有构建已保留在：$OLD_APP" >&2
+        OLD_APP=""
+      fi
+    else
+      echo "警告：构建替换失败，原有构建已保留在：$OLD_APP" >&2
+      OLD_APP=""
+    fi
+  fi
   rm -rf "$STAGE_ROOT"
   [ -z "$OLD_APP" ] || rm -rf "$OLD_APP"
 }
@@ -68,10 +83,12 @@ if [ "$1" = "--zip" ]; then
 fi
 
 if [ -e "$APP" ] || [ -L "$APP" ]; then
-  OLD_APP="$STAGE_ROOT/prev-Quotum.app"
+  OLD_APP="$ROOT/build/.prev-Quotum.app.$$"
+  rm -rf "$OLD_APP"
   mv "$APP" "$OLD_APP"
 fi
 mv "$STAGE" "$APP"
+COMMITTED_NEW_APP=1
 mv -f "$STAGE_ROOT/Quotum.app.sha256" "$ROOT/build/Quotum.app.sha256"
 rm -rf "$OLD_APP"
 OLD_APP=""

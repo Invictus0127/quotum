@@ -270,8 +270,8 @@ pass "B0-0 host write boundary guard (PATH wrapper + sandbox-exec) catches /Appl
 B0_CLEAN_HOME="$WORK/b0-clean-home"
 B0_CLEAN_SYS="$WORK/b0-clean-sysapps"
 B0_STUBS="$WORK/b0-stubs"
-mkdir -p "$B0_CLEAN_HOME/Applications" "$B0_CLEAN_SYS/Quotum.app/Contents/Resources"
-printf 'old-system-bundle\n' > "$B0_CLEAN_SYS/Quotum.app/Contents/Resources/marker.txt"
+mkdir -p "$B0_CLEAN_HOME/Applications" "$B0_CLEAN_SYS"
+make_signed_fake_bundle "$B0_CLEAN_SYS/Quotum.app" "old-system-bundle"
 make_base_stubs "$B0_STUBS"
 
 OUT=$(HOME="$B0_CLEAN_HOME" QUOTUM_SYSTEM_APP_DIR="$B0_CLEAN_SYS" QUOTUM_APP_DIR="$B0_CLEAN_HOME/Applications" QUOTUM_NO_OPEN=1 run_guarded "$B0_STUBS" bash "$ROOT/get.sh" 2>&1) || {
@@ -318,7 +318,9 @@ pass "B0-2 get.sh preserves target app when QUOTUM_SYSTEM_APP_DIR matches target
 for umode in uninstall-sh get-sh-uninstall; do
   B0_UN_HOME="$WORK/b0-un-$umode-home"
   B0_UN_SYS="$WORK/b0-un-$umode-sys"
-  mkdir -p "$B0_UN_HOME/Applications/Quotum.app/Contents" "$B0_UN_SYS/Quotum.app/Contents" "$B0_UN_HOME/Library/Application Support/Quotum"
+  mkdir -p "$B0_UN_HOME/Applications" "$B0_UN_SYS" "$B0_UN_HOME/Library/Application Support/Quotum"
+  make_signed_fake_bundle "$B0_UN_HOME/Applications/Quotum.app" "user-installed"
+  make_signed_fake_bundle "$B0_UN_SYS/Quotum.app" "sys-installed"
   printf 'lock\n' > "$B0_UN_HOME/Library/Application Support/Quotum/instance.lock"
   if [ "$umode" = "uninstall-sh" ]; then
     OUT=$(HOME="$B0_UN_HOME" QUOTUM_SYSTEM_APP_DIR="$B0_UN_SYS" QUOTUM_PURGE_DATA=0 run_guarded "$B0_STUBS" bash "$ROOT/uninstall.sh" 2>&1) || {
@@ -344,8 +346,10 @@ for umode in uninstall-sh get-sh-uninstall; do
     B0_TMP_SYS="$WORK/b0-tmp-$umode-$tcase-sys"
     B0_VICTIM_DIR="$WORK/b0-tmp-$umode-$tcase-victim"
     B0_VICTIM_LINK="$WORK/b0-tmp-$umode-$tcase-link"
-    mkdir -p "$B0_TMP_HOME/Applications/Quotum.app/Contents" "$B0_TMP_SYS/Quotum.app/Contents" \
+    mkdir -p "$B0_TMP_HOME/Applications" "$B0_TMP_SYS" \
       "$B0_TMP_HOME/Library/Application Support/Quotum" "$B0_VICTIM_DIR"
+    make_signed_fake_bundle "$B0_TMP_HOME/Applications/Quotum.app" "tmp-user"
+    make_signed_fake_bundle "$B0_TMP_SYS/Quotum.app" "tmp-sys"
     printf 'lock\n' > "$B0_TMP_HOME/Library/Application Support/Quotum/instance.lock"
     printf 'do-not-delete\n' > "$B0_VICTIM_DIR/sentinel.txt"
 
@@ -512,8 +516,8 @@ chmod +x "$FAKE_REPO/app/build.sh"
 # 补充验证 update.sh 在仅存在 QUOTUM_SYSTEM_APP_DIR/Quotum.app 时自动命中系统目录更新
 B0_UPD_HOME="$WORK/b0-upd-home"
 B0_UPD_SYS="$WORK/b0-upd-sys"
-mkdir -p "$B0_UPD_HOME/Applications" "$B0_UPD_SYS/Quotum.app/Contents/Resources"
-printf 'old-sys\n' > "$B0_UPD_SYS/Quotum.app/Contents/Resources/marker.txt"
+mkdir -p "$B0_UPD_HOME/Applications" "$B0_UPD_SYS"
+make_signed_fake_bundle "$B0_UPD_SYS/Quotum.app" "old-sys"
 OUT=$(HOME="$B0_UPD_HOME" QUOTUM_SYSTEM_APP_DIR="$B0_UPD_SYS" QUOTUM_NO_OPEN=1 QUOTUM_SKIP_PULL=1 run_guarded "$B0_STUBS" bash "$FAKE_REPO/update.sh" 2>&1) || {
   echo "$OUT" >&2
   fail "B0-4 update.sh targeting isolated QUOTUM_SYSTEM_APP_DIR failed"
@@ -527,8 +531,8 @@ run_r1_double_mv_fail() {
   local r1_home="$WORK/r1-double-$label-home"
   local r1_stubs="$WORK/r1-double-$label-stubs"
   local r1_count="$WORK/r1-double-$label-count"
-  mkdir -p "$r1_home/Applications/Quotum.app/Contents/Resources"
-  printf 'old-app\n' > "$r1_home/Applications/Quotum.app/Contents/Resources/marker.txt"
+  mkdir -p "$r1_home/Applications"
+  make_signed_fake_bundle "$r1_home/Applications/Quotum.app" "old-app"
   make_base_stubs "$r1_stubs"
   printf '0\n' > "$r1_count"
   cat > "$r1_stubs/mv" <<EOF
@@ -565,8 +569,8 @@ run_r1_double_mv_fail "update-sh" "bash '$FAKE_REPO/update.sh'"
 R1_OK_HOME="$WORK/r1-rollback-ok-home"
 R1_OK_STUBS="$WORK/r1-rollback-ok-stubs"
 R1_OK_COUNT="$WORK/r1-rollback-ok-count"
-mkdir -p "$R1_OK_HOME/Applications/Quotum.app/Contents/Resources"
-printf 'old-app\n' > "$R1_OK_HOME/Applications/Quotum.app/Contents/Resources/marker.txt"
+mkdir -p "$R1_OK_HOME/Applications"
+make_signed_fake_bundle "$R1_OK_HOME/Applications/Quotum.app" "old-app"
 make_base_stubs "$R1_OK_STUBS"
 printf '0\n' > "$R1_OK_COUNT"
 cat > "$R1_OK_STUBS/mv" <<EOF
@@ -765,5 +769,122 @@ OUT=$(HOME="$R4_SPECIAL_HOME" QUOTUM_APP_DIR="$R4_SPECIAL_DEST" run_guarded "$R4
 }
 [ "$(cat "$R4_SPECIAL_DEST/Quotum.app/Contents/Resources/marker.txt")" = "new-version" ] || fail "R4-2 marker mismatch"
 pass "R4-2 / S3 exact executable path matching works with parentheses and plus signs in target directory"
+
+# === B4：所有安装/更新/卸载脚本严禁覆盖或删除非 io.github.quotum 的同名目录 / 普通文件 / 符号链接 ===
+B4_VICTIM="$WORK/b4-symlink-victim"
+mkdir -p "$B4_VICTIM"
+printf 'keep-victim\n' > "$B4_VICTIM/secret.txt"
+
+for kind in plain-dir foreign-app regular-file symlink; do
+  B4_HOME="$WORK/b4-$kind-home"
+  B4_SYS="$WORK/b4-$kind-sys"
+  mkdir -p "$B4_HOME/Applications" "$B4_SYS"
+  case "$kind" in
+    plain-dir)
+      mkdir -p "$B4_HOME/Applications/Quotum.app"
+      printf 'user-data\n' > "$B4_HOME/Applications/Quotum.app/important.txt"
+      ;;
+    foreign-app)
+      mkdir -p "$B4_HOME/Applications/Quotum.app/Contents"
+      cat > "$B4_HOME/Applications/Quotum.app/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.other-app</string>
+</dict></plist>
+PLIST
+      printf 'foreign\n' > "$B4_HOME/Applications/Quotum.app/important.txt"
+      ;;
+    regular-file)
+      printf 'plain-file\n' > "$B4_HOME/Applications/Quotum.app"
+      ;;
+    symlink)
+      ln -s "$B4_VICTIM" "$B4_HOME/Applications/Quotum.app"
+      ;;
+  esac
+
+  for mode in get-install install-sh update-sh uninstall-sh get-uninstall; do
+    rc=0
+    case "$mode" in
+      get-install)
+        OUT=$(HOME="$B4_HOME" QUOTUM_SYSTEM_APP_DIR="$B4_SYS" QUOTUM_APP_DIR="$B4_HOME/Applications" QUOTUM_NO_OPEN=1 run_guarded "$B0_STUBS" bash "$ROOT/get.sh" 2>&1) || rc=$?
+        ;;
+      install-sh)
+        OUT=$(HOME="$B4_HOME" QUOTUM_SYSTEM_APP_DIR="$B4_SYS" QUOTUM_APP_DIR="$B4_HOME/Applications" QUOTUM_NO_OPEN=1 run_guarded "$B0_STUBS" bash "$FAKE_REPO/install.sh" 2>&1) || rc=$?
+        ;;
+      update-sh)
+        OUT=$(HOME="$B4_HOME" QUOTUM_SYSTEM_APP_DIR="$B4_SYS" QUOTUM_APP_DIR="$B4_HOME/Applications" QUOTUM_NO_OPEN=1 QUOTUM_SKIP_PULL=1 run_guarded "$B0_STUBS" bash "$FAKE_REPO/update.sh" 2>&1) || rc=$?
+        ;;
+      uninstall-sh)
+        OUT=$(HOME="$B4_HOME" QUOTUM_SYSTEM_APP_DIR="$B4_SYS" QUOTUM_APP_DIR="$B4_HOME/Applications" QUOTUM_PURGE_DATA=0 run_guarded "$B0_STUBS" bash "$ROOT/uninstall.sh" 2>&1) || rc=$?
+        ;;
+      get-uninstall)
+        OUT=$(HOME="$B4_HOME" QUOTUM_SYSTEM_APP_DIR="$B4_SYS" QUOTUM_APP_DIR="$B4_HOME/Applications" QUOTUM_PURGE_DATA=0 run_guarded "$B0_STUBS" bash "$ROOT/get.sh" uninstall 2>&1) || rc=$?
+        ;;
+    esac
+    [ "$rc" -ne 0 ] || fail "B4 ($kind / $mode) MUST refuse non-Quotum target, got exit 0: $OUT"
+    if [ "$kind" = "symlink" ]; then
+      [ -L "$B4_HOME/Applications/Quotum.app" ] || fail "B4 (symlink / $mode) removed symlink!"
+      [ -f "$B4_VICTIM/secret.txt" ] || fail "B4 (symlink / $mode) deleted symlink target contents!"
+    elif [ "$kind" = "regular-file" ]; then
+      [ -f "$B4_HOME/Applications/Quotum.app" ] && [ ! -L "$B4_HOME/Applications/Quotum.app" ] || fail "B4 (regular-file / $mode) damaged regular file!"
+    else
+      [ -f "$B4_HOME/Applications/Quotum.app/important.txt" ] || fail "B4 ($kind / $mode) deleted user/foreign directory contents!"
+    fi
+  done
+done
+
+# B4 旧位置清理：若 SYSTEM_APP_DIR/Quotum.app 是非 Quotum 普通目录，安装到 $HOME/Applications 时必须跳过保留
+B4_LEGACY_HOME="$WORK/b4-legacy-home"
+B4_LEGACY_SYS="$WORK/b4-legacy-sys"
+mkdir -p "$B4_LEGACY_HOME/Applications" "$B4_LEGACY_SYS/Quotum.app"
+printf 'keep-me\n' > "$B4_LEGACY_SYS/Quotum.app/user.txt"
+OUT=$(HOME="$B4_LEGACY_HOME" QUOTUM_SYSTEM_APP_DIR="$B4_LEGACY_SYS" QUOTUM_APP_DIR="$B4_LEGACY_HOME/Applications" QUOTUM_NO_OPEN=1 run_guarded "$B0_STUBS" bash "$ROOT/get.sh" 2>&1) || {
+  echo "$OUT" >&2
+  fail "B4 legacy skip test failed"
+}
+[ -f "$B4_LEGACY_SYS/Quotum.app/user.txt" ] || fail "B4 get.sh old-location cleanup deleted non-Quotum directory!"
+printf '%s' "$OUT" | grep -q "跳过旧位置" || fail "B4 expected skip warning for non-Quotum legacy dir: $OUT"
+pass "B4 all scripts strictly verify io.github.quotum ownership and refuse plain-dir / foreign-app / regular-file / symlink targets"
+
+# === R10：替换完成后启动检测阶段 pgrep 返回 3，绝不绕过自动回滚，必须恢复原有健康应用 ===
+for mode in get-sh install-sh update-sh; do
+  R10_HOME="$WORK/r10-$mode-home"
+  R10_STUBS="$WORK/r10-$mode-stubs"
+  R10_OPENED="$WORK/r10-$mode-opened"
+  mkdir -p "$R10_HOME/Applications"
+  make_signed_fake_bundle "$R10_HOME/Applications/Quotum.app" "healthy-before-pgrep3"
+  make_base_stubs "$R10_STUBS"
+  cat > "$R10_STUBS/sleep" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+  cat > "$R10_STUBS/open" <<EOF
+#!/usr/bin/env bash
+touch "$R10_OPENED"
+exit 0
+EOF
+  cat > "$R10_STUBS/pgrep" <<EOF
+#!/usr/bin/env bash
+if [ -f "$R10_OPENED" ]; then
+  exit 3
+fi
+exit 1
+EOF
+  chmod +x "$R10_STUBS/sleep" "$R10_STUBS/open" "$R10_STUBS/pgrep"
+
+  rc=0
+  if [ "$mode" = "get-sh" ]; then
+    OUT=$(HOME="$R10_HOME" QUOTUM_APP_DIR="$R10_HOME/Applications" run_guarded "$R10_STUBS" bash "$ROOT/get.sh" 2>&1) || rc=$?
+  elif [ "$mode" = "install-sh" ]; then
+    OUT=$(HOME="$R10_HOME" QUOTUM_APP_DIR="$R10_HOME/Applications" run_guarded "$R10_STUBS" bash "$FAKE_REPO/install.sh" 2>&1) || rc=$?
+  else
+    OUT=$(HOME="$R10_HOME" QUOTUM_APP_DIR="$R10_HOME/Applications" QUOTUM_SKIP_PULL=1 run_guarded "$R10_STUBS" bash "$FAKE_REPO/update.sh" 2>&1) || rc=$?
+  fi
+  [ "$rc" -ne 0 ] || fail "R10 ($mode) expected non-zero exit on post-launch pgrep=3"
+  printf '%s' "$OUT" | grep -q "已自动回滚恢复原有应用" || fail "R10 ($mode) bypassed rollback on post-launch pgrep=3! out=$OUT"
+  [ "$(cat "$R10_HOME/Applications/Quotum.app/Contents/Resources/marker.txt")" = "healthy-before-pgrep3" ] || fail "R10 ($mode) failed to restore original app after post-launch pgrep=3"
+done
+pass "R10 post-launch pgrep exit 3 triggers automatic rollback across get.sh / install.sh / update.sh"
 
 echo "ALL SCRIPT REGRESSION TESTS PASSED"

@@ -48,9 +48,9 @@ enum AgyQuotaSource {
         var env = base
         env["CI"] = "true"
         env["NO_BROWSER"] = "1"
-        // 禁用 agy 内置后台自动更新（auto_updater.go）：防止子进程尝试修改 /Applications/Gemini.app/Contents/Helpers/
-        // 导致 macOS TCC 将其归因于父进程 Quotum 并弹出「已阻止 Quotum 修改其他 App」警告。
-        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
+        // B1 修复：旧版 agy（< 1.6.2）仅识别字符串 "true"，新版同时兼容 "true"/"1"；统一设为 "true" 兼顾全版本，
+        // 防止子进程后台自动更新触碰 /Applications/Gemini.app/Contents/Helpers/ 触发 macOS App Management 弹窗。
+        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
         env["NO_UPDATE_NOTIFIER"] = "1"
         env["PATH"] = CodexQuotaSource.effectivePATH(forBinary: binary, base: base, allowLoginShellNodeLookup: false)
         return env
@@ -93,6 +93,26 @@ enum AgyQuotaSource {
         task.resume()
     }
 
+    /// R3 修复：供登录 shell 探针（`zsh -lc "command -v ..."`）使用的统一非交互环境，避免用户 shell 配置中的交互提示或自动更新产生副作用
+    static func sanitizedShellProbeEnvironment(base: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
+        var env = base
+        env["CI"] = "true"
+        env["NO_BROWSER"] = "1"
+        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+        env["NO_UPDATE_NOTIFIER"] = "1"
+        return env
+    }
+
+    /// R4 修复：读取进程的精确启动时间戳（微秒），供延迟 SIGKILL 前复核 PID 身份，彻底杜绝 PID 复用误杀无关进程
+    static func processStartTimestamp(pid: pid_t) -> UInt64? {
+        guard pid > 0 else { return nil }
+        var info = proc_bsdinfo()
+        let size = MemoryLayout<proc_bsdinfo>.stride
+        let got = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, Int32(size))
+        guard got == Int32(size) else { return nil }
+        return info.pbi_start_tvsec &* 1_000_000 &+ info.pbi_start_tvusec
+    }
+
     /// 递归列出某进程的全部子孙 pid（上限 256 个，防异常进程树）
     static func descendantPIDs(of root: pid_t) -> [pid_t] {
         var result: [pid_t] = []
@@ -133,6 +153,7 @@ enum AgyQuotaSource {
                            timeout: TimeInterval,
                            maxBytes: Int = maxOutputBytes,
                            environment: [String: String]? = nil,
+                           currentDirectoryURL: URL? = nil,
                            onCleanup: (() -> Void)? = nil,
                            done: @escaping (RunResult) -> Void) {
         var fds: [Int32] = [-1, -1]
@@ -181,6 +202,7 @@ enum AgyQuotaSource {
         p.executableURL = URL(fileURLWithPath: executable)
         p.arguments = arguments
         if let environment { p.environment = environment }
+        if let currentDirectoryURL { p.currentDirectoryURL = currentDirectoryURL }
         p.standardInput = FileHandle.nullDevice
         p.standardOutput = writeHandle
         p.standardError = errWriteHandle
@@ -227,13 +249,23 @@ enum AgyQuotaSource {
             }
         }
 
-        var trackedDescendants: [pid_t] = []
+        var trackedDescendants: [pid_t: UInt64] = [:]
         var descendantWatchTimer: DispatchSourceTimer?
 
         func captureDescendants() {
             guard launchedPID > 0 else { return }
-            for d in descendantPIDs(of: launchedPID) where !trackedDescendants.contains(d) {
-                trackedDescendants.append(d)
+            for d in descendantPIDs(of: launchedPID) where trackedDescendants[d] == nil {
+                if let startedAt = processStartTimestamp(pid: d) {
+                    trackedDescendants[d] = startedAt
+                }
+            }
+        }
+
+        func signalVerifiedDescendants(_ targets: [pid_t: UInt64], signal sig: Int32) {
+            for (d, expectedStart) in targets where d > 0 {
+                if let currentStart = processStartTimestamp(pid: d), currentStart == expectedStart {
+                    _ = Darwin.kill(d, sig)
+                }
             }
         }
 
@@ -242,20 +274,25 @@ enum AgyQuotaSource {
             cleanedUp = true
             descendantWatchTimer?.cancel()
             descendantWatchTimer = nil
+            // R4 修复：取消并清空所有 DispatchWorkItem 引用，彻底打破闭包循环引用，防止长期运行内存累积
             timeoutWork?.cancel()
+            timeoutWork = nil
             killWork?.cancel()
+            killWork = nil
             reapPollWork?.cancel()
+            reapPollWork = nil
             drainWork?.cancel()
-            // 无论正常退出、提前退出还是超时强杀，只要本次查询衍生的子孙进程（如冷启动的辅助进程）仍存活，立即发 SIGTERM 并在 2s 后兜底 SIGKILL，杜绝孤儿进程残留
-            if !trackedDescendants.isEmpty {
-                let lingering = trackedDescendants.filter { $0 > 0 && Darwin.kill($0, 0) == 0 }
-                if !lingering.isEmpty {
-                    for d in lingering { _ = Darwin.kill(d, SIGTERM) }
-                    queue.asyncAfter(deadline: .now() + 2.0) {
-                        for d in lingering where Darwin.kill(d, 0) == 0 {
-                            _ = Darwin.kill(d, SIGKILL)
-                        }
-                    }
+            drainWork = nil
+            // 无论正常退出、提前退出还是超时强杀，只要本次查询衍生的子孙进程（经启动时间复核确为同一进程）仍存活，立即 SIGTERM 并在 2s 后复核兜底 SIGKILL
+            let lingering = trackedDescendants.filter { pid, expectedStart in
+                guard pid > 0, let cur = processStartTimestamp(pid: pid), cur == expectedStart else { return false }
+                return Darwin.kill(pid, 0) == 0
+            }
+            trackedDescendants.removeAll()
+            if !lingering.isEmpty {
+                signalVerifiedDescendants(lingering, signal: SIGTERM)
+                queue.asyncAfter(deadline: .now() + 2.0) {
+                    signalVerifiedDescendants(lingering, signal: SIGKILL)
                 }
             }
             onCleanup?()
@@ -279,7 +316,7 @@ enum AgyQuotaSource {
                 let fw = DispatchWorkItem {
                     guard !exited else { maybeFinishCleanup(); return }
                     if launchedPID > 0 { _ = Darwin.kill(launchedPID, SIGKILL) }
-                    for d in trackedDescendants where d > 0 { _ = Darwin.kill(d, SIGKILL) }
+                    signalVerifiedDescendants(trackedDescendants, signal: SIGKILL)
                     let aliveNow = launchedPID > 0 && (Darwin.kill(launchedPID, 0) == 0 || errno == EPERM)
                     if !aliveNow && !p.isRunning {
                         exited = true
@@ -298,11 +335,11 @@ enum AgyQuotaSource {
             queue.asyncAfter(deadline: .now() + 0.1, execute: pw)
         }
 
-        // agy 会冷启动 MCP 服务等子进程：超时强杀时连同子孙一起清理，避免孤儿进程长期占用 CPU / 内存
+        // agy 会冷启动 MCP 服务等子进程：超时强杀时连同已验明身份的子孙一起清理，避免孤儿进程长期占用 CPU / 内存
 
         func signalDescendants(_ sig: Int32) {
             captureDescendants()
-            for d in trackedDescendants { _ = Darwin.kill(d, sig) }
+            signalVerifiedDescendants(trackedDescendants, signal: sig)
         }
 
         func forceKillIfNeeded() {
@@ -415,10 +452,14 @@ enum AgyQuotaSource {
         errSource.setEventHandler {
             guard !errCancelled, !timedOut, !oversized else { return }
             captureDescendants()
+            // R4 修复：限制单次事件回调排空上限（64 KiB），防止高吞吐 stderr 饿死同一串行队列上的超时 watchdog
+            let maxDrainPerCallback = 64 * 1024
+            var drained = 0
             var temp = [UInt8](repeating: 0, count: 4096)
-            while true {
+            while drained < maxDrainPerCallback {
                 let n = Darwin.read(errReadFD, &temp, temp.count)
                 if n > 0 {
+                    drained += n
                     // 仅保留尾部最多 maxStderrBytes 字节，持续排空避免子进程写满 stderr 阻塞
                     errBuffer.append(contentsOf: temp[0..<n])
                     if errBuffer.count > maxStderrBytes {
@@ -539,8 +580,15 @@ enum AgyQuotaSource {
             return
         }
 
-        // 受总超时和输出上限保护的登录 shell 查找
-        runBounded(executable: "/bin/zsh", arguments: ["-lc", "command -v agy"], timeout: 3.0, maxBytes: 64 * 1024) { res in
+        // 受总超时、输出上限与受控非交互环境保护的登录 shell 查找（R3）
+        runBounded(
+            executable: "/bin/zsh",
+            arguments: ["-lc", "command -v agy"],
+            timeout: 3.0,
+            maxBytes: 64 * 1024,
+            environment: sanitizedShellProbeEnvironment(),
+            currentDirectoryURL: FileManager.default.temporaryDirectory
+        ) { res in
             let path = String(decoding: res.data, as: UTF8.self)
                 .split(separator: "\n")
                 .last

@@ -139,6 +139,15 @@ enum CodexQuotaSource {
             appendDir(sys)
         }
 
+        // R3 修复：若目标是真实存在的原生可执行文件（非 `#!` 脚本包装器），无需为它额外拉起登录 shell 查找 node
+        let binaryIsNativeExecutable: Bool = {
+            guard let binary, !binary.isEmpty,
+                  let fh = FileHandle(forReadingAtPath: binary) else { return false }
+            defer { try? fh.close() }
+            guard let head = try? fh.read(upToCount: 2), head.count == 2 else { return false }
+            return !(head[0] == 0x23 && head[1] == 0x21) // '#' '!'
+        }()
+
         // 若允许登录 shell 兜底且已知目录均无 node：仅读取已缓存目录，缺失时非阻塞后台探测（失败/超时后 5 分钟可重试，绝不持锁阻塞）
         if allowLoginShellNodeLookup {
             nodePathLock.lock()
@@ -146,7 +155,7 @@ enum CodexQuotaSource {
             let customLookup = _loginShellNodeLookup
             let hasNodeInDirs = dirs.contains { fm.isExecutableFile(atPath: "\($0)/node") }
             let isTestOverride = (base["QUOTUM_CODEX_BIN"]?.isEmpty == false) || (base["QUOTUM_TEST_DEFAULTS_SUITE"]?.isEmpty == false)
-            let allowProbe = (customLookup != nil) || (!hasNodeInDirs && !isTestOverride)
+            let allowProbe = (customLookup != nil) || (!binaryIsNativeExecutable && !hasNodeInDirs && !isTestOverride)
             let shouldSpawnProbe = (cachedDir == nil) && allowProbe && !loginNodeProbeInFlight && (now >= loginNodeNextRetryAt)
             if shouldSpawnProbe {
                 loginNodeProbeInFlight = true
@@ -470,6 +479,9 @@ enum CodexQuotaSource {
             if r.rolledOverFromReset {
                 dict["rolledOver"] = true
             }
+            if r.blockedByWeeklyLimit {
+                dict["blockedByWeekly"] = true
+            }
             return dict
         }
         if let f = fiveHour, let mins = f.windowDurationMins, mins > 0 {
@@ -549,13 +561,15 @@ enum CodexQuotaSource {
             }
             let mins = strictPositiveInt(item["windowDurationMins"])
             let rolled = (item["rolledOver"] as? Bool) ?? false
+            let blockedByWeekly = (item["blockedByWeekly"] as? Bool) ?? false
             let reading = MenuQuotaReading(
                 remaining: max(0.0, min(1.0, rawRem)),
                 resetsAt: resetsAt,
                 sampledAt: sampledAt,
                 stale: true,
                 windowDurationMins: mins,
-                rolledOverFromReset: rolled
+                rolledOverFromReset: rolled,
+                blockedByWeeklyLimit: blockedByWeekly
             )
             return reading.rolledOver(now: now)
         }
@@ -680,21 +694,44 @@ enum CodexQuotaSource {
         return humanErrorMessage(for: resolved)
     }
 
-    /// 先 SIGTERM，2 秒后仍活着就 SIGKILL，避免忽略 SIGTERM 的子进程一直挂着
+    /// 先 SIGTERM，2 秒后复核进程启动时间再 SIGKILL（连同衍生后代一并清理，防止包装器异常退出后残留孤儿进程或 PID 复用误杀）
     static func terminateWithFallback(_ p: Process) {
         guard p.isRunning else { return }
         let pid = p.processIdentifier
+        let expectedRootStart = AgyQuotaSource.processStartTimestamp(pid: pid)
+        var trackedDescendants: [pid_t: UInt64] = [:]
+        for d in AgyQuotaSource.descendantPIDs(of: pid) {
+            if let st = AgyQuotaSource.processStartTimestamp(pid: d) {
+                trackedDescendants[d] = st
+                _ = kill(d, SIGTERM)
+            }
+        }
         p.terminate()
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
-            if p.isRunning { _ = kill(pid, SIGKILL) }
+            if p.isRunning, let expectedRootStart,
+               let cur = AgyQuotaSource.processStartTimestamp(pid: pid), cur == expectedRootStart {
+                _ = kill(pid, SIGKILL)
+            }
+            for (d, expectedStart) in trackedDescendants {
+                if let cur = AgyQuotaSource.processStartTimestamp(pid: d), cur == expectedStart {
+                    _ = kill(d, SIGKILL)
+                }
+            }
         }
     }
 
-    /// GUI 程序的 PATH 不全（npm / nvm 装的找不到），通过非阻塞受限管道问一次登录 shell（R5 修复：并发排空 + 输出上限 + 3 秒硬超时）
+    /// GUI 程序的 PATH 不全（npm / nvm 装的找不到），通过非阻塞受限管道问一次登录 shell（R3/R5 修复：非交互环境 + 安全工作目录 + 输出上限 + 3 秒硬超时）
     static func loginShellWhich(_ name: String) -> String? {
         let sem = DispatchSemaphore(value: 0)
         var resolved: String?
-        AgyQuotaSource.runBounded(executable: "/bin/zsh", arguments: ["-lc", "command -v \(name)"], timeout: 3.0, maxBytes: 64 * 1024) { res in
+        AgyQuotaSource.runBounded(
+            executable: "/bin/zsh",
+            arguments: ["-lc", "command -v \(name)"],
+            timeout: 3.0,
+            maxBytes: 64 * 1024,
+            environment: AgyQuotaSource.sanitizedShellProbeEnvironment(),
+            currentDirectoryURL: FileManager.default.temporaryDirectory
+        ) { res in
             if res.error == nil, res.exitCode == 0 {
                 let s = String(decoding: res.data, as: UTF8.self)
                     .split(separator: "\n")

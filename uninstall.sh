@@ -131,40 +131,93 @@ is_custom_app_dir() {
   ! is_same_path "$APP_DIR" "$HOME/Applications" && ! is_same_path "$APP_DIR" "$SYSTEM_APP_DIR"
 }
 
-is_quotum_running() {
-  local rc=0
-  pgrep -x Quotum >/dev/null 2>&1 || rc=$?
+is_owned_quotum_bundle() {
+  local target="$1" bid=""
+  # B4 修复：删除任何 Quotum.app 前必须核验其为真实目录（不跟随软链接、不删普通文件）且 Bundle ID 为 io.github.quotum
+  [ ! -L "$target" ] && [ -d "$target" ] || return 1
+  [ -f "$target/Contents/Info.plist" ] && [ ! -L "$target/Contents/Info.plist" ] || return 1
+  bid=$(plutil -extract CFBundleIdentifier raw -o - "$target/Contents/Info.plist" 2>/dev/null || true)
+  [ "$bid" = "io.github.quotum" ]
+}
+
+remove_quotum_bundle_checked() {
+  local target="$1"
+  if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+    return 0
+  fi
+  if ! is_owned_quotum_bundle "$target"; then
+    echo "错误：跳过删除 ${target}（不是有效的 Quotum.app 或为符号链接/普通文件，已原样保留）。" >&2
+    failed=1
+    return 1
+  fi
+  remove_path_checked "$target"
+}
+
+find_managed_quotum_pids() {
+  local pids="" pid="" comm="" matched="" rc=0
+  local bin_home bin_sys
+  bin_home="$(app_bundle_path "$HOME/Applications")/Contents/MacOS/Quotum"
+  bin_sys="$(app_bundle_path "$SYSTEM_APP_DIR")/Contents/MacOS/Quotum"
+  pids=$(pgrep -u "$(id -u)" -x Quotum 2>/dev/null) || rc=$?
   case "$rc" in
-    0) return 0 ;;
+    0) ;;
     1) return 1 ;;
-    *) die "错误：进程检测（pgrep）异常退出（退出码 ${rc}），已中止卸载以保护应用与运行锁。" ;;
+    *) return 2 ;;
   esac
+  if [ -z "$pids" ]; then
+    return 0
+  fi
+  for pid in $pids; do
+    comm=$(ps -ww -o comm= -p "$pid" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//') || continue
+    for expected in "$bin_home" "$bin_sys"; do
+      if [ "$comm" = "$expected" ] || { [ -n "$comm" ] && [ -e "$comm" ] && [ -e "$expected" ] && [ "$comm" -ef "$expected" ]; }; then
+        matched="${matched}${matched:+ }${pid}"
+        break
+      fi
+    done
+  done
+  [ -n "$matched" ] || return 1
+  printf '%s' "$matched"
+  return 0
 }
 
 stop_quotum_checked() {
-  if is_quotum_running; then
-    pkill -x Quotum 2>/dev/null || true
+  local pids="" pid="" rc=0
+  pids=$(find_managed_quotum_pids) || rc=$?
+  [ "$rc" -lt 2 ] || die "错误：进程检测（pgrep）异常退出，已中止卸载以保护应用与运行锁。"
+  if [ "$rc" -eq 0 ]; then
+    for pid in $pids; do
+      kill "$pid" 2>/dev/null || true
+    done
     for _ in 1 2 3 4 5 6 7 8 9 10; do
-      is_quotum_running || break
+      rc=0
+      pids=$(find_managed_quotum_pids) || rc=$?
+      [ "$rc" -lt 2 ] || die "错误：进程检测（pgrep）异常退出，已中止卸载以保护应用与运行锁。"
+      [ "$rc" -ne 0 ] && break
       sleep 0.2
     done
-    if is_quotum_running; then
-      pkill -9 -x Quotum 2>/dev/null || true
+    if [ "$rc" -eq 0 ]; then
+      for pid in $pids; do
+        kill -9 "$pid" 2>/dev/null || true
+      done
       for _ in 1 2 3 4 5; do
-        is_quotum_running || break
+        rc=0
+        pids=$(find_managed_quotum_pids) || rc=$?
+        [ "$rc" -lt 2 ] || die "错误：进程检测（pgrep）异常退出，已中止卸载以保护应用与运行锁。"
+        [ "$rc" -ne 0 ] && break
         sleep 0.2
       done
     fi
-    if is_quotum_running; then
+    if [ "$rc" -eq 0 ]; then
       die "错误：无法停止正在运行的 Quotum 进程，已中止卸载以避免损坏运行中的实例。"
     fi
   fi
 }
 
-# 自定义目录卸载：仅移除指定目录下的 Quotum.app，绝不碰默认运行实例、instance.lock、开机自启项或全局偏好/支持目录
+# 自定义目录卸载：仅移除经归属校验的 Quotum.app，绝不碰默认运行实例、instance.lock、开机自启项或全局偏好/支持目录
 if is_custom_app_dir; then
   TARGET_APP=$(app_bundle_path "$APP_DIR")
-  remove_path_checked "$TARGET_APP"
+  remove_quotum_bundle_checked "$TARGET_APP"
   if [ "$failed" -ne 0 ]; then
     echo "Quotum 卸载未完全成功，请根据上方错误提示检查权限后重试。" >&2
     exit 1
@@ -176,12 +229,12 @@ fi
 # 1. 停止正在运行的 Quotum（仅默认目录卸载；若无法停止或 pgrep 探测异常必须立即中止，绝不在进程存活或状态不明时删除 instance.lock 或应用目录）
 stop_quotum_checked
 
-# 2. 删除应用包
+# 2. 删除应用包（均经过 io.github.quotum 归属核验）
 if [ -n "${APP_DIR:-}" ]; then
-  remove_path_checked "$(app_bundle_path "$APP_DIR")"
+  remove_quotum_bundle_checked "$(app_bundle_path "$APP_DIR")"
 else
-  remove_path_checked "$(app_bundle_path "$HOME/Applications")"
-  remove_path_checked "$(app_bundle_path "$SYSTEM_APP_DIR")"
+  remove_quotum_bundle_checked "$(app_bundle_path "$HOME/Applications")"
+  remove_quotum_bundle_checked "$(app_bundle_path "$SYSTEM_APP_DIR")"
 fi
 
 # 3. 清理单实例锁

@@ -39,26 +39,6 @@ extension App {
         }
     }
 
-    /// 手动点击「立即刷新」：无视休眠静默、节流与本地热缓存短路，强制拉起所有已开启平台的实时同步（R6 修复）。
-    @objc func refreshAllNow() {
-        agyWakeQuietUntil = .distantPast
-        agyNextRetryAt = .distantPast
-        codexNextRetryAt = .distantPast
-        if anyAntigravityQuotaEnabled {
-            refreshAntigravityQuota(.manual)
-        }
-        if gptQuotaEnabled {
-            if codexInFlight {
-                codexPendingFollowUp = true
-            } else {
-                refreshCodexQuota(.now)
-            }
-        }
-        if quotaPopover?.isShown == true {
-            refreshQuotaPopover()
-        }
-    }
-
     // MARK: GPT 额度（仅本机 Codex 登录态）
 
     enum CodexWhy { case now, menuOpen, turnEnd, tick }
@@ -118,6 +98,8 @@ extension App {
         let gen = codexRequestGen
         codexActiveInFlightGen = gen
         gptSyncState = .syncing
+        // B3 修复：发起请求前先快照当前认证摘要，回包时复核以防止请求途中换号将旧账号额度写入新账号缓存
+        let startedAuthDigest = CodexQuotaSource.authFileDigest()
         if quotaPopover?.isShown == true { refreshQuotaPopover(now: now) }
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let finish = { (res: CodexQuotaSource.LiveQueryResult) in
@@ -130,7 +112,9 @@ extension App {
                         rpcAuthRequired: res.rpcAuthRequired,
                         exitCode: res.exitCode,
                         ms: res.durationMs,
-                        gen: gen
+                        gen: gen,
+                        checkMidFlightAuthSwitch: true,
+                        startedAuthDigest: startedAuthDigest
                     )
                 }
             }
@@ -163,6 +147,8 @@ extension App {
                     exitCode: Int32? = nil,
                     ms: Int,
                     gen: UInt64? = nil,
+                    checkMidFlightAuthSwitch: Bool = false,
+                    startedAuthDigest: String? = nil,
                     now: Date = Date()) {
         let matchesActiveInFlight = (gen == nil) || (codexActiveInFlightGen == gen)
         if matchesActiveInFlight {
@@ -176,9 +162,10 @@ extension App {
         if let gen, gen != codexRequestGen { return }
         guard gptQuotaEnabled else { return }
 
-        // B1 + R1 修复：
+        // B1 + R1 + B3 修复：
         // 1. 指纹为空表示“未知”，绝不当作“已退登”清空旧读数或缓存；仅当两边指纹均非空且不同时才认定换号并清理；
-        // 2. 退登清理仅在 JSON-RPC 错误本身明确命中“需要登录”短语时触发（仅 stderr 命中只影响提示文案，不抹掉缓存）。
+        // 2. 退登清理仅在 JSON-RPC 错误本身明确命中“需要登录”短语时触发（仅 stderr 命中只影响提示文案，不抹掉缓存）；
+        // 3. 若请求发起前与回包时的 auth 摘要均已知且不一致（请求途中换号），立即清空旧状态、丢弃该回包并排队重查，严禁将旧账号额度写入新账号缓存。
         let liveExtracted = rateLimits.map { CodexQuotaSource.extractWindows(from: $0) }
         let liveSucceeded = (liveExtracted?.hasAnyWindow == true)
 
@@ -200,8 +187,22 @@ extension App {
             self.menuQuotaReadings[.codexWeekly] = nil
             defaults.removeObject(forKey: CodexQuotaSource.cacheDefaultsKey)
         }
+        let midFlightAuthSwitched = (startedAuthDigest != nil && incomingAuthDigest != nil && startedAuthDigest != incomingAuthDigest)
+            || (checkMidFlightAuthSwitch && startedAuthDigest == nil && incomingAuthDigest != nil && incomingRpcDigest == nil)
         let rpcSwitched = (codexActiveAccountDigest != nil && incomingRpcDigest != nil && codexActiveAccountDigest != incomingRpcDigest)
         let authSwitched = (codexActiveAuthDigest != nil && incomingAuthDigest != nil && codexActiveAuthDigest != incomingAuthDigest)
+
+        if midFlightAuthSwitched {
+            clearPreviousCodexState()
+            codexActiveAuthDigest = incomingAuthDigest
+            codexActiveAccountDigest = nil
+            codexNote = ""
+            gptSyncState = .syncing
+            codexPendingFollowUp = true
+            updateStatusBarButton(now: now)
+            if quotaPopover?.isShown == true { refreshQuotaPopover(now: now) }
+            return
+        }
 
         if confirmedRpcAuthRequired {
             clearPreviousCodexState()
@@ -249,6 +250,8 @@ extension App {
                 menuQuotaReadings[.codexFiveHour] = nil
             }
 
+            var weeklyExhaustedReset: Date? = nil
+            var isWeeklyExhausted = false
             if let week = extracted.weekly {
                 let r = MenuQuotaReading(
                     remaining: week.remaining,
@@ -258,16 +261,20 @@ extension App {
                     windowDurationMins: week.windowDurationMins
                 ).rolledOver(now: now)
                 menuQuotaReadings[.codexWeekly] = r
-                // 对齐 CodexBar `secondaryGloballyCapsPrimary`：当 GPT 本周额度已归零（0%）时，5 小时窗口同样受周限额封顶
+                // R8 修复：仅对真实存在的短周期窗口施加周限额封顶，绝不为只有「1 小时 + 本周」等套餐凭空合成不存在的 5 小时窗口
                 if !r.rolledOverFromReset && r.remaining <= 0 {
-                    menuQuotaReadings[.codexFiveHour] = MenuQuotaReading(
-                        remaining: 0.0,
-                        resetsAt: r.resetsAt,
-                        sampledAt: now,
-                        stale: false,
-                        windowDurationMins: extracted.fiveHour?.windowDurationMins ?? MenuQuotaWindow.fiveHourDurationMins,
-                        blockedByWeeklyLimit: true
-                    )
+                    isWeeklyExhausted = true
+                    weeklyExhaustedReset = r.resetsAt
+                    if let five = extracted.fiveHour {
+                        menuQuotaReadings[.codexFiveHour] = MenuQuotaReading(
+                            remaining: 0.0,
+                            resetsAt: r.resetsAt,
+                            sampledAt: now,
+                            stale: false,
+                            windowDurationMins: five.windowDurationMins,
+                            blockedByWeeklyLimit: true
+                        )
+                    }
                 }
             } else {
                 menuQuotaReadings[.codexWeekly] = nil
@@ -281,6 +288,17 @@ extension App {
                     stale: false,
                     windowDurationMins: item.windowDurationMins
                 ).rolledOver(now: now)
+                if isWeeklyExhausted, let mins = item.windowDurationMins, mins < MenuQuotaWindow.weeklyDurationMins {
+                    let capped = MenuQuotaReading(
+                        remaining: 0.0,
+                        resetsAt: weeklyExhaustedReset,
+                        sampledAt: now,
+                        stale: false,
+                        windowDurationMins: mins,
+                        blockedByWeeklyLimit: true
+                    )
+                    return CodexExtraReading(durationMins: mins, reading: capped)
+                }
                 return CodexExtraReading(durationMins: item.windowDurationMins, reading: r)
             }
 
@@ -597,6 +615,10 @@ extension App {
             if r.resetsAt == nil && !r.blockedByWeeklyLimit && r.remaining >= 1.0 && now.timeIntervalSince(r.sampledAt) >= MenuQuotaReading.noResetProactiveRefreshAge {
                 return true
             }
+            // R2 修复：有重置时间的读数超过采样时效（360s）后应进入后台恢复，不再空等 15 分钟
+            if r.resetsAt != nil && now.timeIntervalSince(r.sampledAt) >= MenuQuotaReading.staleSampleRefreshAge {
+                return true
+            }
             return false
         }
     }
@@ -612,6 +634,49 @@ extension App {
     private func recordDisabledWindow(_ window: MenuQuotaWindow, at disabledAt: Date) {
         if let prev = agyDisabledAt[window], prev > disabledAt { return }
         agyDisabledAt[window] = disabledAt
+    }
+
+    private static let powertoolsReadQueue = DispatchQueue(label: "quotum.powertools.read", qos: .userInitiated)
+
+    /// R7 修复：在后台串行队列完成 Powertools 文件指纹校验与 JSON 解析，回到主线程后再经身份/代次核验合并，绝不阻塞弹窗交互或动画
+    func syncAntigravityFromPowertoolsCacheAsync(onlyIfFileChanged: Bool = false,
+                                                 completion: ((Bool) -> Void)? = nil) {
+        guard anyAntigravityQuotaEnabled else {
+            completion?(false)
+            return
+        }
+        let knownFp = powertoolsQuotaFingerprint
+        let knownIdentity = agyVerifiedIdentity
+        Self.powertoolsReadQueue.async { [weak self] in
+            let now = Date()
+            let currentIdentity = PowertoolsQuotaCache.currentIdentity()
+            let identityChanged = (currentIdentity != knownIdentity)
+            let fp = PowertoolsQuotaCache.fingerprint()
+            if onlyIfFileChanged {
+                guard let fp else {
+                    DispatchQueue.main.async { completion?(false) }
+                    return
+                }
+                if !identityChanged && fp == knownFp {
+                    DispatchQueue.main.async { completion?(false) }
+                    return
+                }
+            }
+            let snap = PowertoolsQuotaCache.readSnapshot(now: now)
+            DispatchQueue.main.async {
+                guard let self else {
+                    completion?(false)
+                    return
+                }
+                let covered = self.applyPowertoolsCacheSnapshot(
+                    snap,
+                    fingerprint: fp,
+                    onlyIfFileChanged: onlyIfFileChanged,
+                    now: now
+                )
+                completion?(covered)
+            }
+        }
     }
 
     @discardableResult
@@ -633,7 +698,33 @@ extension App {
             if !identitySwitched && fp == powertoolsQuotaFingerprint { return false }
         }
 
-        guard let snap = PowertoolsQuotaCache.readSnapshot(now: now) else {
+        let snap = PowertoolsQuotaCache.readSnapshot(now: now)
+        return applyPowertoolsCacheSnapshot(
+            snap,
+            fingerprint: fp,
+            onlyIfFileChanged: onlyIfFileChanged,
+            reconciled: (identity, identitySwitched),
+            now: now
+        )
+    }
+
+    private func applyPowertoolsCacheSnapshot(_ snap: PowertoolsQuotaCache.Snapshot?,
+                                              fingerprint fp: PowertoolsQuotaCache.FileFingerprint?,
+                                              onlyIfFileChanged: Bool,
+                                              reconciled: (PowertoolsQuotaCache.AccountIdentity, Bool)? = nil,
+                                              now: Date) -> Bool {
+        guard anyAntigravityQuotaEnabled else { return false }
+        let (identity, identitySwitched) = reconciled ?? reconcileAntigravityIdentity(now: now)
+        if identity == .invalid { return false }
+
+        if agyInFlight {
+            if identitySwitched {
+                enqueueAgyFollowUp(.now)
+            }
+            return false
+        }
+
+        guard let snap else {
             if onlyIfFileChanged && identitySwitched {
                 refreshAntigravityQuota(.now, now: now)
             }
@@ -674,6 +765,7 @@ extension App {
         powertoolsQuotaFingerprint = fp
 
         var updates: [QuotaWindowUpdate] = []
+        var acceptedFromSnap = Set<MenuQuotaWindow>()
         for window in Self.agyAllWindows {
             if let incoming = snap.readings[window] {
                 if sameConfirmedScope && !canReplaceExisting(window, with: incoming.sampledAt, now: now) {
@@ -681,6 +773,7 @@ extension App {
                 }
                 agyDisabledAt[window] = nil
                 agyNotReportedWindows.remove(window)
+                acceptedFromSnap.insert(window)
                 updates.append(QuotaWindowUpdate(
                     window: window,
                     remaining: incoming.remaining,
@@ -695,6 +788,7 @@ extension App {
                 }
                 recordDisabledWindow(window, at: disabledAt)
                 agyNotReportedWindows.insert(window)
+                acceptedFromSnap.insert(window)
                 updates.append(QuotaWindowUpdate(window: window, remaining: nil, resetsAt: nil, sampledAt: disabledAt, stale: false))
             } else if !sameConfirmedScope {
                 agyDisabledAt[window] = nil
@@ -718,8 +812,23 @@ extension App {
             }
         }
         let targetWindows = activeAntigravityWindows()
+        // R1 修复：依据最终合并后的有效状态判定覆盖率，不再只凭原始快照键名短路：
+        // 1. 本轮已合入快照的窗口：需最终状态非空或明确为不适用；
+        // 2. 快照含该窗口但因内存已有更新读数被拒绝：需同账号且最终合并后的内存读数仍然有效、非 stale 且未超采样时效（R1 解除周封顶置 nil 后必为 false）；
+        // 3. 快照缺失该窗口：仅允许同账号新鲜的满额无倒计时读数豁免。
         let fullyCovered = targetWindows.allSatisfy { w in
-            if snap.readings[w] != nil || snap.disabledWindows[w] != nil { return true }
+            if acceptedFromSnap.contains(w) {
+                return projected[w] != nil || agyNotReportedWindows.contains(w)
+            }
+            if snap.readings[w] != nil || snap.disabledWindows[w] != nil {
+                guard sameConfirmedScope else { return false }
+                if agyNotReportedWindows.contains(w) { return true }
+                guard let r = projected[w],
+                      !r.stale,
+                      w.isFresh(r, now: now),
+                      now.timeIntervalSince(r.sampledAt) < MenuQuotaReading.staleSampleRefreshAge else { return false }
+                return true
+            }
             guard sameConfirmedScope,
                   let r = projected[w],
                   !r.stale,
@@ -785,22 +894,39 @@ extension App {
                 }
                 return nil
             }()
-            guard let wk = effectiveWeekly, !wk.rolledOver, wk.remaining <= 0 else { continue }
-            agyDisabledAt[pair.fiveHour] = nil
-            notReported.remove(pair.fiveHour)
-            let capped = QuotaWindowUpdate(
-                window: pair.fiveHour,
-                remaining: 0.0,
-                resetsAt: wk.resetsAt,
-                sampledAt: wk.sampledAt,
-                stale: wk.stale,
-                rolledOverFromReset: false,
-                blockedByWeeklyLimit: true
-            )
-            if let idx = updates.firstIndex(where: { $0.window == pair.fiveHour }) {
-                updates[idx] = capped
-            } else {
-                updates.append(capped)
+            guard let wk = effectiveWeekly else { continue }
+            if !wk.rolledOver && wk.remaining <= 0 {
+                agyDisabledAt[pair.fiveHour] = nil
+                notReported.remove(pair.fiveHour)
+                let capped = QuotaWindowUpdate(
+                    window: pair.fiveHour,
+                    remaining: 0.0,
+                    resetsAt: wk.resetsAt,
+                    sampledAt: wk.sampledAt,
+                    stale: wk.stale,
+                    rolledOverFromReset: false,
+                    blockedByWeeklyLimit: true
+                )
+                if let idx = updates.firstIndex(where: { $0.window == pair.fiveHour }) {
+                    updates[idx] = capped
+                } else {
+                    updates.append(capped)
+                }
+            } else if wk.remaining > 0 {
+                // R1 修复：周额度恢复为正数时，若 5h 窗口仍残留旧的合成周封顶（且本轮没有新的非封顶 5h 读数覆盖它），主动解除封顶并交由下轮同步确认
+                let hasIncomingFiveHour = updates.contains(where: { $0.window == pair.fiveHour && ($0.remaining != nil ? !$0.blockedByWeeklyLimit : true) })
+                let existingBlocked = menuQuotaReadings[pair.fiveHour]?.blockedByWeeklyLimit == true
+                if !hasIncomingFiveHour && existingBlocked {
+                    notReported.remove(pair.fiveHour)
+                    updates.removeAll { $0.window == pair.fiveHour }
+                    updates.append(QuotaWindowUpdate(
+                        window: pair.fiveHour,
+                        remaining: nil,
+                        resetsAt: nil,
+                        sampledAt: wk.sampledAt,
+                        stale: false
+                    ))
+                }
             }
         }
     }
@@ -831,7 +957,27 @@ extension App {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    func refreshAntigravityQuota(_ why: AgyWhy = .now, timeout: TimeInterval = 25, now: Date = Date()) {
+    /// R5 修复：合并同一轮系统唤醒 + 屏幕唤醒触发的 Codex 刷新，避免连续并发发出两次 `.now` 查询
+    func scheduleCodexPostWakeRefresh(delay: TimeInterval = 2.0, now: Date = Date()) {
+        guard gptQuotaEnabled else { return }
+        codexWakeWorkItem?.cancel()
+        codexWakeWorkItem = nil
+        guard delay > 0 else {
+            refreshCodexQuota(.now, now: now)
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.codexWakeWorkItem = nil
+            guard !self.screensAsleep, self.gptQuotaEnabled else { return }
+            self.codexNextRetryAt = .distantPast
+            self.refreshCodexQuota(.now)
+        }
+        codexWakeWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    func refreshAntigravityQuota(_ why: AgyWhy = .now, timeout: TimeInterval = 25, now: Date = Date(), precomputedCacheCovered: Bool? = nil) {
         guard anyAntigravityQuotaEnabled else { return }
         if why == .tick && screensAsleep { return }
         if agyWakeQuietUntil > now.addingTimeInterval(120) { agyWakeQuietUntil = now }
@@ -840,12 +986,14 @@ extension App {
             if why == .turnEnd || why == .now || why == .manual { enqueueAgyFollowUp(why) }
             return
         }
-        let cacheFullyCovered = syncAntigravityFromPowertoolsCache(now: now)
+        let cacheFullyCovered = precomputedCacheCovered ?? syncAntigravityFromPowertoolsCache(now: now)
         // 本地 agy-powertools 缓存已完整且在有效期内时，所有自动/打开弹窗触发 (.now / .menuOpen / .tick / .turnEnd) 均零子进程直接返回，
         // 避免无谓拉起 `agy` 触发 macOS 授权弹窗。
         if cacheFullyCovered && why != .manual {
             return
         }
+        // R5 修复：唤醒静默期内允许读本地缓存，但 `.menuOpen` 同样延迟发起 CLI，避免刚唤醒网络未稳时抢跑
+        if why == .menuOpen && now < agyWakeQuietUntil { return }
         let (alignedIdentity, _) = reconcileAntigravityIdentity(now: now)
         // R2 修复：10 秒时间线损坏宽限期内（agyIdentityBadSince != nil）仅维持旧显示，暂停发起新的 CLI 查询
         if alignedIdentity == .invalid || agyIdentityBadSince != nil { return }
@@ -1052,6 +1200,17 @@ extension App {
                     return d
                 }()
                 if let bar = bars.first(where: { $0["group"] as? String == entry.group && $0["label"] as? String == entry.label }) {
+                    if bar["unknown"] as? Bool == true {
+                        // B2 修复：上游新版 CLI 明确省略 remaining_fraction 表示当前额度未知（绝非 0%）；
+                        // 有新鲜磁盘快照优先采用，否则保留旧值并标记 stale，不判为不适用也不触发周归零封顶。
+                        if let d = usableDisk {
+                            agyDisabledAt[entry.window] = nil
+                            updates.append(QuotaWindowUpdate(window: entry.window, remaining: d.remaining, resetsAt: d.resetsAt, sampledAt: d.sampledAt, stale: false, blockedByWeeklyLimit: d.blockedByWeeklyLimit))
+                        } else {
+                            updates.append(QuotaWindowUpdate(window: entry.window, remaining: nil, resetsAt: nil, sampledAt: now, stale: true))
+                        }
+                        continue
+                    }
                     if bar["disabled"] as? Bool == true && bar["blockedByWeekly"] as? Bool != true {
                         // 上游显式标记该桶未启用（且非周限额耗尽封顶）：若本地快照有更新的可用记录按时间优先，否则记录禁用时间戳并清空旧虚假读数
                         if snapMatchesCurrentIdentity, let d = usableDisk, d.sampledAt > cliObservedAt {
@@ -1247,6 +1406,7 @@ extension App {
         let root = obj as? [String: Any]
         let responseGroups = (root?["response"] as? [String: Any])?["groups"] as? [[String: Any]]
         let cliGroups = ((root?["command"] as? [String: Any])?["data"] as? [String: Any])?["groups"] as? [[String: Any]]
+        let isModernCliPayload = (responseGroups == nil && cliGroups != nil)
         guard let groups = responseGroups ?? cliGroups else { return nil }
         let fmt = DateFormatter()
         typealias Cell = (label: String, left: Double, reset: Date?)
@@ -1275,6 +1435,7 @@ extension App {
             let buckets = g["buckets"] as? [[String: Any]] ?? []
             var activeCands: [(win: String, window: String, left: Double, reset: Date?)] = []
             var disabledBuckets: [(win: String, window: String, reset: Date?)] = []
+            var unknownBuckets: [(win: String, window: String)] = []
 
             for b in buckets {
                 let win = (b["window"] as? String ?? "").lowercased()
@@ -1297,6 +1458,12 @@ extension App {
                     left = v
                 case .missing:
                     guard hasIdentity else { continue }
+                    if isModernCliPayload {
+                        // B2 修复：agy >= 1.5.28 在额度数据不可获取时会省略 remaining_fraction / remaining_amount，
+                        // 必须按「未知」保留旧值并标记过期，严禁误判为 0% 或错误封顶同家族 5 小时窗口！
+                        unknownBuckets.append((win, window))
+                        continue
+                    }
                     left = 0.0
                 case .invalid:
                     continue
@@ -1310,11 +1477,14 @@ extension App {
                 guard let b = best else { return c }
                 return c.left < b.left || (c.left == b.left && (c.reset ?? .distantPast) > (b.reset ?? .distantPast)) ? c : b
             }
-            guard let t = tightest else { continue }
-            let five = activeCands.first { $0.win == "5h" }
-            let pick = t.left > 0.1 && five != nil && five!.left < 1 ? five! : t
-            let totalKnownSlots = activeCands.count + (exhaustedWeekly != nil && disabledBuckets.contains(where: { $0.win == "5h" }) ? 1 : 0)
-            rows.append((totalKnownSlots > 1 ? "\(name) \(pick.window)" : name, pick.left, pick.reset))
+            if let t = tightest {
+                let five = activeCands.first { $0.win == "5h" }
+                let pick = t.left > 0.1 && five != nil && five!.left < 1 ? five! : t
+                let totalKnownSlots = activeCands.count + (exhaustedWeekly != nil && disabledBuckets.contains(where: { $0.win == "5h" }) ? 1 : 0)
+                rows.append((totalKnownSlots > 1 ? "\(name) \(pick.window)" : name, pick.left, pick.reset))
+            } else if disabledBuckets.isEmpty && unknownBuckets.isEmpty {
+                continue
+            }
 
             var groupBars: [(win: String, dict: [String: Any])] = []
             for c in activeCands {
@@ -1368,6 +1538,13 @@ extension App {
                         "disabled": true
                     ]))
                 }
+            }
+            for ub in unknownBuckets {
+                groupBars.append((ub.win, [
+                    "label": "\(pool) \(ub.window)",
+                    "group": pool,
+                    "unknown": true
+                ]))
             }
             let order = ["5h": 0, "daily": 1, "weekly": 2]
             for item in groupBars.sorted(by: { (order[$0.win] ?? 3) < (order[$1.win] ?? 3) }) {
