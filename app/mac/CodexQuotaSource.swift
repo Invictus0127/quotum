@@ -197,6 +197,7 @@ enum CodexQuotaSource {
     static func subprocessEnvironment(forBinary binary: String,
                                       base: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
         var env = base
+        env["NO_UPDATE_NOTIFIER"] = "1"
         env["PATH"] = effectivePATH(forBinary: binary, base: base)
         return env
     }

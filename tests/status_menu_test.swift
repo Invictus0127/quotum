@@ -3315,11 +3315,16 @@ struct StatusMenuTest {
             return "/should/not/be/called/node"
         }
         let agyEnvStart = Date()
-        _ = AgyQuotaSource.nonInteractiveEnvironment(forBinary: "/Applications/Gemini.app/Contents/Helpers/agy", base: ["PATH": "/usr/bin:/bin"])
+        let agyEnv = AgyQuotaSource.nonInteractiveEnvironment(forBinary: "/Applications/Gemini.app/Contents/Helpers/agy", base: ["PATH": "/usr/bin:/bin"])
         let agyEnvElapsedMs = Date().timeIntervalSince(agyEnvStart) * 1000.0
         usleep(30_000)
         precondition(!agyTriggeredNodeShell && agyEnvElapsedMs < 50.0,
                      "R3: AgyQuotaSource.nonInteractiveEnvironment must NEVER invoke node login-shell lookup and must finish < 50ms (got \(agyEnvElapsedMs)ms)")
+        precondition(agyEnv["AGY_CLI_DISABLE_AUTO_UPDATE"] == "1" && agyEnv["NO_UPDATE_NOTIFIER"] == "1",
+                     "v2.1.6: agy subprocess MUST disable auto-update to avoid macOS TCC App Management alerts")
+        let codexEnv = CodexQuotaSource.subprocessEnvironment(forBinary: "/opt/homebrew/bin/codex", base: ["PATH": "/usr/bin:/bin"])
+        precondition(codexEnv["NO_UPDATE_NOTIFIER"] == "1",
+                     "v2.1.6: codex subprocess should disable update notifier")
         CodexQuotaSource.resetCacheForTesting()
 
         // SingleInstanceLock O_NOFOLLOW：锁路径被替换为符号链接时拒绝跟随并返回 .failed

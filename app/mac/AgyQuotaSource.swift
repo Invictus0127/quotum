@@ -42,12 +42,16 @@ enum AgyQuotaSource {
         queue.sync { activeQuery }
     }
 
-    /// 告知 `agy` 当前处于无终端的非交互后台环境，并补全 GUI 启动缺失的 CLI `PATH`（R3：不触发登录 shell 查 `node`，避免串行队列自等）
+    /// 告知 `agy` 当前处于无终端的非交互后台环境，禁用内置自动更新，并补全 GUI 启动缺失的 CLI `PATH`（R3：不触发登录 shell 查 `node`，避免串行队列自等）
     static func nonInteractiveEnvironment(forBinary binary: String? = nil,
                                           base: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
         var env = base
         env["CI"] = "true"
         env["NO_BROWSER"] = "1"
+        // 禁用 agy 内置后台自动更新（auto_updater.go）：防止子进程尝试修改 /Applications/Gemini.app/Contents/Helpers/
+        // 导致 macOS TCC 将其归因于父进程 Quotum 并弹出「已阻止 Quotum 修改其他 App」警告。
+        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
+        env["NO_UPDATE_NOTIFIER"] = "1"
         env["PATH"] = CodexQuotaSource.effectivePATH(forBinary: binary, base: base, allowLoginShellNodeLookup: false)
         return env
     }
