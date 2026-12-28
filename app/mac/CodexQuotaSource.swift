@@ -455,6 +455,7 @@ enum CodexQuotaSource {
     static func saveCachedReadings(fiveHour: MenuQuotaReading?,
                                    weekly: MenuQuotaReading?,
                                    extras: [CodexExtraReading] = [],
+                                   notReportedWindows: Set<MenuQuotaWindow> = [],
                                    accountDigest: String? = nil,
                                    authDigest: String? = nil,
                                    store: UserDefaults = defaults,
@@ -512,6 +513,16 @@ enum CodexQuotaSource {
         if !encodedExtras.isEmpty {
             payload["others"] = encodedExtras
         }
+        let encodedNotReported: [String] = notReportedWindows.compactMap { w in
+            switch w {
+            case .codexFiveHour: return "fiveHour"
+            case .codexWeekly: return "weekly"
+            default: return nil
+            }
+        }.sorted()
+        if !encodedNotReported.isEmpty {
+            payload["notReported"] = encodedNotReported
+        }
         if let accountDigest, !accountDigest.isEmpty {
             payload["accountDigest"] = accountDigest
         }
@@ -525,14 +536,14 @@ enum CodexQuotaSource {
     }
 
     static func loadCachedState(store: UserDefaults = defaults,
-                                now: Date = Date()) -> (windows: [MenuQuotaWindow: MenuQuotaReading], extras: [CodexExtraReading], accountDigest: String?, authDigest: String?) {
+                                now: Date = Date()) -> (windows: [MenuQuotaWindow: MenuQuotaReading], extras: [CodexExtraReading], notReported: Set<MenuQuotaWindow>, accountDigest: String?, authDigest: String?) {
         // 冷启动遇到旧版无验证时长的 v1 缓存直接忽略并清理，绝不恢复进「5 小时 / 本周」固定槽位
         if store.object(forKey: legacyV1CacheDefaultsKey) != nil {
             store.removeObject(forKey: legacyV1CacheDefaultsKey)
         }
         guard let data = store.data(forKey: cacheDefaultsKey),
               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              strictPositiveInt(root["version"]) == 2 else { return ([:], [], nil, nil) }
+              strictPositiveInt(root["version"]) == 2 else { return ([:], [], [], nil, nil) }
         let cachedDigest = (root["accountDigest"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         // 兼容升级：仅识别带 `authDigestVersion == 2` 的稳定 account_id 指纹；旧版整文件指纹按未知（nil）处理，首次成功查询后平滑覆盖
         let cachedAuthDigest: String? = (strictPositiveInt(root["authDigestVersion"]) == 2)
@@ -598,7 +609,14 @@ enum CodexQuotaSource {
                 }
             }
         }
-        return (out, extras, cachedDigest, cachedAuthDigest)
+        var notReported: Set<MenuQuotaWindow> = []
+        if let rawNotReported = root["notReported"] as? [String] {
+            for key in rawNotReported {
+                if key == "fiveHour", out[.codexFiveHour] == nil { notReported.insert(.codexFiveHour) }
+                if key == "weekly", out[.codexWeekly] == nil { notReported.insert(.codexWeekly) }
+            }
+        }
+        return (out, extras, notReported, cachedDigest, cachedAuthDigest)
     }
 
     static func loadCachedReadings(store: UserDefaults = defaults,

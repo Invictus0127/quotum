@@ -19,12 +19,14 @@ extension App {
             store.removeObject(forKey: CodexQuotaSource.cacheDefaultsKey)
             codexActiveAccountDigest = nil
             codexActiveAuthDigest = liveAuth
+            codexNotReportedWindows = []
             return
         }
         codexActiveAuthDigest = liveAuth ?? cached.authDigest
         codexActiveAccountDigest = cached.accountDigest
         codexExtraReadings = cached.extras
-        var changed = !cached.extras.isEmpty
+        codexNotReportedWindows = cached.notReported
+        var changed = !cached.extras.isEmpty || !cached.notReported.isEmpty
         for window in [MenuQuotaWindow.codexFiveHour, MenuQuotaWindow.codexWeekly] {
             if let reading = cached.windows[window] {
                 menuQuotaReadings[window] = reading.rolledOver(now: now)
@@ -77,9 +79,16 @@ extension App {
             codexNextRetryAt = .distantPast
             askLive = true
         case .menuOpen:
-            let missingOrStale = [MenuQuotaWindow.codexFiveHour, MenuQuotaWindow.codexWeekly].contains { w in
-                guard let r = menuQuotaReadings[w], w.isFresh(r, now: now) else { return codexExtraReadings.isEmpty }
-                return r.stale
+            // Pro / Pro Lite 等单周期套餐已确认不包含 5 小时窗口时，不把该缺失槽位当作「漏数」反复触发 10 秒高频同步
+            let expectedWindows = [MenuQuotaWindow.codexFiveHour, MenuQuotaWindow.codexWeekly].filter { !codexNotReportedWindows.contains($0) }
+            let missingOrStale: Bool
+            if expectedWindows.isEmpty {
+                missingOrStale = codexExtraReadings.isEmpty || codexExtraReadings.contains { $0.reading.stale }
+            } else {
+                missingOrStale = expectedWindows.contains { w in
+                    guard let r = menuQuotaReadings[w], w.isFresh(r, now: now) else { return codexExtraReadings.isEmpty }
+                    return r.stale
+                }
             }
             askLive = missingOrStale ? (since >= 10) : (since >= 25)
         case .turnEnd:
@@ -183,6 +192,7 @@ extension App {
         let clearPreviousCodexState = {
             self.codexLast = nil
             self.codexExtraReadings = []
+            self.codexNotReportedWindows = []
             self.menuQuotaReadings[.codexFiveHour] = nil
             self.menuQuotaReadings[.codexWeekly] = nil
             defaults.removeObject(forKey: CodexQuotaSource.cacheDefaultsKey)
@@ -302,6 +312,14 @@ extension App {
                 return CodexExtraReading(durationMins: item.windowDurationMins, reading: r)
             }
 
+            codexNotReportedWindows = []
+            if extracted.fiveHour == nil && (extracted.weekly != nil || !extracted.others.isEmpty) {
+                codexNotReportedWindows.insert(.codexFiveHour)
+            }
+            if extracted.weekly == nil && (extracted.fiveHour != nil || !extracted.others.isEmpty) {
+                codexNotReportedWindows.insert(.codexWeekly)
+            }
+
             updateStatusBarButton(now: now)
             if quotaPopover?.isShown == true {
                 refreshQuotaPopover(now: now)
@@ -311,6 +329,7 @@ extension App {
                 fiveHour: menuQuotaReadings[.codexFiveHour],
                 weekly: menuQuotaReadings[.codexWeekly],
                 extras: codexExtraReadings,
+                notReportedWindows: codexNotReportedWindows,
                 accountDigest: codexActiveAccountDigest,
                 authDigest: codexActiveAuthDigest,
                 now: now

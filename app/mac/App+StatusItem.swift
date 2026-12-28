@@ -258,6 +258,7 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
                     agySyncState: agySyncState,
                     gptSyncState: gptSyncState,
                     agyNotReported: agyNotReportedWindows,
+                    codexNotReported: gptQuotaEnabled ? codexNotReportedWindows : [],
                     now: now)
         let targetHeight = view.measuredHeight(forWidth: QuotaPopoverView.popoverWidth)
         if targetHeight > 0 {
@@ -356,6 +357,7 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
             gptSyncState = .idle
             codexNote = ""
             codexExtraReadings = []
+            codexNotReportedWindows = []
             updateMenuQuotas([
                 (.codexFiveHour, nil, nil, Date(), false),
                 (.codexWeekly, nil, nil, Date(), false)
@@ -568,6 +570,7 @@ final class QuotaPopoverView: NSView {
                 agySyncState: App.AgySyncState,
                 gptSyncState: App.GptSyncState = .idle,
                 agyNotReported: Set<MenuQuotaWindow> = [],
+                codexNotReported: Set<MenuQuotaWindow> = [],
                 now: Date = Date()) {
         for v in rowsStack.arrangedSubviews {
             rowsStack.removeArrangedSubview(v)
@@ -594,6 +597,10 @@ final class QuotaPopoverView: NSView {
             for window in windows {
                 if !window.isAntigravity {
                     if !activeExtras.isEmpty && readings[window] == nil {
+                        continue
+                    }
+                    // Pro / Pro Lite 等单周期套餐上游已确认不包含该窗口（如无 5 小时窗口）时直接隐藏，不再展示「-- 正在同步…」并污染顶栏状态
+                    if codexNotReported.contains(window) && readings[window] == nil {
                         continue
                     }
                     ensureGptSeparator()

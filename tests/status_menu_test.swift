@@ -3572,5 +3572,81 @@ struct StatusMenuTest {
         let r8Restored = CodexQuotaSource.loadCachedState(now: now)
         precondition(r8Restored.extras.count == 1 && r8Restored.extras[0].reading.blockedByWeeklyLimit == true,
                      "R8: blockedByWeeklyLimit MUST survive Codex cache serialization/restoration!")
+
+        // === v2.1.8：ChatGPT Pro / Pro Lite 无 5 小时窗口自动识别：隐藏「GPT 5 小时」、不计入缺失同步、跨重启保留、切回 Plus 自动恢复 ===
+        defaults.setVolatileDomain(["agyQuota": false, "gptQuota": true], forName: UserDefaults.argumentDomain)
+        let proApp = App()
+        let proRateLimits: [String: Any] = [
+            "limitId": "codex",
+            "planType": "prolite",
+            "primary": ["windowDurationMins": 10080, "usedPercent": 0, "resetsAt": now.timeIntervalSince1970 + 600_000],
+            "secondary": NSNull()
+        ]
+        proApp.applyCodex(rateLimits: proRateLimits, accountId: "pro-acct", error: nil, ms: 25, now: now)
+        precondition(proApp.codexNotReportedWindows == [.codexFiveHour],
+                     "Pro/Pro Lite weekly-only plan must mark codexFiveHour as notReported, got \(proApp.codexNotReportedWindows)")
+        precondition(proApp.menuQuotaReadings[.codexFiveHour] == nil)
+        precondition(MenuQuotaWindow.codexWeekly.percent(for: proApp.menuQuotaReadings[.codexWeekly], now: now) == 100)
+
+        // 弹窗渲染：完全隐藏「GPT 5 小时」，顶栏亮绿点「刚刚更新」（即使同步中也不冒出假 5 小时行）
+        let proPop = QuotaPopoverView(onOpenGeminiCredits: {}, onOpenPreferences: {}, onQuit: {})
+        proPop.update(
+            windows: [.geminiFiveHour, .geminiWeekly, .codexFiveHour, .codexWeekly],
+            readings: [
+                .geminiFiveHour: MenuQuotaReading(remaining: 1.0, resetsAt: nil, sampledAt: now, stale: false),
+                .geminiWeekly: MenuQuotaReading(remaining: 0.88, resetsAt: now.addingTimeInterval(86400), sampledAt: now, stale: false),
+                .codexWeekly: proApp.menuQuotaReadings[.codexWeekly]!
+            ],
+            agySyncState: .ok,
+            gptSyncState: .ok,
+            codexNotReported: proApp.codexNotReportedWindows,
+            now: now
+        )
+        func collectProTexts(_ v: NSView) -> [String] {
+            var out: [String] = []
+            if let tf = v as? NSTextField, !tf.isHidden { out.append(tf.stringValue) }
+            for sub in v.subviews where !sub.isHidden { out.append(contentsOf: collectProTexts(sub)) }
+            return out
+        }
+        let proTextsOk = collectProTexts(proPop)
+        precondition(!proTextsOk.contains("GPT 5 小时"), "Pro/Pro Lite MUST hide GPT 5 小时 row, got \(proTextsOk)")
+        precondition(proTextsOk.contains("GPT 本周") && proPop.freshnessLabel.stringValue == "刚刚更新",
+                     "Pro/Pro Lite must show GPT 本周 and green 刚刚更新, got freshness=\(proPop.freshnessLabel.stringValue)")
+
+        // 后台刷新期间（gptSyncState == .syncing）仍隐藏 GPT 5 小时且不报「部分窗口同步中」
+        proPop.update(
+            windows: [.codexFiveHour, .codexWeekly],
+            readings: [.codexWeekly: proApp.menuQuotaReadings[.codexWeekly]!],
+            agySyncState: .idle,
+            gptSyncState: .syncing,
+            codexNotReported: proApp.codexNotReportedWindows,
+            now: now
+        )
+        let proTextsSync = collectProTexts(proPop)
+        precondition(!proTextsSync.contains("GPT 5 小时") && proPop.freshnessLabel.stringValue != "部分窗口同步中",
+                     "Pro/Pro Lite must NOT show GPT 5 小时 or 部分窗口同步中 while refreshing, got \(proTextsSync)")
+
+        // .menuOpen 在 15s 内不再因缺少 5h 误触发 10s 缺失补查
+        proApp.codexLiveAt = now.addingTimeInterval(-15)
+        proApp.refreshCodexQuota(.menuOpen, now: now)
+        precondition(!proApp.codexInFlight,
+                     "Pro/Pro Lite .menuOpen at 15s must NOT treat absent 5h as missingOrStale and trigger 10s sync!")
+
+        // 跨重启恢复：冷启动立即恢复 codexNotReportedWindows == [.codexFiveHour]
+        let proColdApp = App()
+        proColdApp.restoreCachedGptQuota(now: now)
+        precondition(proColdApp.codexNotReportedWindows == [.codexFiveHour],
+                     "Cold start must restore codexNotReportedWindows for Pro/Pro Lite")
+
+        // 切回 Plus（同时返回 5h + weekly）时自动清除隐藏标记并恢复展示 5 小时窗口
+        let plusRateLimits: [String: Any] = [
+            "limitId": "codex",
+            "planType": "plus",
+            "primary": ["windowDurationMins": 300, "usedPercent": 12, "resetsAt": now.timeIntervalSince1970 + 3600],
+            "secondary": ["windowDurationMins": 10080, "usedPercent": 20, "resetsAt": now.timeIntervalSince1970 + 500_000]
+        ]
+        proApp.applyCodex(rateLimits: plusRateLimits, accountId: "plus-acct", error: nil, ms: 20, now: now)
+        precondition(proApp.codexNotReportedWindows.isEmpty)
+        precondition(MenuQuotaWindow.codexFiveHour.percent(for: proApp.menuQuotaReadings[.codexFiveHour], now: now) == 88)
     }
 }

@@ -41,6 +41,8 @@ final class App: NSObject, NSApplicationDelegate {
     var lastGptQuota = "还没读过"
     /// 本机 Codex 返回非常规周期（如 1 小时 / 24 小时 / 14 天）时的动态读数
     var codexExtraReadings: [CodexExtraReading] = []
+    /// 上游已确认当前套餐不包含的 Codex 标准窗口（例如 ChatGPT Pro / Pro Lite 仅有周额度、无 5 小时窗口），弹窗直接隐藏且不计入缺失同步
+    var codexNotReportedWindows: Set<MenuQuotaWindow> = []
 
     // Gemini / Claude（Antigravity）额度状态
     enum AgySyncState: Equatable {
