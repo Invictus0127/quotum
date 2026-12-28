@@ -35,6 +35,8 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
             || event?.type == .rightMouseUp
             || event?.modifierFlags.contains(.control) == true
         if openMenu {
+            // S-01 修复：打开右键菜单时清除任何排队中的弹层重开请求，避免右键菜单和弹层互相打架
+            pendingReopenAnchorButton = nil
             quotaPopover?.performClose(nil)
             statusItem?.menu = buildStatusMenu()
             sender.performClick(nil)
@@ -46,9 +48,9 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
     /// 再次双击打开 App（已在运行）：弹出额度面板，而不是看起来「没反应」
     func handleReopenRequest() {
         guard let button = statusItem?.button else { return }
-        if quotaPopover?.isShown == true { return }
+        if !popoverIsClosing && quotaPopover?.isShown == true { return }
         NSApp.activate(ignoringOtherApps: true)
-        toggleQuotaPopover(relativeTo: button)
+        toggleQuotaPopover(relativeTo: button, isExternalReopen: true)
     }
 
     func popoverWillClose(_ notification: Notification) {
@@ -64,19 +66,14 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
         popoverIsClosing = false
         if let btn = pendingReopenAnchorButton {
             pendingReopenAnchorButton = nil
-            toggleQuotaPopover(relativeTo: btn)
+            toggleQuotaPopover(relativeTo: btn, isExternalReopen: true)
         }
     }
 
-    private func toggleQuotaPopover(relativeTo button: NSStatusBarButton) {
-        if let popover = quotaPopover, popover.isShown {
-            pendingReopenAnchorButton = nil
-            popover.performClose(nil)
-            return
-        }
-        // R6 修复：按 NSEvent.eventNumber 精确去重同一次点击（`.transient` 在按下图标瞬间触发关闭），
-        // 绝不用固定时间窗口误吞外部点击后快速再点图标或 reopen 通知。
-        if let ev = NSApp.currentEvent,
+    private func toggleQuotaPopover(relativeTo button: NSStatusBarButton, isExternalReopen: Bool = false) {
+        // S-01 + R6 修复：优先按 NSEvent.eventNumber 去重触发关闭的同一次点击，其次优先处理关闭动画中状态（先于 isShown 检查）
+        if !isExternalReopen,
+           let ev = NSApp.currentEvent,
            (ev.type == .leftMouseDown || ev.type == .rightMouseDown),
            let closedNum = lastPopoverClosedEventNumber,
            ev.eventNumber == closedNum {
@@ -85,6 +82,11 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
         }
         if popoverIsClosing {
             pendingReopenAnchorButton = button
+            return
+        }
+        if let popover = quotaPopover, popover.isShown {
+            pendingReopenAnchorButton = nil
+            popover.performClose(nil)
             return
         }
 
@@ -227,7 +229,7 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
         guard let button = statusItem?.button else { return }
         let enabled = enabledQuotaWindows()
         let items = MenuQuotaWindow.statusBarItems(readings: menuQuotaReadings, enabled: enabled, now: now)
-        let summary = MenuQuotaWindow.statusBarSummary(readings: menuQuotaReadings, enabled: enabled, now: now)
+        let summary = MenuQuotaWindow.statusBarAccessibilitySummary(readings: menuQuotaReadings, enabled: enabled, now: now)
         if let barImage = QuotaBrandIcons.statusBarImage(items: items) {
             button.image = barImage
             button.attributedTitle = NSAttributedString(string: "")
@@ -334,6 +336,8 @@ extension App: NSMenuDelegate, NSPopoverDelegate {
                 agyPendingFollowUpWhy = nil
                 agySyncState = .idle
                 agyVerifiedIdentity = nil
+                agyLastPolledIdentity = nil
+                agyWindowMinSampledAt.removeAll()
                 hasPowertoolsLastScope = false
                 powertoolsLastScope = nil
             }
@@ -579,6 +583,11 @@ final class QuotaPopoverView: NSView {
 
         let hasGptWindow = windows.contains(where: { !$0.isAntigravity })
         let activeExtras = hasGptWindow ? codexExtraReadings : []
+        // R-03 修复：若已开启 GPT 但所有标准 GPT 窗口都将被隐藏且当前无任何非常规读数（如 7 天后缓存全过期），保底保留周窗口状态行防止空白区域
+        let gptStandardWindows = windows.filter { !$0.isAntigravity }
+        let allGptHiddenWithNoExtras = hasGptWindow && activeExtras.isEmpty && gptStandardWindows.allSatisfy { w in
+            codexNotReported.contains(w) && readings[w] == nil
+        }
         var renderedReadings: [MenuQuotaReading?] = []
 
         if windows.isEmpty {
@@ -601,7 +610,9 @@ final class QuotaPopoverView: NSView {
                     }
                     // Pro / Pro Lite 等单周期套餐上游已确认不包含该窗口（如无 5 小时窗口）时直接隐藏，不再展示「-- 正在同步…」并污染顶栏状态
                     if codexNotReported.contains(window) && readings[window] == nil {
-                        continue
+                        if !(allGptHiddenWithNoExtras && window == .codexWeekly) {
+                            continue
+                        }
                     }
                     ensureGptSeparator()
                 } else {
@@ -678,7 +689,7 @@ final class QuotaPopoverView: NSView {
         if windows.isEmpty {
             liveDotColor = .tertiaryLabelColor
             freshnessLabel.stringValue = "未开启监控"
-        } else if missingCount == 0 && staleReadings.isEmpty && !anySyncing && gptErrorMsg == nil && !agyError {
+        } else if !freshReadings.isEmpty && missingCount == 0 && staleReadings.isEmpty && !anySyncing && gptErrorMsg == nil && !agyError {
             liveDotColor = .systemGreen
             // R2 修复：取最旧启用窗口的采样时间而非最新，避免某平台已长时间未更新却被另一平台刚刷新掩盖成「刚刚更新」
             let oldestSample = freshReadings.map(\.sampledAt).min() ?? now

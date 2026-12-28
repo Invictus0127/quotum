@@ -10,25 +10,31 @@ APP="$ROOT/build/Quotum.app"
 STAGE_ROOT=$(mktemp -d "$ROOT/build/.stage.XXXXXXXXXX")
 STAGE="$STAGE_ROOT/Quotum.app"
 ICONSET="$STAGE_ROOT/AppIcon.iconset"
-OLD_APP=""
-COMMITTED_NEW_APP=0
+BACKUP_ROOT=$(mktemp -d "$ROOT/build/.backup.XXXXXXXXXX")
+COMMITTED_ALL=0
+restore_if_backed_up() {
+  name="$1"
+  dest="$ROOT/build/$name"
+  bak="$BACKUP_ROOT/$name"
+  if [ -e "$bak" ] || [ -L "$bak" ]; then
+    rm -rf "$dest" 2>/dev/null || true
+    mv "$bak" "$dest" 2>/dev/null || echo "警告：构建替换失败，旧产物保留在：$bak" >&2
+  fi
+}
 cleanup_stage() {
-  # R10 修复：若旧 build/Quotum.app 已移至备份但新包尚未提交就位，退出清理前优先恢复旧包，绝不随临时目录一并删除
-  if [ "$COMMITTED_NEW_APP" -eq 0 ] && [ -n "$OLD_APP" ] && [ -e "$OLD_APP" ]; then
-    if [ ! -e "$APP" ] && [ ! -L "$APP" ]; then
-      if mv "$OLD_APP" "$APP" 2>/dev/null; then
-        OLD_APP=""
-      else
-        echo "警告：构建替换失败，原有构建已保留在：$OLD_APP" >&2
-        OLD_APP=""
-      fi
-    else
-      echo "警告：构建替换失败，原有构建已保留在：$OLD_APP" >&2
-      OLD_APP=""
-    fi
+  # R-12 修复：直到 App、sha256 与（--zip 时）发布包及校验文件全部成功就位才提交；任一步失败均原子回滚全部旧产物，绝不留下跨版本混搭
+  if [ "$COMMITTED_ALL" -eq 0 ] && [ -d "$BACKUP_ROOT" ]; then
+    restore_if_backed_up "Quotum.app"
+    restore_if_backed_up "Quotum.app.sha256"
+    restore_if_backed_up "Quotum-macOS.zip"
+    restore_if_backed_up "Quotum-macOS.zip.sha256"
   fi
   rm -rf "$STAGE_ROOT"
-  [ -z "$OLD_APP" ] || rm -rf "$OLD_APP"
+  if [ "$COMMITTED_ALL" -eq 1 ]; then
+    rm -rf "$BACKUP_ROOT"
+  else
+    rmdir "$BACKUP_ROOT" 2>/dev/null || true
+  fi
 }
 trap cleanup_stage EXIT
 mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources"
@@ -75,27 +81,40 @@ codesign --force --deep -s - "$STAGE"
 plutil -lint "$STAGE/Contents/Info.plist" >/dev/null
 codesign --verify --deep --strict "$STAGE"
 [ -f "$STAGE/Contents/MacOS/Quotum" ] && [ -x "$STAGE/Contents/MacOS/Quotum" ]
-shasum -a 256 "$STAGE/Contents/MacOS/Quotum" | awk '{print $1}' > "$STAGE_ROOT/Quotum.app.sha256"
+RAW_BIN_SHA=$(shasum -a 256 "$STAGE/Contents/MacOS/Quotum")
+[ -n "$RAW_BIN_SHA" ]
+printf '%s\n' "$RAW_BIN_SHA" | awk '{print $1}' > "$STAGE_ROOT/Quotum.app.sha256"
+grep -Eq '^[0-9a-fA-F]{64}$' "$STAGE_ROOT/Quotum.app.sha256"
 
 if [ "$1" = "--zip" ]; then
   (cd "$STAGE_ROOT" && ditto -c -k --norsrc --noextattr --keepParent Quotum.app Quotum-macOS.zip)
   (cd "$STAGE_ROOT" && shasum -a 256 Quotum-macOS.zip > Quotum-macOS.zip.sha256)
+  grep -Eq '^[0-9a-fA-F]{64}[[:space:]]+Quotum-macOS\.zip$' "$STAGE_ROOT/Quotum-macOS.zip.sha256"
 fi
 
-if [ -e "$APP" ] || [ -L "$APP" ]; then
-  OLD_APP="$ROOT/build/.prev-Quotum.app.$$"
-  rm -rf "$OLD_APP"
-  mv "$APP" "$OLD_APP"
+backup_if_exists() {
+  name="$1"
+  src="$ROOT/build/$name"
+  if [ -e "$src" ] || [ -L "$src" ]; then
+    mv "$src" "$BACKUP_ROOT/$name"
+  fi
+}
+
+backup_if_exists "Quotum.app"
+backup_if_exists "Quotum.app.sha256"
+if [ "$1" = "--zip" ]; then
+  backup_if_exists "Quotum-macOS.zip"
+  backup_if_exists "Quotum-macOS.zip.sha256"
 fi
+
 mv "$STAGE" "$APP"
-COMMITTED_NEW_APP=1
 mv -f "$STAGE_ROOT/Quotum.app.sha256" "$ROOT/build/Quotum.app.sha256"
-rm -rf "$OLD_APP"
-OLD_APP=""
-echo "已编译：$APP"
-
 if [ "$1" = "--zip" ]; then
   mv -f "$STAGE_ROOT/Quotum-macOS.zip" "$ROOT/build/Quotum-macOS.zip"
   mv -f "$STAGE_ROOT/Quotum-macOS.zip.sha256" "$ROOT/build/Quotum-macOS.zip.sha256"
+fi
+COMMITTED_ALL=1
+echo "已编译：$APP"
+if [ "$1" = "--zip" ]; then
   echo "发布包：$ROOT/build/Quotum-macOS.zip"
 fi

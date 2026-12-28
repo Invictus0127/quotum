@@ -225,6 +225,7 @@ enum AgyQuotaSource {
         var cleanedUp = false
         var exitCode: Int32?
         var launchedPID: pid_t = 0
+        var launchedPIDStart: UInt64?
         var timeoutWork: DispatchWorkItem?
         var killWork: DispatchWorkItem?
         var reapPollWork: DispatchWorkItem?
@@ -252,8 +253,14 @@ enum AgyQuotaSource {
         var trackedDescendants: [pid_t: UInt64] = [:]
         var descendantWatchTimer: DispatchSourceTimer?
 
+        func isRootStillSameProcess() -> Bool {
+            guard launchedPID > 0, let expected = launchedPIDStart,
+                  let current = processStartTimestamp(pid: launchedPID) else { return false }
+            return current == expected
+        }
+
         func captureDescendants() {
-            guard launchedPID > 0 else { return }
+            guard !exited, isRootStillSameProcess() else { return }
             for d in descendantPIDs(of: launchedPID) where trackedDescendants[d] == nil {
                 if let startedAt = processStartTimestamp(pid: d) {
                     trackedDescendants[d] = startedAt
@@ -300,7 +307,7 @@ enum AgyQuotaSource {
 
         func pollReapedAfterKill(remainingChecks: Int) {
             guard !exited else { maybeFinishCleanup(); return }
-            let stillAlive = launchedPID > 0 && (Darwin.kill(launchedPID, 0) == 0 || errno == EPERM)
+            let stillAlive = isRootStillSameProcess() && (Darwin.kill(launchedPID, 0) == 0 || errno == EPERM)
             if !stillAlive && !p.isRunning {
                 exited = true
                 maybeFinishCleanup()
@@ -312,12 +319,12 @@ enum AgyQuotaSource {
                     maybeFinishCleanup()
                     return
                 }
-                // 进程仍未被回收：继续每 2 秒补发 SIGKILL 轮询直至真正消亡，绝不在进程仍存活时提前释放并发锁
+                // 进程仍未被回收：继续每 2 秒复核根 PID 启动时间后补发 SIGKILL 直至真正消亡，绝不误杀复用 PID
                 let fw = DispatchWorkItem {
                     guard !exited else { maybeFinishCleanup(); return }
-                    if launchedPID > 0 { _ = Darwin.kill(launchedPID, SIGKILL) }
+                    if isRootStillSameProcess() { _ = Darwin.kill(launchedPID, SIGKILL) }
                     signalVerifiedDescendants(trackedDescendants, signal: SIGKILL)
-                    let aliveNow = launchedPID > 0 && (Darwin.kill(launchedPID, 0) == 0 || errno == EPERM)
+                    let aliveNow = isRootStillSameProcess() && (Darwin.kill(launchedPID, 0) == 0 || errno == EPERM)
                     if !aliveNow && !p.isRunning {
                         exited = true
                         cancelRead()
@@ -343,15 +350,19 @@ enum AgyQuotaSource {
         }
 
         func forceKillIfNeeded() {
-            signalDescendants(SIGKILL)
             guard !exited else { maybeFinishCleanup(); return }
-            if launchedPID > 0 {
+            signalDescendants(SIGKILL)
+            if isRootStillSameProcess() {
                 let kr = Darwin.kill(launchedPID, SIGKILL)
                 if kr != 0 && errno == ESRCH && !p.isRunning {
                     exited = true
                     maybeFinishCleanup()
                     return
                 }
+            } else if !p.isRunning {
+                exited = true
+                maybeFinishCleanup()
+                return
             }
             // 不立即释放锁：等待 terminationHandler 确认退出（辅以短轮询防止极少数未投递情况）
             pollReapedAfterKill(remainingChecks: 20)
@@ -503,6 +514,7 @@ enum AgyQuotaSource {
             do {
                 try p.run()
                 launchedPID = p.processIdentifier
+                launchedPIDStart = processStartTimestamp(pid: launchedPID)
                 captureDescendants()
                 let timer = DispatchSource.makeTimerSource(queue: queue)
                 timer.schedule(deadline: .now() + 0.04, repeating: 0.08)

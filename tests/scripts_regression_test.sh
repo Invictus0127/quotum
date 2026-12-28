@@ -440,8 +440,8 @@ pass "B1-3 get.sh normalizes non-existent nested dir with multiple trailing slas
 for mode in uninstall-sh get-sh-uninstall get-sh-install; do
   B2_HOME="$WORK/b2-$mode-home"
   B2_STUBS="$WORK/b2-$mode-stubs"
-  mkdir -p "$B2_HOME/Applications/Quotum.app/Contents" "$B2_HOME/Library/Application Support/Quotum"
-  printf 'keep-app\n' > "$B2_HOME/Applications/Quotum.app/Contents/keep.txt"
+  mkdir -p "$B2_HOME/Applications" "$B2_HOME/Library/Application Support/Quotum"
+  make_signed_fake_bundle "$B2_HOME/Applications/Quotum.app" "keep-app"
   printf 'lock-held\n' > "$B2_HOME/Library/Application Support/Quotum/instance.lock"
   make_base_stubs "$B2_STUBS"
   cat > "$B2_STUBS/pgrep" <<'EOF'
@@ -464,7 +464,7 @@ EOF
   esac
 
   [ "$rc" -ne 0 ] || fail "B2 ($mode) expected non-zero exit when pgrep returns 3, got 0: $OUT"
-  [ -f "$B2_HOME/Applications/Quotum.app/Contents/keep.txt" ] || fail "B2 ($mode) app bundle was modified/deleted despite pgrep=3"
+  [ "$(cat "$B2_HOME/Applications/Quotum.app/Contents/Resources/marker.txt")" = "keep-app" ] || fail "B2 ($mode) app bundle was modified/deleted despite pgrep=3"
   [ -f "$B2_HOME/Library/Application Support/Quotum/instance.lock" ] || fail "B2 ($mode) instance.lock was deleted despite pgrep=3"
   printf '%s' "$OUT" | grep -q "pgrep" || fail "B2 ($mode) error output missing pgrep diagnostic: $OUT"
   pass "B2 ($mode) aborts non-zero on pgrep exit 3 while preserving app and instance.lock"
@@ -474,8 +474,8 @@ done
 B2_POLL_HOME="$WORK/b2-poll-home"
 B2_POLL_STUBS="$WORK/b2-poll-stubs"
 B2_COUNT="$WORK/b2-poll-count"
-mkdir -p "$B2_POLL_HOME/Applications/Quotum.app/Contents" "$B2_POLL_HOME/Library/Application Support/Quotum"
-printf 'keep-app\n' > "$B2_POLL_HOME/Applications/Quotum.app/Contents/keep.txt"
+mkdir -p "$B2_POLL_HOME/Applications" "$B2_POLL_HOME/Library/Application Support/Quotum"
+make_signed_fake_bundle "$B2_POLL_HOME/Applications/Quotum.app" "keep-app"
 printf 'lock-held\n' > "$B2_POLL_HOME/Library/Application Support/Quotum/instance.lock"
 make_base_stubs "$B2_POLL_STUBS"
 printf '0\n' > "$B2_COUNT"
@@ -485,16 +485,22 @@ n=\$(cat "$B2_COUNT")
 n=\$((n + 1))
 printf '%s\n' "\$n" > "$B2_COUNT"
 if [ "\$n" -eq 1 ]; then
+  printf '44444\n'
   exit 0
 fi
 exit 3
 EOF
-chmod +x "$B2_POLL_STUBS/pgrep"
+cat > "$B2_POLL_STUBS/ps" <<EOF
+#!/usr/bin/env bash
+printf '%s/Applications/Quotum.app/Contents/MacOS/Quotum\n' "$B2_POLL_HOME"
+exit 0
+EOF
+chmod +x "$B2_POLL_STUBS/pgrep" "$B2_POLL_STUBS/ps"
 
 rc=0
 OUT=$(HOME="$B2_POLL_HOME" QUOTUM_PURGE_DATA=0 run_guarded "$B2_POLL_STUBS" bash "$ROOT/uninstall.sh" 2>&1) || rc=$?
 [ "$rc" -ne 0 ] || fail "B2-3 poll pgrep=3 expected non-zero exit"
-[ -f "$B2_POLL_HOME/Applications/Quotum.app/Contents/keep.txt" ] || fail "B2-3 app deleted after poll pgrep=3"
+[ "$(cat "$B2_POLL_HOME/Applications/Quotum.app/Contents/Resources/marker.txt")" = "keep-app" ] || fail "B2-3 app deleted after poll pgrep=3"
 [ -f "$B2_POLL_HOME/Library/Application Support/Quotum/instance.lock" ] || fail "B2-3 lock deleted after poll pgrep=3"
 pass "B2-3 uninstall.sh aborts non-zero when pgrep returns 3 during stop polling"
 
@@ -886,5 +892,270 @@ EOF
   [ "$(cat "$R10_HOME/Applications/Quotum.app/Contents/Resources/marker.txt")" = "healthy-before-pgrep3" ] || fail "R10 ($mode) failed to restore original app after post-launch pgrep=3"
 done
 pass "R10 post-launch pgrep exit 3 triggers automatic rollback across get.sh / install.sh / update.sh"
+
+# === B-04 (a)：中间软链接 Quotum.app/Contents -> 真实 Quotum/Contents 必须被所有脚本拒绝且保留用户文件 ===
+B04_REAL="$WORK/b04-real-bundle"
+B04_MID_HOME="$WORK/b04-mid-home"
+B04_MID_SYS="$WORK/b04-mid-sys"
+mkdir -p "$B04_REAL" "$B04_MID_HOME/Applications/Quotum.app" "$B04_MID_SYS"
+make_signed_fake_bundle "$B04_REAL/Quotum.app" "real-quotum"
+ln -s "$B04_REAL/Quotum.app/Contents" "$B04_MID_HOME/Applications/Quotum.app/Contents"
+printf 'precious-user-file\n' > "$B04_MID_HOME/Applications/Quotum.app/user-secret.txt"
+
+for mode in get-install install-sh update-sh uninstall-sh get-uninstall; do
+  rc=0
+  case "$mode" in
+    get-install)
+      OUT=$(HOME="$B04_MID_HOME" QUOTUM_SYSTEM_APP_DIR="$B04_MID_SYS" QUOTUM_APP_DIR="$B04_MID_HOME/Applications" QUOTUM_NO_OPEN=1 run_guarded "$B0_STUBS" bash "$ROOT/get.sh" 2>&1) || rc=$?
+      ;;
+    install-sh)
+      OUT=$(HOME="$B04_MID_HOME" QUOTUM_SYSTEM_APP_DIR="$B04_MID_SYS" QUOTUM_APP_DIR="$B04_MID_HOME/Applications" QUOTUM_NO_OPEN=1 run_guarded "$B0_STUBS" bash "$FAKE_REPO/install.sh" 2>&1) || rc=$?
+      ;;
+    update-sh)
+      OUT=$(HOME="$B04_MID_HOME" QUOTUM_SYSTEM_APP_DIR="$B04_MID_SYS" QUOTUM_APP_DIR="$B04_MID_HOME/Applications" QUOTUM_NO_OPEN=1 QUOTUM_SKIP_PULL=1 run_guarded "$B0_STUBS" bash "$FAKE_REPO/update.sh" 2>&1) || rc=$?
+      ;;
+    uninstall-sh)
+      OUT=$(HOME="$B04_MID_HOME" QUOTUM_SYSTEM_APP_DIR="$B04_MID_SYS" QUOTUM_APP_DIR="$B04_MID_HOME/Applications" QUOTUM_PURGE_DATA=0 run_guarded "$B0_STUBS" bash "$ROOT/uninstall.sh" 2>&1) || rc=$?
+      ;;
+    get-uninstall)
+      OUT=$(HOME="$B04_MID_HOME" QUOTUM_SYSTEM_APP_DIR="$B04_MID_SYS" QUOTUM_APP_DIR="$B04_MID_HOME/Applications" QUOTUM_PURGE_DATA=0 run_guarded "$B0_STUBS" bash "$ROOT/get.sh" uninstall 2>&1) || rc=$?
+      ;;
+  esac
+  [ "$rc" -ne 0 ] || fail "B-04a ($mode) MUST reject intermediate Contents symlink, got exit 0: $OUT"
+  [ -f "$B04_MID_HOME/Applications/Quotum.app/user-secret.txt" ] || fail "B-04a ($mode) deleted user-secret.txt inside intermediate-symlink dir!"
+done
+pass "B-04a all scripts reject intermediate Contents symlink and preserve user files"
+
+# === B-04 (b)：默认路径是指向运行中自定义实例的软链接 -> 先验归属再停进程，绝不向自定义实例发 kill ===
+B04_KILL_HOME="$WORK/b04-kill-home"
+B04_KILL_SYS="$WORK/b04-kill-sys"
+B04_KILL_CUSTOM="$WORK/b04-kill-custom"
+B04_KILL_STUBS="$WORK/b04-kill-stubs"
+B04_KILL_LOG="$WORK/b04-kill.log"
+mkdir -p "$B04_KILL_HOME/Applications" "$B04_KILL_SYS" "$B04_KILL_CUSTOM"
+make_signed_fake_bundle "$B04_KILL_CUSTOM/Quotum.app" "running-custom"
+ln -s "$B04_KILL_CUSTOM/Quotum.app" "$B04_KILL_HOME/Applications/Quotum.app"
+make_base_stubs "$B04_KILL_STUBS"
+: > "$B04_KILL_LOG"
+cat > "$B04_KILL_STUBS/pgrep" <<'EOF'
+#!/usr/bin/env bash
+printf '55555\n'
+exit 0
+EOF
+cat > "$B04_KILL_STUBS/ps" <<EOF
+#!/usr/bin/env bash
+printf '%s/Quotum.app/Contents/MacOS/Quotum\n' "$B04_KILL_CUSTOM"
+exit 0
+EOF
+cat > "$B04_KILL_STUBS/kill" <<EOF
+#!/usr/bin/env bash
+printf 'KILL %s\n' "\$*" >> "$B04_KILL_LOG"
+exit 0
+EOF
+chmod +x "$B04_KILL_STUBS/pgrep" "$B04_KILL_STUBS/ps" "$B04_KILL_STUBS/kill"
+
+for mode in get-install install-sh update-sh uninstall-sh get-uninstall; do
+  rc=0
+  case "$mode" in
+    get-install)
+      OUT=$(HOME="$B04_KILL_HOME" QUOTUM_SYSTEM_APP_DIR="$B04_KILL_SYS" QUOTUM_APP_DIR="$B04_KILL_HOME/Applications" QUOTUM_NO_OPEN=1 run_guarded "$B04_KILL_STUBS" bash "$ROOT/get.sh" 2>&1) || rc=$?
+      ;;
+    install-sh)
+      OUT=$(HOME="$B04_KILL_HOME" QUOTUM_SYSTEM_APP_DIR="$B04_KILL_SYS" QUOTUM_APP_DIR="$B04_KILL_HOME/Applications" QUOTUM_NO_OPEN=1 run_guarded "$B04_KILL_STUBS" bash "$FAKE_REPO/install.sh" 2>&1) || rc=$?
+      ;;
+    update-sh)
+      OUT=$(HOME="$B04_KILL_HOME" QUOTUM_SYSTEM_APP_DIR="$B04_KILL_SYS" QUOTUM_APP_DIR="$B04_KILL_HOME/Applications" QUOTUM_NO_OPEN=1 QUOTUM_SKIP_PULL=1 run_guarded "$B04_KILL_STUBS" bash "$FAKE_REPO/update.sh" 2>&1) || rc=$?
+      ;;
+    uninstall-sh)
+      OUT=$(HOME="$B04_KILL_HOME" QUOTUM_SYSTEM_APP_DIR="$B04_KILL_SYS" QUOTUM_APP_DIR="$B04_KILL_HOME/Applications" QUOTUM_PURGE_DATA=0 run_guarded "$B04_KILL_STUBS" bash "$ROOT/uninstall.sh" 2>&1) || rc=$?
+      ;;
+    get-uninstall)
+      OUT=$(HOME="$B04_KILL_HOME" QUOTUM_SYSTEM_APP_DIR="$B04_KILL_SYS" QUOTUM_APP_DIR="$B04_KILL_HOME/Applications" QUOTUM_PURGE_DATA=0 run_guarded "$B04_KILL_STUBS" bash "$ROOT/get.sh" uninstall 2>&1) || rc=$?
+      ;;
+  esac
+  [ "$rc" -ne 0 ] || fail "B-04b ($mode) MUST refuse symlink before stopping processes"
+  [ ! -s "$B04_KILL_LOG" ] || fail "B-04b ($mode) sent kill signal to custom instance through symlink: $(cat "$B04_KILL_LOG")"
+done
+pass "B-04b ownership verified before stopping processes; custom instance never killed via default symlink"
+
+# === B-05：另一自定义实例持有全局 instance.lock 时，默认目录卸载（无论 QUOTUM_PURGE_DATA=0 还是 1）必须完整保留 instance.lock ===
+for mode in uninstall-sh-keep uninstall-sh-purge get-uninstall-keep get-uninstall-purge; do
+  B05_HOME="$WORK/b05-$mode-home"
+  B05_SYS="$WORK/b05-$mode-sys"
+  B05_LOCK="$B05_HOME/Library/Application Support/Quotum/instance.lock"
+  B05_READY="$WORK/b05-$mode-ready"
+  mkdir -p "$B05_HOME/Applications" "$B05_SYS" "$B05_HOME/Library/Application Support/Quotum"
+  make_signed_fake_bundle "$B05_HOME/Applications/Quotum.app" "default-installed"
+  printf 'active-lock\n' > "$B05_LOCK"
+
+  /usr/bin/python3 -c '
+import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+open(sys.argv[2], "w").write("locked\n")
+time.sleep(30)
+' "$B05_LOCK" "$B05_READY" &
+  HOLDER_PID=$!
+  for _ in $(seq 1 40); do
+    [ -f "$B05_READY" ] && break
+    sleep 0.05
+  done
+  [ -f "$B05_READY" ] || { kill "$HOLDER_PID" 2>/dev/null || true; fail "B-05 ($mode) failed to acquire test flock"; }
+  LOCK_INODE_BEFORE=$(stat -f '%i' "$B05_LOCK")
+
+  rc=0
+  case "$mode" in
+    uninstall-sh-keep)
+      OUT=$(HOME="$B05_HOME" QUOTUM_SYSTEM_APP_DIR="$B05_SYS" QUOTUM_PURGE_DATA=0 run_guarded "$B0_STUBS" bash "$ROOT/uninstall.sh" 2>&1) || rc=$?
+      ;;
+    uninstall-sh-purge)
+      OUT=$(HOME="$B05_HOME" QUOTUM_SYSTEM_APP_DIR="$B05_SYS" QUOTUM_PURGE_DATA=1 run_guarded "$B0_STUBS" bash "$ROOT/uninstall.sh" 2>&1) || rc=$?
+      ;;
+    get-uninstall-keep)
+      OUT=$(HOME="$B05_HOME" QUOTUM_SYSTEM_APP_DIR="$B05_SYS" QUOTUM_PURGE_DATA=0 run_guarded "$B0_STUBS" bash "$ROOT/get.sh" uninstall 2>&1) || rc=$?
+      ;;
+    get-uninstall-purge)
+      OUT=$(HOME="$B05_HOME" QUOTUM_SYSTEM_APP_DIR="$B05_SYS" QUOTUM_PURGE_DATA=1 run_guarded "$B0_STUBS" bash "$ROOT/get.sh" uninstall 2>&1) || rc=$?
+      ;;
+  esac
+  kill "$HOLDER_PID" 2>/dev/null || true
+  wait "$HOLDER_PID" 2>/dev/null || true
+
+  [ "$rc" -eq 0 ] || fail "B-05 ($mode) uninstall failed unexpectedly: $OUT"
+  [ ! -e "$B05_HOME/Applications/Quotum.app" ] || fail "B-05 ($mode) default app should be uninstalled"
+  [ -f "$B05_LOCK" ] || fail "B-05 ($mode) deleted active instance.lock held by custom instance! out=$OUT"
+  LOCK_INODE_AFTER=$(stat -f '%i' "$B05_LOCK")
+  [ "$LOCK_INODE_BEFORE" = "$LOCK_INODE_AFTER" ] || fail "B-05 ($mode) replaced instance.lock inode!"
+done
+pass "B-05 uninstall.sh and get.sh uninstall preserve active instance.lock held by another Quotum instance"
+
+# === R-11：自定义目录替换完成后 pgrep 返回 3，必须走 rollback_from_backup 恢复原自定义目录健康应用 ===
+for mode in get-sh install-sh update-sh; do
+  R11_HOME="$WORK/r11-$mode-home"
+  R11_DEST="$WORK/r11-$mode-custom"
+  R11_STUBS="$WORK/r11-$mode-stubs"
+  mkdir -p "$R11_HOME/Applications" "$R11_DEST"
+  make_signed_fake_bundle "$R11_DEST/Quotum.app" "healthy-custom-before-pgrep3"
+  make_base_stubs "$R11_STUBS"
+  cat > "$R11_STUBS/sleep" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+  cat > "$R11_STUBS/pgrep" <<EOF
+#!/usr/bin/env bash
+if ls -d "$R11_DEST"/Quotum.app.old.* >/dev/null 2>&1; then
+  exit 3
+fi
+exit 1
+EOF
+  chmod +x "$R11_STUBS/sleep" "$R11_STUBS/pgrep"
+
+  rc=0
+  if [ "$mode" = "get-sh" ]; then
+    OUT=$(HOME="$R11_HOME" QUOTUM_APP_DIR="$R11_DEST" run_guarded "$R11_STUBS" bash "$ROOT/get.sh" 2>&1) || rc=$?
+  elif [ "$mode" = "install-sh" ]; then
+    OUT=$(HOME="$R11_HOME" QUOTUM_APP_DIR="$R11_DEST" run_guarded "$R11_STUBS" bash "$FAKE_REPO/install.sh" 2>&1) || rc=$?
+  else
+    OUT=$(HOME="$R11_HOME" QUOTUM_APP_DIR="$R11_DEST" QUOTUM_SKIP_PULL=1 run_guarded "$R11_STUBS" bash "$FAKE_REPO/update.sh" 2>&1) || rc=$?
+  fi
+  [ "$rc" -ne 0 ] || fail "R-11 ($mode) expected non-zero exit when post-swap pgrep=3 in custom dir"
+  printf '%s' "$OUT" | grep -q "已自动回滚恢复原有应用" || fail "R-11 ($mode) bypassed rollback on custom-dir pgrep=3! out=$OUT"
+  [ "$(cat "$R11_DEST/Quotum.app/Contents/Resources/marker.txt")" = "healthy-custom-before-pgrep3" ] || fail "R-11 ($mode) failed to restore custom app after pgrep=3"
+done
+pass "R-11 custom-dir post-swap pgrep exit 3 triggers rollback across get.sh / install.sh / update.sh"
+
+# === R-12：真实 app/build.sh 后置摘要移动失败时，必须完整回滚恢复旧版 build/Quotum.app 与 build/Quotum.app.sha256 ===
+R12_REPO="$WORK/r12-build-repo"
+R12_STUBS="$WORK/r12-build-stubs"
+mkdir -p "$R12_REPO/app/mac" "$R12_REPO/app/icon" "$R12_REPO/build" "$R12_STUBS"
+cp "$ROOT/app/build.sh" "$R12_REPO/app/build.sh"
+cp "$ROOT/VERSION" "$R12_REPO/VERSION"
+printf '// stub\n' > "$R12_REPO/app/mac/main.swift"
+printf 'png\n' > "$R12_REPO/app/icon/AppIcon.png"
+make_signed_fake_bundle "$R12_REPO/build/Quotum.app" "prev-build-app"
+printf 'prev-build-sha256\n' > "$R12_REPO/build/Quotum.app.sha256"
+
+cat > "$R12_STUBS/sips" <<'EOF'
+#!/usr/bin/env bash
+out=""
+prev=""
+for arg in "$@"; do
+  [ "$prev" = "--out" ] && out="$arg"
+  prev="$arg"
+done
+[ -n "$out" ] && printf 'png\n' > "$out"
+exit 0
+EOF
+cat > "$R12_STUBS/iconutil" <<'EOF'
+#!/usr/bin/env bash
+out=""
+prev=""
+for arg in "$@"; do
+  [ "$prev" = "-o" ] && out="$arg"
+  prev="$arg"
+done
+[ -n "$out" ] && printf 'icns\n' > "$out"
+exit 0
+EOF
+cat > "$R12_STUBS/swiftc" <<'EOF'
+#!/usr/bin/env bash
+out=""
+prev=""
+for arg in "$@"; do
+  [ "$prev" = "-o" ] && out="$arg"
+  prev="$arg"
+done
+printf '#!/bin/sh\nexit 0\n' > "$out"
+chmod +x "$out"
+EOF
+cat > "$R12_STUBS/lipo" <<'EOF'
+#!/usr/bin/env bash
+out=""
+prev=""
+for arg in "$@"; do
+  [ "$prev" = "-output" ] && out="$arg"
+  prev="$arg"
+done
+printf '#!/bin/sh\nexit 0\n' > "$out"
+chmod +x "$out"
+EOF
+cat > "$R12_STUBS/codesign" <<'EOF'
+#!/usr/bin/env bash
+# 兼容 --sign 与 --verify
+for arg in "$@"; do
+  if [ "$arg" = "--verify" ]; then
+    exit 0
+  fi
+done
+target="${@: -1}"
+mkdir -p "$target/Contents/_CodeSignature"
+printf 'signed\n' > "$target/Contents/_CodeSignature/CodeResources"
+exit 0
+EOF
+cat > "$R12_STUBS/mv" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  case "\$arg" in
+    *"build/Quotum.app.sha256")
+      # 仅拦截新摘要落位，允许回滚阶段从 .backup. 恢复
+      for s in "\$@"; do
+        case "\$s" in
+          *.backup.*/*) exec "$GUARD_BIN/mv" "\$@" ;;
+        esac
+      done
+      exit 1
+      ;;
+  esac
+done
+exec "$GUARD_BIN/mv" "\$@"
+EOF
+chmod +x "$R12_STUBS/sips" "$R12_STUBS/iconutil" "$R12_STUBS/swiftc" "$R12_STUBS/lipo" "$R12_STUBS/codesign" "$R12_STUBS/mv"
+
+rc=0
+OUT=$(cd "$R12_REPO" && PATH="$R12_STUBS:$GUARD_BIN" bash "$R12_REPO/app/build.sh" 2>&1) || rc=$?
+[ "$rc" -ne 0 ] || fail "R-12 real app/build.sh expected non-zero exit when sha256 mv fails: $OUT"
+[ "$(cat "$R12_REPO/build/Quotum.app/Contents/Resources/marker.txt")" = "prev-build-app" ] || fail "R-12 real app/build.sh did NOT restore previous build/Quotum.app!"
+[ "$(cat "$R12_REPO/build/Quotum.app.sha256")" = "prev-build-sha256" ] || fail "R-12 real app/build.sh did NOT restore previous build/Quotum.app.sha256!"
+pass "R-12 real app/build.sh atomically rolls back Quotum.app and .sha256 when post-swap mv fails"
 
 echo "ALL SCRIPT REGRESSION TESTS PASSED"

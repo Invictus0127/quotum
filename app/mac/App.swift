@@ -32,6 +32,8 @@ final class App: NSObject, NSApplicationDelegate {
         set { codexActiveInFlightGen = newValue ? codexRequestGen : nil }
     }
     var codexPendingFollowUp = false
+    var codexMidFlightRetryCount = 0
+    var codexWakeQuietUntil = Date.distantPast
     var codexRequestGen: UInt64 = 0
     var codexLast: (rateLimits: [String: Any], at: Date)?
     var codexActiveAccountDigest: String?
@@ -71,6 +73,13 @@ final class App: NSObject, NSApplicationDelegate {
     var agyNotReportedWindows: Set<MenuQuotaWindow> = []
     /// 记录各窗口最近一次被上游显式标记 `disabled: true` 的观测时间，防止更早的旧快照或慢 CLI 回包重新覆盖禁用状态
     var agyDisabledAt: [MenuQuotaWindow: Date] = [:]
+    /// B-02 修复：记录周额度恢复后解除 5h 合成周封顶的最低有效采样时间下限（按账号隔离，防止第二次读盘时旧 5h 样本重新滑入）
+    var agyWindowMinSampledAt: [MenuQuotaWindow: Date] = [:]
+    /// B-03 修复：同步与异步 Powertools 读盘共用单调递增序号，防止后台慢读盘将账号或读数回退到旧状态
+    var powertoolsReadSeq: UInt64 = 0
+    var powertoolsLastAppliedReadSeq: UInt64 = 0
+    /// R-10 修复：记录上次轮询确认的完整身份（区分「尚未轮询 nil」与「无时间线 .missing」），避免缺时间线时每 2 秒重复解析未变文件
+    var agyLastPolledIdentity: PowertoolsQuotaCache.AccountIdentity?
     var powertoolsQuotaFingerprint: PowertoolsQuotaCache.FileFingerprint?
     var agyVerifiedIdentity: PowertoolsQuotaCache.AccountIdentity?
     var agyIdentityBadSince: Date?

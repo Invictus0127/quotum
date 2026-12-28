@@ -27,9 +27,16 @@ enum CodexQuotaSource {
         let fiveHour: WindowReading?
         let weekly: WindowReading?
         let others: [WindowReading]
+        var malformedPoolCount: Int = 0
+        var malformedFiveHour: Bool = false
+        var malformedWeekly: Bool = false
 
         var hasAnyWindow: Bool {
             fiveHour != nil || weekly != nil || !others.isEmpty
+        }
+
+        var hasMalformedPool: Bool {
+            malformedPoolCount > 0
         }
     }
 
@@ -425,13 +432,31 @@ enum CodexQuotaSource {
 
         let orderedKeys = ["primary", "secondary"]
         var parsedPools: [(index: Int, reading: WindowReading)] = []
+        var malformedPoolCount = 0
+        var malformedFiveHour = false
+        var malformedWeekly = false
         for (idx, key) in orderedKeys.enumerated() {
-            if let dict = rateLimits[key] as? [String: Any], let reading = parsePool(dict) {
-                parsedPools.append((idx, reading))
+            if let dict = rateLimits[key] as? [String: Any] {
+                if let reading = parsePool(dict) {
+                    parsedPools.append((idx, reading))
+                } else {
+                    // R-02 修复：记录存在但字段损坏的窗口对象，防止将其误判为「该套餐无此窗口」并持久化隐藏
+                    malformedPoolCount += 1
+                    let mins = strictPositiveInt(dict["windowDurationMins"])
+                    if mins == MenuQuotaWindow.fiveHourDurationMins { malformedFiveHour = true }
+                    if mins == MenuQuotaWindow.weeklyDurationMins { malformedWeekly = true }
+                }
             }
         }
         guard !parsedPools.isEmpty else {
-            return ExtractedWindows(fiveHour: nil, weekly: nil, others: [])
+            return ExtractedWindows(
+                fiveHour: nil,
+                weekly: nil,
+                others: [],
+                malformedPoolCount: malformedPoolCount,
+                malformedFiveHour: malformedFiveHour,
+                malformedWeekly: malformedWeekly
+            )
         }
 
         let fiveMatch = parsedPools.first(where: { $0.reading.windowDurationMins == MenuQuotaWindow.fiveHourDurationMins })
@@ -447,7 +472,10 @@ enum CodexQuotaSource {
         return ExtractedWindows(
             fiveHour: fiveMatch?.reading,
             weekly: weeklyMatch?.reading,
-            others: others
+            others: others,
+            malformedPoolCount: malformedPoolCount,
+            malformedFiveHour: malformedFiveHour,
+            malformedWeekly: malformedWeekly
         )
     }
 
@@ -509,7 +537,7 @@ enum CodexQuotaSource {
             store.removeObject(forKey: cacheDefaultsKey)
             return
         }
-        var payload: [String: Any] = ["version": 2, "windows": winPayload]
+        var payload: [String: Any] = ["version": 2, "windowStructureVersion": 3, "windows": winPayload]
         if !encodedExtras.isEmpty {
             payload["others"] = encodedExtras
         }
@@ -608,6 +636,24 @@ enum CodexQuotaSource {
                     extras.append(CodexExtraReading(durationMins: r.windowDurationMins, reading: r))
                 }
             }
+        }
+        // R-04 修复：旧版 v2 缓存（无 windowStructureVersion >= 3）在周额度归零时可能为无 5h 套餐合成过无标记的假 5h 0% 读数；
+        // 若检测到未标记 blockedByWeekly 的 0% 5h 与 0% 周共享同一重置点，保守丢弃该未证实的 5h 样本等待首次实时回包确认。
+        let hasV3Structure = (strictPositiveInt(root["windowStructureVersion"]) ?? 0) >= 3
+        if !hasV3Structure,
+           let f = out[.codexFiveHour],
+           let w = out[.codexWeekly],
+           !f.blockedByWeeklyLimit,
+           !f.rolledOverFromReset,
+           !w.rolledOverFromReset,
+           f.remaining <= 0,
+           w.remaining <= 0,
+           f.resetsAt == w.resetsAt {
+            out[.codexFiveHour] = nil
+        }
+        // R-03 修复：若所有持久化额度样本均已超过 7 天过期或为空，必须同步丢弃 notReported 隐藏标记，防止仅非常规周期套餐冷启动出现空 GPT 区域
+        guard !out.isEmpty || !extras.isEmpty else {
+            return ([:], [], [], cachedDigest, cachedAuthDigest)
         }
         var notReported: Set<MenuQuotaWindow> = []
         if let rawNotReported = root["notReported"] as? [String] {

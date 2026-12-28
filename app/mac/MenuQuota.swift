@@ -227,6 +227,37 @@ enum MenuQuotaWindow: String, CaseIterable {
             return "\(label) \(val)"
         }.joined(separator: "  ")
     }
+
+    /// S-02 修复：菜单栏 Tooltip 与辅助功能朗读摘要，明确区分本地推算满额（待确认）与陈旧历史缓存（上次 xx%），不增加菜单栏视觉宽度。
+    static func statusBarAccessibilitySummary(readings: [MenuQuotaWindow: MenuQuotaReading],
+                                              enabled: [MenuQuotaWindow],
+                                              now: Date = Date()) -> String {
+        let weeklyOrder: [(MenuQuotaWindow, String)] = [
+            (.geminiWeekly, "Gemini"),
+            (.claudeWeekly, "Claude"),
+            (.codexWeekly, "GPT")
+        ]
+        return weeklyOrder.compactMap { window, label -> String? in
+            guard enabled.contains(window) else { return nil }
+            let rawReading = readings[window]
+            if window == .codexWeekly,
+               let mins = rawReading?.windowDurationMins,
+               mins != weeklyDurationMins {
+                return "\(label) --"
+            }
+            let reading = rawReading?.rolledOver(now: now)
+            guard let pct = window.percent(for: reading, now: now) else {
+                return "\(label) --"
+            }
+            if reading?.rolledOverFromReset == true {
+                return "\(label) \(pct)%（待确认）"
+            }
+            if reading?.stale == true {
+                return "\(label) 上次 \(pct)%"
+            }
+            return "\(label) \(pct)%"
+        }.joined(separator: "  ")
+    }
 }
 
 struct MenuQuotaReading: Equatable {

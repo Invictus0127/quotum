@@ -29,6 +29,26 @@ struct StatusMenuTest {
             .appendingPathComponent("quotum-test-\(UUID().uuidString).log")
         setenv("QUOTUM_LOG_FILE", testLogFile.path, 1)
         defer { try? FileManager.default.removeItem(at: testLogFile) }
+
+        // R-13 修复：全单测默认禁用真实宿主机 codex / agy 二进制发现并隔离 CODEX_HOME，杜绝任何子测试/延迟补查触达本机真实服务
+        let isolatedTestRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quotum-test-iso-\(UUID().uuidString)", isDirectory: true)
+        try! FileManager.default.createDirectory(at: isolatedTestRoot, withIntermediateDirectories: true)
+        let isolatedCodexHome = isolatedTestRoot.appendingPathComponent("codex-home", isDirectory: true)
+        try! FileManager.default.createDirectory(at: isolatedCodexHome, withIntermediateDirectories: true)
+        let disabledCodexBin = isolatedTestRoot.appendingPathComponent("disabled-codex").path
+        let disabledAgyBin = isolatedTestRoot.appendingPathComponent("disabled-agy").path
+        setenv("QUOTUM_CODEX_BIN", disabledCodexBin, 1)
+        setenv("QUOTUM_AGY_BIN", disabledAgyBin, 1)
+        setenv("CODEX_HOME", isolatedCodexHome.path, 1)
+        CodexQuotaSource.resetCacheForTesting()
+        AgyQuotaSource.resetCacheForTesting()
+        defer {
+            unsetenv("QUOTUM_CODEX_BIN")
+            unsetenv("QUOTUM_AGY_BIN")
+            unsetenv("CODEX_HOME")
+            try? FileManager.default.removeItem(at: isolatedTestRoot)
+        }
         func preferences(gemini: Bool, claude: Bool? = nil, codex: Bool) {
             var dict: [String: Any] = ["agyQuota": gemini || (claude ?? gemini), "gptQuota": codex]
             if let claude {
@@ -512,8 +532,9 @@ struct StatusMenuTest {
         waitUntilIdle()
         let tmp = URL(fileURLWithPath: "/tmp/quotum-app-followup-\(getpid())", isDirectory: true)
         try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        let savedAgyBin1 = ProcessInfo.processInfo.environment["QUOTUM_AGY_BIN"]
         defer {
-            unsetenv("QUOTUM_AGY_BIN")
+            if let savedAgyBin1 { setenv("QUOTUM_AGY_BIN", savedAgyBin1, 1) } else { unsetenv("QUOTUM_AGY_BIN") }
             unsetenv("QUOTUM_POWERTOOLS_QUOTA_DIR")
             AgyQuotaSource.resetCacheForTesting()
             try? FileManager.default.removeItem(at: tmp)
@@ -633,12 +654,13 @@ struct StatusMenuTest {
         try! "#!/bin/sh\necho 1 >> '\(countFile)'\nexit 1\n".write(to: sentinel, atomically: true, encoding: .utf8)
         chmod(sentinel.path, 0o755)
 
+        let savedAgyBin2 = ProcessInfo.processInfo.environment["QUOTUM_AGY_BIN"]
         setenv("QUOTUM_POWERTOOLS_QUOTA_DIR", tmp.path, 1)
         setenv("QUOTUM_AGY_BIN", sentinel.path, 1)
         AgyQuotaSource.resetCacheForTesting()
         defer {
             unsetenv("QUOTUM_POWERTOOLS_QUOTA_DIR")
-            unsetenv("QUOTUM_AGY_BIN")
+            if let savedAgyBin2 { setenv("QUOTUM_AGY_BIN", savedAgyBin2, 1) } else { unsetenv("QUOTUM_AGY_BIN") }
             AgyQuotaSource.resetCacheForTesting()
             try? FileManager.default.removeItem(at: tmp)
         }
@@ -845,8 +867,11 @@ struct StatusMenuTest {
         """
         try! script.write(to: fakeBin, atomically: true, encoding: .utf8)
         try! FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeBin.path)
+        let savedAgyBin3 = ProcessInfo.processInfo.environment["QUOTUM_AGY_BIN"]
         setenv("QUOTUM_AGY_BIN", fakeBin.path, 1)
-        defer { unsetenv("QUOTUM_AGY_BIN") }
+        defer {
+            if let savedAgyBin3 { setenv("QUOTUM_AGY_BIN", savedAgyBin3, 1) } else { unsetenv("QUOTUM_AGY_BIN") }
+        }
 
         let now = Date()
         let nowMs = now.timeIntervalSince1970 * 1000.0
@@ -1458,11 +1483,12 @@ struct StatusMenuTest {
         AgyQuotaSource.preflightProbe = nil
 
         // 4. 唤醒静默窗：刚唤醒 20s 内 .tick 绝不拉起 CLI；静默窗过期后允许恢复
+        let savedAgyBin4 = ProcessInfo.processInfo.environment["QUOTUM_AGY_BIN"]
         setenv("QUOTUM_POWERTOOLS_QUOTA_DIR", "", 1)
         setenv("QUOTUM_AGY_BIN", scriptPath.path, 1)
         defer {
             unsetenv("QUOTUM_POWERTOOLS_QUOTA_DIR")
-            unsetenv("QUOTUM_AGY_BIN")
+            if let savedAgyBin4 { setenv("QUOTUM_AGY_BIN", savedAgyBin4, 1) } else { unsetenv("QUOTUM_AGY_BIN") }
         }
         defaults.setVolatileDomain(["agyQuota": true, "gptQuota": false, "userHidden": true],
                                    forName: UserDefaults.argumentDomain)
@@ -1820,10 +1846,11 @@ struct StatusMenuTest {
         // 1d. GPT 快关快开的真实补查回归测试：在途 gen=1 时先关再开，gen=1 结束后自动触发补查拉取真实新读数
         let fakeCodexPath = FileManager.default.currentDirectoryPath + "/tests/fake_codex.py"
         if FileManager.default.isExecutableFile(atPath: fakeCodexPath) {
+            let savedCodexBin1 = ProcessInfo.processInfo.environment["QUOTUM_CODEX_BIN"]
             setenv("QUOTUM_CODEX_BIN", fakeCodexPath, 1)
             setenv("FAKE_CODEX_MODE", "ok", 1)
             defer {
-                unsetenv("QUOTUM_CODEX_BIN")
+                if let savedCodexBin1 { setenv("QUOTUM_CODEX_BIN", savedCodexBin1, 1) } else { unsetenv("QUOTUM_CODEX_BIN") }
                 unsetenv("FAKE_CODEX_MODE")
                 CodexQuotaSource.cachedBinary = nil
             }
@@ -2836,9 +2863,10 @@ struct StatusMenuTest {
         // === R6：本地 PowertoolsQuotaCache 完整且新鲜（5s 前）时，自动 `.now` 零进程短路，但点击「立即刷新」(`.manual`) 强制拉起实时 CLI ===
         let r6Dir = FileManager.default.temporaryDirectory.appendingPathComponent("quotum-r6-\(UUID().uuidString)", isDirectory: true)
         try! FileManager.default.createDirectory(at: r6Dir, withIntermediateDirectories: true)
+        let savedAgyBin5 = ProcessInfo.processInfo.environment["QUOTUM_AGY_BIN"]
         defer {
             unsetenv("QUOTUM_POWERTOOLS_QUOTA_DIR")
-            unsetenv("QUOTUM_AGY_BIN")
+            if let savedAgyBin5 { setenv("QUOTUM_AGY_BIN", savedAgyBin5, 1) } else { unsetenv("QUOTUM_AGY_BIN") }
             AgyQuotaSource.resetCacheForTesting()
             try? FileManager.default.removeItem(at: r6Dir)
         }
@@ -3185,8 +3213,11 @@ struct StatusMenuTest {
         precondition(App.codexRetryBackoff(failures: 1, category: .codexAuthRequired) == 600)
 
         // 模拟找不到 Codex：10 次间隔 30s 的 .tick（共 5 分钟）中实际拉起次数 <= 1（初始失败算第 1 次后 10 分钟内绝不重试）
+        let savedCodexBin2 = ProcessInfo.processInfo.environment["QUOTUM_CODEX_BIN"]
         setenv("QUOTUM_CODEX_BIN", b1Dir.appendingPathComponent("does-not-exist-codex").path, 1)
-        defer { unsetenv("QUOTUM_CODEX_BIN") }
+        defer {
+            if let savedCodexBin2 { setenv("QUOTUM_CODEX_BIN", savedCodexBin2, 1) } else { unsetenv("QUOTUM_CODEX_BIN") }
+        }
         let r2App = App()
         r2App.applyCodex(rateLimits: nil, error: "没找到 codex 程序", errorCategory: .codexBinaryMissing, ms: 0, now: now)
         precondition(r2App.codexConsecutiveFailures == 1)
@@ -3223,7 +3254,7 @@ struct StatusMenuTest {
             now: now.addingTimeInterval(800)
         )
         precondition(r2TimeoutApp.codexConsecutiveFailures == 0 && r2TimeoutApp.codexNextRetryAt == .distantPast)
-        unsetenv("QUOTUM_CODEX_BIN")
+        if let savedCodexBin2 { setenv("QUOTUM_CODEX_BIN", savedCodexBin2, 1) } else { unsetenv("QUOTUM_CODEX_BIN") }
 
         // === v2.1.3 R3：asdf/mise node 路径覆盖 + 登录 shell 探测失败 5 分钟后可重试 + AgyQuotaSource 非阻塞零登录 shell ===
         let fakeHome = b1Dir.appendingPathComponent("fake-home", isDirectory: true)
@@ -3474,6 +3505,11 @@ struct StatusMenuTest {
                      "B3: mid-flight auth switch A->B MUST discard Account A's response!")
         precondition(CodexQuotaSource.loadCachedState(now: now).windows.isEmpty,
                      "B3: Account A's quota MUST NOT be persisted under Account B's auth digest!")
+        // R-13：显式排空补查（此时 QUOTUM_CODEX_BIN 保持指向隔离禁用路径，绝不触发宿主机真实 codex）
+        let b3Wait = Date().addingTimeInterval(2)
+        while v217B3App.codexInFlight && Date() < b3Wait {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
         unsetenv("QUOTUM_CODEX_AUTH_FILE")
 
         // R1：周额度从 0% 恢复到 80%，磁盘 5h 样本更旧被时间戳拒绝 -> 必须解除 5h 合成周封顶且 fullyCovered == false
@@ -3648,5 +3684,349 @@ struct StatusMenuTest {
         proApp.applyCodex(rateLimits: plusRateLimits, accountId: "plus-acct", error: nil, ms: 20, now: now)
         precondition(proApp.codexNotReportedWindows.isEmpty)
         precondition(MenuQuotaWindow.codexFiveHour.percent(for: proApp.menuQuotaReadings[.codexFiveHour], now: now) == 88)
+
+        // =========================================================================
+        // === v2.1.9 专项多步状态转换回归测试：B-01..B-03、R-01..R-10、R-13、S-02 ===
+        // =========================================================================
+        func drainCodex(_ app: App) {
+            let dl = Date().addingTimeInterval(2)
+            while app.codexInFlight && Date() < dl {
+                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+            }
+        }
+
+        // B-01 路径 A：发起时身份未知(nil) -> 回包时 auth.json 已切为 B，即使旧回包带 A 的 RPC accountId 也必须丢弃，绝不绑到 B！
+        let b01Auth = b1Dir.appendingPathComponent("v219-b01-auth.json")
+        func writeV219Auth(_ acct: String) {
+            let d = try! JSONSerialization.data(withJSONObject: ["tokens": ["account_id": acct, "access_token": "tok-\(acct)"]])
+            try! d.write(to: b01Auth)
+        }
+        try? FileManager.default.removeItem(at: b01Auth)
+        setenv("QUOTUM_CODEX_AUTH_FILE", b01Auth.path, 1)
+        defaults.setVolatileDomain(["agyQuota": false, "gptQuota": true], forName: UserDefaults.argumentDomain)
+        defaults.removeObject(forKey: CodexQuotaSource.cacheDefaultsKey)
+        let b01PathAApp = App()
+        precondition(CodexQuotaSource.authFileDigest() == nil)
+        writeV219Auth("b01_acct_B")
+        b01PathAApp.codexRequestGen = 101
+        b01PathAApp.codexActiveInFlightGen = 101
+        b01PathAApp.applyCodex(
+            rateLimits: proRateLimits,
+            accountId: "rpc-old-acct-A",
+            error: nil,
+            ms: 25,
+            gen: 101,
+            checkMidFlightAuthSwitch: true,
+            startedAuthDigest: nil,
+            now: now
+        )
+        precondition(b01PathAApp.menuQuotaReadings[.codexWeekly] == nil && b01PathAApp.codexNotReportedWindows.isEmpty,
+                     "B-01 Path A: response with RPC accountId A after auth switched nil->B MUST be discarded!")
+        precondition(CodexQuotaSource.loadCachedState(now: now).windows.isEmpty,
+                     "B-01 Path A: Account A quota MUST NOT be persisted under Account B authDigest!")
+        drainCodex(b01PathAApp)
+
+        // B-01 路径 B：文件账号 A 切至无 RPC 身份钥匙串账号 B（auth.json 删除），B 的样本绝不继承 A 的 authDigest 落盘！
+        writeV219Auth("b01_file_A")
+        let digestFileA = CodexQuotaSource.authFileDigest()!
+        let b01PathBApp = App()
+        b01PathBApp.applyCodex(rateLimits: plusRateLimits, accountId: nil, error: nil, ms: 20, now: now)
+        precondition(b01PathBApp.codexActiveAuthDigest == digestFileA)
+        precondition(MenuQuotaWindow.codexFiveHour.percent(for: b01PathBApp.menuQuotaReadings[.codexFiveHour], now: now) == 88)
+        // 删除 auth.json 模拟切至钥匙串账号 B（Pro 单周、无 RPC accountId）
+        try! FileManager.default.removeItem(at: b01Auth)
+        precondition(CodexQuotaSource.authFileDigest() == nil)
+        b01PathBApp.applyCodex(rateLimits: proRateLimits, accountId: nil, error: nil, ms: 20, now: now.addingTimeInterval(5))
+        precondition(b01PathBApp.codexActiveAuthDigest == nil,
+                     "B-01 Path B: switching from file A to unidentified Keychain B MUST clear file A authDigest!")
+        precondition(b01PathBApp.menuQuotaReadings[.codexFiveHour] == nil,
+                     "B-01 Path B: file A's old 5h window MUST be cleared when Keychain B reports weekly-only!")
+        // 检查持久化缓存中绝不能带 A 的 authDigest，且冷启动即使文件 A 重新出现也绝不把无身份钥匙串缓存强行绑定到 A
+        let savedKeychainB = CodexQuotaSource.loadCachedState(now: now.addingTimeInterval(10))
+        precondition(savedKeychainB.authDigest == nil && savedKeychainB.accountDigest == nil,
+                     "B-01 Path B: Keychain B's quota MUST NOT inherit file A's authDigest in cache! got auth=\(String(describing: savedKeychainB.authDigest))")
+        writeV219Auth("b01_file_A")
+        let coldAfterB = App()
+        coldAfterB.restoreCachedGptQuota(now: now.addingTimeInterval(10))
+        precondition(coldAfterB.codexActiveAuthDigest == nil,
+                     "B-01 Path B: restoring unidentified Keychain cache MUST NOT stamp file A's authDigest onto it!")
+
+        // R-01 (a)：同账号 A 认证文件短暂不可读（startedAuthDigest==nil）后恢复，离线失败绝不误删同账号缓存！
+        let r01App = App()
+        r01App.applyCodex(rateLimits: plusRateLimits, accountId: nil, error: nil, ms: 20, now: now)
+        precondition(MenuQuotaWindow.codexWeekly.percent(for: r01App.menuQuotaReadings[.codexWeekly], now: now) == 80)
+        r01App.codexRequestGen = 201
+        r01App.codexActiveInFlightGen = 201
+        r01App.applyCodex(
+            rateLimits: nil,
+            accountId: nil,
+            error: "network offline",
+            errorCategory: .codexOffline,
+            ms: 500,
+            gen: 201,
+            checkMidFlightAuthSwitch: true,
+            startedAuthDigest: nil,
+            now: now.addingTimeInterval(30)
+        )
+        precondition(MenuQuotaWindow.codexWeekly.percent(for: r01App.menuQuotaReadings[.codexWeekly], now: now.addingTimeInterval(30)) == 80,
+                     "R-01: transient auth unreadable + offline failure for SAME account MUST preserve cache!")
+        precondition(r01App.menuQuotaReadings[.codexWeekly]?.stale == true)
+        drainCodex(r01App)
+
+        // R-01 (b)：A->B 请求途中旧请求返回 401 退登错误，必须识别 A->B 换号并跳过 600s 退登退避！
+        let startA = CodexQuotaSource.authFileDigest()!
+        writeV219Auth("r01_switched_B")
+        r01App.codexRequestGen = 202
+        r01App.codexActiveInFlightGen = 202
+        r01App.codexMidFlightRetryCount = 0
+        r01App.applyCodex(
+            rateLimits: nil,
+            accountId: nil,
+            error: "401 Unauthorized: login required",
+            errorCategory: .codexAuthRequired,
+            rpcAuthRequired: true,
+            ms: 30,
+            gen: 202,
+            checkMidFlightAuthSwitch: true,
+            startedAuthDigest: startA,
+            now: now.addingTimeInterval(40)
+        )
+        precondition(r01App.codexNextRetryAt == .distantPast,
+                     "R-01: A->B mid-flight 401 MUST detect account switch instead of 600s auth backoff!")
+        precondition(r01App.menuQuotaReadings[.codexWeekly] == nil)
+        drainCodex(r01App)
+
+        // R-02：Plus 回包中 5h 字段损坏（usedPercent: null），周窗口正常 -> 保留旧 5h 标 stale，绝不隐藏或持久化 notReported！
+        let r02App = App()
+        r02App.applyCodex(rateLimits: plusRateLimits, accountId: "r02-plus", error: nil, ms: 20, now: now)
+        precondition(MenuQuotaWindow.codexFiveHour.percent(for: r02App.menuQuotaReadings[.codexFiveHour], now: now) == 88)
+        let malformedPlusRL: [String: Any] = [
+            "primary": ["windowDurationMins": 300, "usedPercent": NSNull(), "resetsAt": now.timeIntervalSince1970 + 3600],
+            "secondary": ["windowDurationMins": 10080, "usedPercent": 35, "resetsAt": now.timeIntervalSince1970 + 500_000]
+        ]
+        r02App.applyCodex(rateLimits: malformedPlusRL, accountId: "r02-plus", error: nil, ms: 20, now: now.addingTimeInterval(30))
+        precondition(r02App.codexNotReportedWindows.isEmpty,
+                     "R-02: malformed 5h window MUST NOT mark codexFiveHour as notReported!")
+        precondition(MenuQuotaWindow.codexFiveHour.percent(for: r02App.menuQuotaReadings[.codexFiveHour], now: now.addingTimeInterval(30)) == 88
+                     && r02App.menuQuotaReadings[.codexFiveHour]?.stale == true,
+                     "R-02: malformed 5h window MUST preserve previous 5h reading as stale!")
+        precondition(CodexQuotaSource.loadCachedState(now: now.addingTimeInterval(30)).notReported.isEmpty,
+                     "R-02: malformed 5h MUST NOT persist notReported to cache!")
+
+        // R-03：仅非常规周期（1h + 24h）缓存超过 7 天过期 -> 同步丢弃 notReported；且弹窗全隐藏无 extras 时保底显示 GPT 行且绝不亮绿点！
+        let r03App = App()
+        r03App.applyCodex(
+            rateLimits: [
+                "primary": ["windowDurationMins": 60, "usedPercent": 10, "resetsAt": now.timeIntervalSince1970 + 1800],
+                "secondary": ["windowDurationMins": 1440, "usedPercent": 20, "resetsAt": now.timeIntervalSince1970 + 40_000]
+            ],
+            accountId: "r03-custom",
+            error: nil,
+            ms: 20,
+            now: now
+        )
+        precondition(r03App.codexNotReportedWindows == [.codexFiveHour, .codexWeekly])
+        let r03Expired = CodexQuotaSource.loadCachedState(now: now.addingTimeInterval(8 * 86_400))
+        precondition(r03Expired.windows.isEmpty && r03Expired.extras.isEmpty && r03Expired.notReported.isEmpty,
+                     "R-03: expired extra-only cache (>7d) MUST discard notReported too!")
+        let r03Pop = QuotaPopoverView(onOpenGeminiCredits: {}, onOpenPreferences: {}, onQuit: {})
+        r03Pop.update(
+            windows: [.codexFiveHour, .codexWeekly],
+            readings: [:],
+            codexExtraReadings: [],
+            agySyncState: .idle,
+            gptSyncState: .idle,
+            codexNotReported: [.codexFiveHour, .codexWeekly],
+            now: now
+        )
+        let r03Texts = collectProTexts(r03Pop)
+        precondition(r03Texts.contains("GPT 本周"), "R-03: popover MUST keep a fallback GPT row when all hidden and no extras, got \(r03Texts)")
+        precondition(r03Pop.freshnessLabel.stringValue != "刚刚更新",
+                     "R-03: empty freshReadings MUST NEVER show green '刚刚更新', got '\(r03Pop.freshnessLabel.stringValue)'")
+
+        // R-04：旧版 v2 缓存（无 windowStructureVersion: 3）中周归零合成的假 5h 0%（与周同重置且无 blockedByWeeklyLimit）必须被清洗丢弃
+        let legacyReset = now.addingTimeInterval(86_400).timeIntervalSince1970
+        let legacyV2Payload: [String: Any] = [
+            "version": 2,
+            "savedAt": now.timeIntervalSince1970,
+            "authDigest": CodexQuotaSource.authFileDigest() ?? "",
+            "windows": [
+                "fiveHour": ["remaining": 0.0, "sampledAt": now.timeIntervalSince1970, "resetsAt": legacyReset, "windowDurationMins": 300],
+                "weekly": ["remaining": 0.0, "sampledAt": now.timeIntervalSince1970, "resetsAt": legacyReset, "windowDurationMins": 10080]
+            ]
+        ]
+        defaults.set(try! JSONSerialization.data(withJSONObject: legacyV2Payload), forKey: CodexQuotaSource.cacheDefaultsKey)
+        let r04Loaded = CodexQuotaSource.loadCachedState(now: now.addingTimeInterval(10))
+        precondition(r04Loaded.windows[.codexWeekly] != nil && r04Loaded.windows[.codexFiveHour] == nil,
+                     "R-04: legacy v2 unverified synthetic 5h sharing weekly reset MUST be dropped during migration!")
+
+        // R-05：混合周期（1h + 周）中 1h 已过重置时刻，15s 时打开弹窗必须命中 10s 缺失/过期补查节流！
+        let r05App = App()
+        r05App.applyCodex(
+            rateLimits: [
+                "primary": ["windowDurationMins": 60, "usedPercent": 40, "resetsAt": now.timeIntervalSince1970 + 10],
+                "secondary": ["windowDurationMins": 10080, "usedPercent": 15, "resetsAt": now.timeIntervalSince1970 + 500_000]
+            ],
+            accountId: "r05-hybrid",
+            error: nil,
+            ms: 20,
+            now: now
+        )
+        r05App.codexLiveAt = now
+        let r05GenBefore = r05App.codexRequestGen
+        r05App.refreshCodexQuota(.menuOpen, now: now.addingTimeInterval(15))
+        precondition(r05App.codexRequestGen == r05GenBefore + 1,
+                     "R-05: rolled-over 1h extra window MUST trigger 10s menuOpen throttle at 15s!")
+        drainCodex(r05App)
+
+        // R-06：Pro 刚同步 15s 后外部切号至 Plus -> 打开弹窗立即检测 authFileDigest 变化、清空 Pro 状态并绕过 25s 节流！
+        writeV219Auth("r06_pro_acct")
+        let r06App = App()
+        r06App.applyCodex(rateLimits: proRateLimits, accountId: nil, error: nil, ms: 20, now: now)
+        precondition(r06App.codexNotReportedWindows == [.codexFiveHour])
+        r06App.codexLiveAt = now
+        writeV219Auth("r06_plus_acct")
+        let r06GenBefore = r06App.codexRequestGen
+        r06App.refreshCodexQuota(.menuOpen, now: now.addingTimeInterval(15))
+        precondition(r06App.menuQuotaReadings[.codexWeekly] == nil && r06App.codexNotReportedWindows.isEmpty,
+                     "R-06: menuOpen auth switch MUST immediately clear old Pro account readings & notReported!")
+        precondition(r06App.codexRequestGen == r06GenBefore + 1,
+                     "R-06: menuOpen auth switch MUST bypass 25s throttle and launch immediately!")
+        drainCodex(r06App)
+        unsetenv("QUOTUM_CODEX_AUTH_FILE")
+
+        // R-09：Codex 唤醒合并静默窗（2s 内拦截 .tick/.menuOpen，且先发起的 .now 自动取消未执行的唤醒回调）
+        let r09App = App()
+        r09App.scheduleCodexPostWakeRefresh(delay: 2.0, now: now)
+        let r09Gen0 = r09App.codexRequestGen
+        r09App.refreshCodexQuota(.tick, now: now.addingTimeInterval(0.5))
+        r09App.refreshCodexQuota(.menuOpen, now: now.addingTimeInterval(1.0))
+        precondition(r09App.codexRequestGen == r09Gen0, "R-09: Codex wake quiet window MUST block .tick and .menuOpen!")
+        precondition(r09App.codexWakeWorkItem != nil)
+        r09App.refreshCodexQuota(.now, now: now.addingTimeInterval(1.1))
+        precondition(r09App.codexWakeWorkItem == nil, "R-09: launching .now query MUST cancel pending wake work item!")
+        drainCodex(r09App)
+
+        // B-02（全部 3 个反例 + 冷启动延续）& R-07：
+        defaults.setVolatileDomain(["geminiQuota": true, "claudeQuota": false, "agyQuota": true, "gptQuota": false], forName: UserDefaults.argumentDomain)
+        setenv("QUOTUM_POWERTOOLS_QUOTA_DIR", "", 1)
+
+        // B-02 反例一：周归零 0% 封顶 5h -> CLI 恢复周额度 80% 但 5h 为 unknown -> 必须解除 5h 合成封顶！
+        let b02Ex1App = App()
+        b02Ex1App.menuQuotaReadings[.geminiWeekly] = MenuQuotaReading(remaining: 0.0, resetsAt: now.addingTimeInterval(86_400), sampledAt: now.addingTimeInterval(-60), stale: false)
+        b02Ex1App.menuQuotaReadings[.geminiFiveHour] = MenuQuotaReading(remaining: 0.0, resetsAt: now.addingTimeInterval(86_400), sampledAt: now.addingTimeInterval(-60), stale: false, blockedByWeeklyLimit: true)
+        let b02Ex1Payload = App.antigravityParse([
+            "status": "SUCCESS",
+            "command": ["name": "usage", "data": ["groups": [
+                ["name": "Gemini Models", "buckets": [
+                    ["window": "weekly", "remaining_fraction": 0.80, "reset_time": "2099-12-28T00:00:00Z"],
+                    ["window": "5h"]
+                ]]
+            ]]]
+        ])!
+        b02Ex1App.applyAntigravityQuota(b02Ex1Payload, state: .ok, note: "", gen: b02Ex1App.agyRequestGen, cliStartedAt: now, now: now)
+        precondition(MenuQuotaWindow.geminiWeekly.percent(for: b02Ex1App.menuQuotaReadings[.geminiWeekly], now: now) == 80)
+        precondition(b02Ex1App.menuQuotaReadings[.geminiFiveHour] == nil,
+                     "B-02 Ex1: weekly recovery with unknown 5h MUST clear stale blockedByWeeklyLimit 5h reading!")
+
+        // B-02 反例二：内存周额度 80%（5s 前）无 5h + 磁盘快照周 0%（60s 前）生成合成封顶 5h -> 拒绝合成 5h 且 fullyCovered == false！
+        let b02Ex2App = App()
+        let b02Ex2Id = PowertoolsQuotaCache.AccountIdentity.verified(email: "b02ex2@example.com", sinceMs: 2_000_000)
+        b02Ex2App.agyVerifiedIdentity = b02Ex2Id
+        b02Ex2App.menuQuotaReadings[.geminiWeekly] = MenuQuotaReading(remaining: 0.80, resetsAt: now.addingTimeInterval(86_400), sampledAt: now.addingTimeInterval(-5), stale: false)
+        let oldBlockedSnap = PowertoolsQuotaCache.Snapshot(
+            identity: b02Ex2Id,
+            scope: "b02ex2@example.com",
+            readings: [
+                .geminiWeekly: MenuQuotaReading(remaining: 0.0, resetsAt: now.addingTimeInterval(86_400), sampledAt: now.addingTimeInterval(-60), stale: false),
+                .geminiFiveHour: MenuQuotaReading(remaining: 0.0, resetsAt: now.addingTimeInterval(86_400), sampledAt: now.addingTimeInterval(-60), stale: false, blockedByWeeklyLimit: true)
+            ],
+            disabledWindows: [:],
+            summary: [:]
+        )
+        let b02Ex2Covered = b02Ex2App.applyPowertoolsCacheSnapshot(oldBlockedSnap, fingerprint: nil, onlyIfFileChanged: false, reconciled: (b02Ex2Id, false), readSeq: 1, now: now)
+        precondition(b02Ex2App.menuQuotaReadings[.geminiFiveHour] == nil && !b02Ex2Covered,
+                     "B-02 Ex2: older disk synthetic blocked 5h MUST NOT enter when memory weekly is 80%!")
+
+        // B-02 反例三（多步闭环）：周 0% -> 首次同步周恢复 80% 删封顶 5h -> 第二次同步同旧磁盘快照 -> CLI 失败 -> 冷启动重启 -> 120s 旧 5h 均不得复活！
+        setenv("QUOTUM_POWERTOOLS_QUOTA_DIR", r1Dir.path, 1)
+        let b02Ex3App = App()
+        b02Ex3App.agyVerifiedIdentity = .verified(email: "r1@example.com", sinceMs: 1_000_000)
+        b02Ex3App.menuQuotaReadings[.geminiWeekly] = MenuQuotaReading(remaining: 0.0, resetsAt: now.addingTimeInterval(86_400), sampledAt: now.addingTimeInterval(-60), stale: false)
+        b02Ex3App.menuQuotaReadings[.geminiFiveHour] = MenuQuotaReading(remaining: 0.0, resetsAt: now.addingTimeInterval(86_400), sampledAt: now.addingTimeInterval(-60), stale: false, blockedByWeeklyLimit: true)
+        let b02Step1 = b02Ex3App.syncAntigravityFromPowertoolsCache(now: now)
+        precondition(!b02Step1 && b02Ex3App.menuQuotaReadings[.geminiFiveHour] == nil)
+        // 第二次同步同一份旧磁盘快照（含 120s 前 50% 5h）
+        let b02Step2 = b02Ex3App.syncAntigravityFromPowertoolsCache(now: now.addingTimeInterval(1))
+        precondition(!b02Step2 && b02Ex3App.menuQuotaReadings[.geminiFiveHour] == nil,
+                     "B-02 Ex3: second sync of same stale snapshot MUST NOT resurrect 120s-old 5h sample!")
+        // 第三步：CLI 失败回退读本地磁盘快照，旧 5h 依然不得复活！
+        b02Ex3App.applyAntigravityQuota(nil, state: .failed("timeout"), note: "timeout", gen: b02Ex3App.agyRequestGen, cliStartedAt: now.addingTimeInterval(2), now: now.addingTimeInterval(2))
+        precondition(b02Ex3App.menuQuotaReadings[.geminiFiveHour] == nil,
+                     "B-02 Ex3: CLI failure fallback MUST NOT resurrect 120s-old 5h sample!")
+        // 第四步：冷启动新实例恢复持久化 minSampledAt 下限后同步同旧快照，旧 5h 仍不得复活！
+        let b02ColdApp = App()
+        let b02ColdStep = b02ColdApp.syncAntigravityFromPowertoolsCache(now: now.addingTimeInterval(3))
+        precondition(!b02ColdStep && b02ColdApp.menuQuotaReadings[.geminiFiveHour] == nil,
+                     "B-02 Ex3: cold start MUST enforce persisted agyWindowMinSampledAt and keep stale 5h rejected!")
+        unsetenv("QUOTUM_POWERTOOLS_QUOTA_DIR")
+
+        // R-07：陈旧无重置时间的历史周 0% 不得覆盖新返回的真实正数 5h 读数 (85%)
+        setenv("QUOTUM_POWERTOOLS_QUOTA_DIR", "", 1)
+        let r07App = App()
+        r07App.menuQuotaReadings[.geminiWeekly] = MenuQuotaReading(remaining: 0.0, resetsAt: nil, sampledAt: now.addingTimeInterval(-1000), stale: true)
+        let r07Payload = App.antigravityParse([
+            "status": "SUCCESS",
+            "command": ["name": "usage", "data": ["groups": [
+                ["name": "Gemini Models", "buckets": [
+                    ["window": "weekly"],
+                    ["window": "5h", "remaining_fraction": 0.85, "reset_time": "2099-12-28T06:00:00Z"]
+                ]]
+            ]]]
+        ])!
+        r07App.applyAntigravityQuota(r07Payload, state: .ok, note: "", gen: r07App.agyRequestGen, cliStartedAt: now, now: now)
+        precondition(MenuQuotaWindow.geminiFiveHour.percent(for: r07App.menuQuotaReadings[.geminiFiveHour], now: now) == 85
+                     && r07App.menuQuotaReadings[.geminiFiveHour]?.blockedByWeeklyLimit == false,
+                     "R-07: stale no-reset historical weekly 0% MUST NOT overwrite fresh positive 5h (85%)!")
+
+        // B-03 & R-10：缺时间线模式(.missing)乱序异步快照 readSeq=2(B) 先提交、readSeq=1(A) 后到达 -> 必须丢弃 A 不得回退！
+        let b03App = App()
+        let snapB = PowertoolsQuotaCache.Snapshot(
+            identity: .missing,
+            scope: "acctB@example.com",
+            readings: [.geminiWeekly: MenuQuotaReading(remaining: 0.91, resetsAt: now.addingTimeInterval(86_400), sampledAt: now, stale: false)],
+            disabledWindows: [:],
+            summary: [:]
+        )
+        let snapA = PowertoolsQuotaCache.Snapshot(
+            identity: .missing,
+            scope: "acctA@example.com",
+            readings: [.geminiWeekly: MenuQuotaReading(remaining: 0.12, resetsAt: now.addingTimeInterval(86_400), sampledAt: now.addingTimeInterval(-5), stale: false)],
+            disabledWindows: [:],
+            summary: [:]
+        )
+        _ = b03App.applyPowertoolsCacheSnapshot(snapB, fingerprint: nil, onlyIfFileChanged: false, preloadedIdentity: .missing, readSeq: 2, now: now)
+        precondition(b03App.powertoolsLastScope == "acctB@example.com")
+        precondition(MenuQuotaWindow.geminiWeekly.percent(for: b03App.menuQuotaReadings[.geminiWeekly], now: now) == 91)
+        precondition(b03App.agyLastPolledIdentity == .missing, "R-10: .missing timeline MUST record agyLastPolledIdentity == .missing")
+        let staleApplied = b03App.applyPowertoolsCacheSnapshot(snapA, fingerprint: nil, onlyIfFileChanged: false, preloadedIdentity: .missing, readSeq: 1, now: now.addingTimeInterval(1))
+        precondition(!staleApplied && b03App.powertoolsLastScope == "acctB@example.com"
+                     && MenuQuotaWindow.geminiWeekly.percent(for: b03App.menuQuotaReadings[.geminiWeekly], now: now.addingTimeInterval(1)) == 91,
+                     "B-03: out-of-order readSeq=1 (A) arriving after readSeq=2 (B) MUST be discarded!")
+
+        // S-02：菜单栏 Tooltip/VoiceOver 摘要区分推算满额（待确认）与陈旧缓存（上次 xx%）
+        let s02Readings: [MenuQuotaWindow: MenuQuotaReading] = [
+            .geminiWeekly: MenuQuotaReading(remaining: 0.80, resetsAt: now.addingTimeInterval(86_400), sampledAt: now, stale: false),
+            .claudeWeekly: MenuQuotaReading(remaining: 0.43, resetsAt: now.addingTimeInterval(86_400), sampledAt: now.addingTimeInterval(-300), stale: true),
+            .codexWeekly: MenuQuotaReading(remaining: 0.20, resetsAt: now.addingTimeInterval(-10), sampledAt: now.addingTimeInterval(-600), stale: false)
+        ]
+        let s02A11y = MenuQuotaWindow.statusBarAccessibilitySummary(
+            readings: s02Readings,
+            enabled: [.geminiWeekly, .claudeWeekly, .codexWeekly],
+            now: now
+        )
+        precondition(s02A11y == "Gemini 80%  Claude 上次 43%  GPT 100%（待确认）",
+                     "S-02: accessibility summary mismatch, got '\(s02A11y)'")
+        unsetenv("QUOTUM_POWERTOOLS_QUOTA_DIR")
     }
 }

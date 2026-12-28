@@ -150,11 +150,39 @@ is_custom_app_dir() {
 
 is_owned_quotum_bundle() {
   local target="$1" bid=""
-  # B4 修复：所有破坏性替换/删除前必须核验旧目标确为真实目录（绝不跟随软链接、绝不删普通文件）且 Bundle ID 为 io.github.quotum
+  # B-04 修复：严禁包根、Contents、Contents/MacOS、Contents/Info.plist 任一层级为符号链接，且 Bundle ID 必须为 io.github.quotum
   [ ! -L "$target" ] && [ -d "$target" ] || return 1
-  [ -f "$target/Contents/Info.plist" ] && [ ! -L "$target/Contents/Info.plist" ] || return 1
+  [ ! -L "$target/Contents" ] && [ -d "$target/Contents" ] || return 1
+  [ ! -L "$target/Contents/MacOS" ] && [ -d "$target/Contents/MacOS" ] || return 1
+  [ ! -L "$target/Contents/Info.plist" ] && [ -f "$target/Contents/Info.plist" ] || return 1
   bid=$(plutil -extract CFBundleIdentifier raw -o - "$target/Contents/Info.plist" 2>/dev/null || true)
   [ "$bid" = "io.github.quotum" ]
+}
+
+is_lock_file_busy() {
+  local lock_file="$1" rc=0
+  [ -f "$lock_file" ] && [ ! -L "$lock_file" ] || return 1
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import fcntl, os, sys
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY)
+except OSError:
+    sys.exit(1)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    fcntl.flock(fd, fcntl.LOCK_UN)
+    sys.exit(1)
+except BlockingIOError:
+    sys.exit(0)
+except OSError:
+    sys.exit(2)
+finally:
+    os.close(fd)
+' "$lock_file" >/dev/null 2>&1 || rc=$?
+    return "$rc"
+  fi
+  return 2
 }
 
 remove_quotum_bundle_checked() {
@@ -163,7 +191,7 @@ remove_quotum_bundle_checked() {
     return 0
   fi
   if ! is_owned_quotum_bundle "$target"; then
-    echo "错误：跳过删除 ${target}（不是有效的 Quotum.app 或为符号链接/普通文件，已原样保留）。" >&2
+    echo "错误：跳过删除 ${target}（不是有效的 Quotum.app 或存在符号链接/普通文件，已原样保留）。" >&2
     return 1
   fi
   remove_path_checked "$target"
@@ -175,18 +203,20 @@ is_quotum_running() {
   case "$rc" in
     0) return 0 ;;
     1) return 1 ;;
-    *) die "错误：进程检测（pgrep）异常退出（退出码 ${rc}），已中止操作以保护应用与运行锁。" ;;
+    *) return 2 ;;
   esac
 }
 
 find_managed_quotum_pids() {
-  local pids="" pid="" comm="" matched="" rc=0
-  local bin_home bin_sys bin_extra=""
-  bin_home="$(app_bundle_path "$HOME/Applications")/Contents/MacOS/Quotum"
-  bin_sys="$(app_bundle_path "$SYSTEM_APP_DIR")/Contents/MacOS/Quotum"
-  if [ -n "${1:-}" ]; then
-    bin_extra="$1/Contents/MacOS/Quotum"
-  fi
+  local pids="" pid="" comm="" matched="" rc=0 bundle="" expected=""
+  local expected_bins=()
+  for bundle in "$(app_bundle_path "$HOME/Applications")" "$(app_bundle_path "$SYSTEM_APP_DIR")" "${1:-}"; do
+    [ -n "$bundle" ] || continue
+    # B-04 修复：仅将通过 io.github.quotum 归属与非软链接校验的受管应用加入可终止列表，杜绝经默认路径软链接误杀自定义实例
+    if is_owned_quotum_bundle "$bundle"; then
+      expected_bins+=("$bundle/Contents/MacOS/Quotum")
+    fi
+  done
   pids=$(pgrep -u "$(id -u)" -x Quotum 2>/dev/null) || rc=$?
   case "$rc" in
     0) ;;
@@ -197,11 +227,17 @@ find_managed_quotum_pids() {
   if [ -z "$pids" ]; then
     return 0
   fi
+  [ "${#expected_bins[@]}" -gt 0 ] || return 1
   for pid in $pids; do
-    comm=$(ps -ww -o comm= -p "$pid" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//') || continue
-    for expected in "$bin_home" "$bin_sys" "$bin_extra"; do
-      [ -n "$expected" ] || continue
-      if [ "$comm" = "$expected" ] || { [ -n "$comm" ] && [ -e "$comm" ] && [ -e "$expected" ] && [ "$comm" -ef "$expected" ]; }; then
+    comm=$(ps -ww -o comm= -p "$pid" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//') || comm=""
+    if [ -z "$comm" ]; then
+      if kill -0 "$pid" 2>/dev/null; then
+        return 2
+      fi
+      continue
+    fi
+    for expected in "${expected_bins[@]}"; do
+      if [ "$comm" = "$expected" ] || { [ -e "$comm" ] && [ -e "$expected" ] && [ "$comm" -ef "$expected" ]; }; then
         matched="${matched}${matched:+ }${pid}"
         break
       fi
@@ -286,11 +322,21 @@ is_target_quotum_running() {
 
 ACTIVE_BACKUP=""
 rollback_from_backup() {
-  local target="$1" reason="$2" pids="" pid=""
-  pids=$(find_target_quotum_pids "$target" 2>/dev/null) || pids=""
-  for pid in $pids; do
-    kill "$pid" 2>/dev/null || true
-  done
+  local target="$1" reason="$2" pids="" pid="" rc=0
+  pids=$(find_target_quotum_pids "$target" 2>/dev/null) || rc=$?
+  if [ "$rc" -eq 0 ] && [ -n "$pids" ]; then
+    for pid in $pids; do
+      kill "$pid" 2>/dev/null || true
+    done
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      pids=$(find_target_quotum_pids "$target" 2>/dev/null) || break
+      sleep 0.2
+    done
+    pids=$(find_target_quotum_pids "$target" 2>/dev/null) || pids=""
+    for pid in $pids; do
+      kill -9 "$pid" 2>/dev/null || true
+    done
+  fi
   if [ -n "$ACTIVE_BACKUP" ] && [ -d "$ACTIVE_BACKUP" ]; then
     rm -rf "$target" 2>/dev/null || true
     if [ ! -e "$target" ] && [ ! -L "$target" ] && mv "$ACTIVE_BACKUP" "$target" 2>/dev/null && [ ! -e "$ACTIVE_BACKUP" ] && [ -d "$target" ]; then
@@ -404,6 +450,20 @@ if [ "$ACTION" = "uninstall" ]; then
     exit 0
   fi
 
+  # B-04 修复：先核验所有候选默认应用包归属，再执行停止进程，绝不在目标非受管时误杀进程
+  if [ -n "${APP_DIR:-}" ]; then
+    cand="$(app_bundle_path "$APP_DIR")"
+    if { [ -e "$cand" ] || [ -L "$cand" ]; } && ! is_owned_quotum_bundle "$cand"; then
+      die "错误：跳过删除 ${cand}（不是有效的 Quotum.app 或存在符号链接/普通文件，已中止卸载并原样保留）。"
+    fi
+  else
+    for cand in "$(app_bundle_path "$SYSTEM_APP_DIR")" "$(app_bundle_path "$HOME/Applications")"; do
+      if { [ -e "$cand" ] || [ -L "$cand" ]; } && ! is_owned_quotum_bundle "$cand"; then
+        die "错误：跳过删除 ${cand}（不是有效的 Quotum.app 或存在符号链接/普通文件，已中止卸载并原样保留）。"
+      fi
+    done
+  fi
+
   # 默认目录卸载：若停止进程失败或 pgrep 探测异常，必须立即中止并非 0 退出，绝不在进程仍存活或状态不明时删除 instance.lock 或应用目录
   stop_quotum_checked
 
@@ -414,7 +474,25 @@ if [ "$ACTION" = "uninstall" ]; then
     remove_quotum_bundle_checked "$(app_bundle_path "$HOME/Applications")" || failed=1
   fi
 
-  remove_path_checked "$HOME/Library/Application Support/Quotum/instance.lock" || failed=1
+  # B-05 修复：若仍有自定义目录实例在运行或全局单实例锁正被占用，必须保留 instance.lock（及其父目录），防止破坏单实例互斥
+  LOCK_FILE="$HOME/Library/Application Support/Quotum/instance.lock"
+  lock_in_use=0
+  other_rc=0
+  is_quotum_running || other_rc=$?
+  if [ "$other_rc" -eq 0 ] || [ "$other_rc" -ge 2 ]; then
+    lock_in_use=1
+  else
+    busy_rc=0
+    is_lock_file_busy "$LOCK_FILE" || busy_rc=$?
+    if [ "$busy_rc" -eq 0 ] || [ "$busy_rc" -ge 2 ]; then
+      lock_in_use=1
+    fi
+  fi
+  if [ "$lock_in_use" -eq 1 ]; then
+    echo "提示：检测到仍有其他位置的 Quotum 实例正在运行或锁文件被占用，已保留单实例锁 ${LOCK_FILE}。"
+  else
+    remove_path_checked "$LOCK_FILE" || failed=1
+  fi
 
   should_purge=0
   if [ "${QUOTUM_PURGE_DATA:-}" = "1" ]; then
@@ -426,7 +504,11 @@ if [ "$ACTION" = "uninstall" ]; then
   fi
 
   if [ "$should_purge" -eq 1 ]; then
-    remove_path_checked "$HOME/Library/Application Support/Quotum" || failed=1
+    if [ "$lock_in_use" -eq 1 ]; then
+      echo "提示：单实例锁仍在被其他运行实例占用，已保留 ~/Library/Application Support/Quotum。"
+    else
+      remove_path_checked "$HOME/Library/Application Support/Quotum" || failed=1
+    fi
     remove_path_checked "$HOME/Library/Logs/Quotum.log" || failed=1
     if defaults read io.github.quotum >/dev/null 2>&1; then
       if ! defaults delete io.github.quotum 2>/dev/null; then
@@ -485,8 +567,13 @@ mkdir -p "$DEST"
 DEST=$(normalize_dir "$DEST")
 TARGET_APP=$(app_bundle_path "$DEST")
 
+# B-04 修复：先核验目标路径归属，再停止旧进程，绝不在目标非受管时提前终止任何运行中的实例
+if [ -e "$TARGET_APP" ] || [ -L "$TARGET_APP" ]; then
+  is_owned_quotum_bundle "$TARGET_APP" || die "错误：目标路径 ${TARGET_APP} 已存在且不是有效的 Quotum.app（CFBundleIdentifier != io.github.quotum 或存在符号链接/普通文件），已中止安装并原样保留。"
+fi
+
 if ! is_custom_app_dir; then
-  stop_quotum_checked
+  stop_quotum_checked "$TARGET_APP"
 fi
 
 install_app_atomically "$TMP/app/Quotum.app" "$DEST"
@@ -495,8 +582,17 @@ install_app_atomically "$TMP/app/Quotum.app" "$DEST"
 echo "已安装到 $TARGET_APP"
 SKIPPED_OPEN_DUE_TO_RUNNING=0
 if [ -z "${QUOTUM_NO_OPEN:-}" ]; then
-  if is_custom_app_dir && is_quotum_running; then
-    SKIPPED_OPEN_DUE_TO_RUNNING=1
+  if is_custom_app_dir; then
+    running_rc=0
+    is_quotum_running || running_rc=$?
+    if [ "$running_rc" -eq 0 ]; then
+      SKIPPED_OPEN_DUE_TO_RUNNING=1
+    elif [ "$running_rc" -ge 2 ]; then
+      # R-11 修复：自定义目录替换后若 pgrep 返回异常码（如 3），必须进入自动回滚，绝不直接 die 遗留未验证新包
+      rollback_from_backup "$TARGET_APP" "进程检测（pgrep）异常退出，无法确认是否已有运行实例"
+    else
+      launch_and_verify_quotum "$TARGET_APP"
+    fi
   else
     launch_and_verify_quotum "$TARGET_APP"
   fi
